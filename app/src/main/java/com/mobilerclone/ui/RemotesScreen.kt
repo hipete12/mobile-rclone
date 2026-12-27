@@ -1,5 +1,6 @@
 package com.mobilerclone.ui
 
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -10,7 +11,9 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -18,6 +21,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Cloud
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
@@ -26,20 +30,27 @@ import androidx.compose.material.icons.filled.FileOpen
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.PhoneAndroid
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.VerifiedUser
+import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.ExposedDropdownMenuBox
+import androidx.compose.material3.ExposedDropdownMenuDefaults
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.MenuAnchorType
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
@@ -61,11 +72,15 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.mobilerclone.rclone.BackendOptionSpec
+import com.mobilerclone.rclone.BackendSchema
 import com.mobilerclone.rclone.BackendTemplate
 import com.mobilerclone.rclone.CryptSetupRequest
 import com.mobilerclone.rclone.RcloneConfigHelper
 import com.mobilerclone.rclone.RemoteInfo
+import com.mobilerclone.rclone.ValidationResult
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
@@ -81,10 +96,14 @@ fun RemotesScreen(
     val scope = rememberCoroutineScope()
     var showSecurityDialog by remember { mutableStateOf(false) }
     var editRemoteTarget by remember { mutableStateOf<Pair<String?, Map<String, String>>?>(null) }
-    var showCryptDialog by remember { mutableStateOf<String?>(null) } // prefilled base remote
+    var showCryptDialog by remember { mutableStateOf<String?>(null) }
     var showImportConfDialog by remember { mutableStateOf(false) }
     var showExportVaultDialog by remember { mutableStateOf(false) }
     var deleteConfirmRemote by remember { mutableStateOf<RemoteInfo?>(null) }
+
+    val configuredRemoteNames = remember(state.remotes) {
+        state.remotes.map { it.name.lowercase() }.toSet()
+    }
 
     LaunchedEffect(importedConfText) {
         if (!importedConfText.isNullOrBlank()) {
@@ -178,6 +197,15 @@ fun RemotesScreen(
             }
 
             items(state.remotes, key = { it.name }) { remote ->
+                val missingBaseRemote = remember(remote, configuredRemoteNames) {
+                    if (remote.isCrypt && remote.targetRemote.contains(':')) {
+                        val base = remote.targetRemote.substringBefore(':').trim()
+                        if (base.isNotEmpty() && !base.startsWith("/") && base.lowercase() !in configuredRemoteNames) {
+                            base
+                        } else null
+                    } else null
+                }
+
                 Card(modifier = Modifier.fillMaxWidth()) {
                     Column(modifier = Modifier.padding(14.dp)) {
                         Row(
@@ -207,6 +235,25 @@ fun RemotesScreen(
                                 )
                             }
                         }
+
+                        if (missingBaseRemote != null) {
+                            Spacer(Modifier.height(6.dp))
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Icon(
+                                    Icons.Default.Warning,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.error,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(Modifier.width(6.dp))
+                                Text(
+                                    text = "Target remote \"$missingBaseRemote\" not found in config — tap Edit to fix",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.error
+                                )
+                            }
+                        }
+
                         Spacer(Modifier.height(10.dp))
                         FlowRow(
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -342,7 +389,7 @@ fun RemotesScreen(
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun AddOrEditRemoteDialog(
     existingName: String?,
@@ -354,20 +401,80 @@ private fun AddOrEditRemoteDialog(
 ) {
     var name by remember { mutableStateOf(existingName.orEmpty()) }
     var selectedType by remember { mutableStateOf(existingConfig["type"] ?: templates.firstOrNull()?.type ?: "s3") }
+    var backendMenuExpanded by remember { mutableStateOf(false) }
+
     val template = templates.firstOrNull { it.type == selectedType }
 
-    var fieldValues by remember(selectedType, existingConfig) {
+    // All configured key -> value entries for this remote (both primary and added options).
+    var valuesMap by remember(selectedType, existingConfig) {
         val init = linkedMapOf<String, String>()
         template?.fields?.forEach { spec ->
-            init[spec.key] = existingConfig[spec.key] ?: spec.defaultValue
+            val v = existingConfig[spec.key] ?: spec.defaultValue
+            if (v.isNotEmpty()) init[spec.key] = v
+        }
+        existingConfig.forEach { (k, v) ->
+            if (k != "type" && v.isNotEmpty()) init[k] = v
         }
         mutableStateOf(init)
     }
 
-    val knownKeys = template?.fields?.map { it.key }?.toSet().orEmpty() + "type"
-    val extraPairs = remember(selectedType, existingConfig) {
-        mutableStateListOf<Pair<String, String>>().apply {
-            existingConfig.filterKeys { it !in knownKeys }.forEach { (k, v) -> add(k to v) }
+    // Track additional option keys explicitly added by the user (or present in existingConfig outside primary fields).
+    val primaryTemplateKeys = remember(selectedType, template) {
+        template?.fields?.map { it.key }?.toSet().orEmpty()
+    }
+    val addedExtraKeys = remember(selectedType, existingConfig) {
+        mutableStateListOf<String>().apply {
+            existingConfig.keys
+                .filter { it != "type" && it !in primaryTemplateKeys }
+                .sorted()
+                .forEach { add(it) }
+        }
+    }
+
+    // Live rclone fs.Registry schema for (selectedType, activeProvider).
+    var schema by remember { mutableStateOf<BackendSchema?>(null) }
+    var isLoadingSchema by remember { mutableStateOf(false) }
+    var validation by remember { mutableStateOf<ValidationResult?>(null) }
+    var showAddOptionPicker by remember { mutableStateOf(false) }
+
+    val activeProvider = remember(schema?.providerKey, valuesMap, selectedType) {
+        val pKey = schema?.providerKey?.takeIf { it.isNotBlank() }
+            ?: when (selectedType) {
+                "s3" -> "provider"
+                "webdav" -> "vendor"
+                else -> ""
+            }
+        if (pKey.isNotEmpty()) valuesMap[pKey].orEmpty() else ""
+    }
+
+    LaunchedEffect(selectedType, activeProvider) {
+        if (selectedType.isBlank()) {
+            schema = null
+            return@LaunchedEffect
+        }
+        isLoadingSchema = true
+        schema = runCatching { controller.backend.backendOptions(selectedType, activeProvider) }.getOrNull()
+        isLoadingSchema = false
+    }
+
+    LaunchedEffect(selectedType, valuesMap) {
+        if (selectedType.isBlank()) {
+            validation = null
+            return@LaunchedEffect
+        }
+        validation = runCatching { controller.backend.validateRemote(selectedType, valuesMap) }.getOrNull()
+    }
+
+    val specByName = remember(schema) {
+        schema?.allOptions?.associateBy { it.name }.orEmpty()
+    }
+
+    // Primary keys: either template fields or the backend's top basic options if it's a custom/untemplated backend.
+    val primaryKeys = remember(selectedType, template, schema) {
+        if (template != null && template.fields.isNotEmpty()) {
+            template.fields.map { it.key }
+        } else {
+            schema?.basicOptions?.take(8)?.map { it.name }.orEmpty()
         }
     }
 
@@ -379,7 +486,7 @@ private fun AddOrEditRemoteDialog(
                 modifier = Modifier
                     .fillMaxWidth()
                     .verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
+                verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 OutlinedTextField(
                     value = name,
@@ -390,43 +497,82 @@ private fun AddOrEditRemoteDialog(
                     modifier = Modifier.fillMaxWidth()
                 )
 
-                Text("Backend Type", style = MaterialTheme.typography.labelMedium)
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                // Backend Type Dropdown
+                ExposedDropdownMenuBox(
+                    expanded = backendMenuExpanded,
+                    onExpandedChange = { backendMenuExpanded = it }
                 ) {
-                    templates.forEach { t ->
-                        FilterChip(
-                            selected = selectedType == t.type,
-                            onClick = { selectedType = t.type },
-                            label = { Text(t.type) }
-                        )
+                    val displayLabel = template?.let { "${it.type} — ${it.displayName}" } ?: selectedType
+                    OutlinedTextField(
+                        value = displayLabel,
+                        onValueChange = {},
+                        readOnly = true,
+                        label = { Text("Remote Type / Provider") },
+                        trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = backendMenuExpanded) },
+                        modifier = Modifier
+                            .menuAnchor(MenuAnchorType.PrimaryNotEditable)
+                            .fillMaxWidth()
+                    )
+                    ExposedDropdownMenu(
+                        expanded = backendMenuExpanded,
+                        onDismissRequest = { backendMenuExpanded = false }
+                    ) {
+                        templates.forEach { t ->
+                            DropdownMenuItem(
+                                text = {
+                                    Column {
+                                        Text("${t.type} — ${t.displayName}", fontWeight = FontWeight.Medium)
+                                        Text(t.category, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    }
+                                },
+                                onClick = {
+                                    selectedType = t.type
+                                    backendMenuExpanded = false
+                                }
+                            )
+                        }
                     }
                 }
-                OutlinedTextField(
-                    value = selectedType,
-                    onValueChange = { selectedType = it.trim() },
-                    label = { Text("Custom rclone backend type") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
 
-                template?.fields?.forEach { spec ->
-                    val current = fieldValues[spec.key].orEmpty()
-                    OutlinedTextField(
-                        value = current,
-                        onValueChange = { v ->
-                            fieldValues = LinkedHashMap(fieldValues).apply { put(spec.key, v) }
+                if (isLoadingSchema) {
+                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                }
+
+                schema?.description?.takeIf { it.isNotBlank() }?.let { desc ->
+                    Text(
+                        text = desc,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+
+                // Primary fields with live rclone schema dropdowns, toggles, and help captions
+                primaryKeys.forEach { key ->
+                    val templateSpec = template?.fields?.firstOrNull { it.key == key }
+                    val regSpec = specByName[key]
+                    val effectiveSpec = regSpec ?: BackendOptionSpec(
+                        name = key,
+                        help = templateSpec?.placeholder.orEmpty(),
+                        type = "string",
+                        default = templateSpec?.defaultValue.orEmpty(),
+                        required = templateSpec?.required ?: false,
+                        isPassword = templateSpec?.obscure ?: false,
+                        sensitive = templateSpec?.secret ?: false
+                    )
+                    val fieldError = validation?.fieldErrors?.get(key)
+
+                    OptionInputRow(
+                        spec = effectiveSpec,
+                        displayLabel = templateSpec?.label ?: key,
+                        value = valuesMap[key].orEmpty(),
+                        errorText = fieldError,
+                        removable = false,
+                        onValueChange = { newVal ->
+                            valuesMap = LinkedHashMap(valuesMap).apply {
+                                if (newVal.isEmpty()) remove(key) else put(key, newVal)
+                            }
                         },
-                        label = { Text(if (spec.required) "${spec.label} *" else spec.label) },
-                        placeholder = { if (spec.placeholder.isNotBlank()) Text(spec.placeholder) },
-                        singleLine = true,
-                        visualTransformation = if (spec.secret && current != "***") {
-                            PasswordVisualTransformation()
-                        } else {
-                            VisualTransformation.None
-                        },
-                        modifier = Modifier.fillMaxWidth()
+                        onRemove = {}
                     )
                 }
 
@@ -440,7 +586,7 @@ private fun AddOrEditRemoteDialog(
                                 "dropbox" -> "https://www.dropbox.com/oauth2/authorize" to ""
                                 else -> "" to ""
                             }
-                            val cid = fieldValues["client_id"].orEmpty().ifBlank { "mobile-rclone-client" }
+                            val cid = valuesMap["client_id"].orEmpty().ifBlank { "mobile-rclone-client" }
                             if (endpoint.isNotBlank()) {
                                 controller.startOAuthFlow(
                                     provider = selectedType,
@@ -449,7 +595,7 @@ private fun AddOrEditRemoteDialog(
                                     scopeStr = scope,
                                     extraParams = mapOf("access_type" to "offline", "prompt" to "consent")
                                 ) { code ->
-                                    fieldValues = LinkedHashMap(fieldValues).apply {
+                                    valuesMap = LinkedHashMap(valuesMap).apply {
                                         put("token", "{\"auth_code\":\"$code\"}")
                                     }
                                 }
@@ -464,58 +610,470 @@ private fun AddOrEditRemoteDialog(
                 }
 
                 HorizontalDivider()
+
+                // Provider-aware Additional Options section (dropdown picker replacing blind text entry)
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text(
-                        "Custom Extra Options",
-                        style = MaterialTheme.typography.labelMedium,
-                        modifier = Modifier.weight(1f)
-                    )
-                    TextButton(onClick = { extraPairs.add("" to "") }) {
-                        Text("+ Add option")
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Additional Options",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        val availCount = (schema?.allOptions?.count { it.name !in primaryKeys && it.name !in addedExtraKeys } ?: 0)
+                        Text(
+                            text = if (activeProvider.isNotBlank()) {
+                                "$availCount accepted options for $selectedType ($activeProvider)"
+                            } else {
+                                "$availCount accepted options for $selectedType"
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    OutlinedButton(onClick = { showAddOptionPicker = true }) {
+                        Icon(Icons.Default.Add, null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Add Option")
                     }
                 }
-                extraPairs.forEachIndexed { idx, (k, v) ->
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+
+                addedExtraKeys.forEach { key ->
+                    val regSpec = specByName[key]
+                    val isUnknown = validation?.unknownKeys?.contains(key) == true
+                    val fieldError = validation?.fieldErrors?.get(key)
+                    val spec = regSpec ?: BackendOptionSpec(
+                        name = key,
+                        help = if (isUnknown) "Not in rclone's known schema for $selectedType" else "Custom option",
+                        type = "string"
+                    )
+                    OptionInputRow(
+                        spec = spec,
+                        displayLabel = key,
+                        value = valuesMap[key].orEmpty(),
+                        errorText = fieldError,
+                        warningText = if (isUnknown) "Unrecognized variable for $selectedType" else null,
+                        removable = true,
+                        onValueChange = { newVal ->
+                            valuesMap = LinkedHashMap(valuesMap).apply {
+                                if (newVal.isEmpty()) remove(key) else put(key, newVal)
+                            }
+                        },
+                        onRemove = {
+                            addedExtraKeys.remove(key)
+                            valuesMap = LinkedHashMap(valuesMap).apply { remove(key) }
+                        }
+                    )
+                }
+
+                // Validation summary warnings (e.g., provider mismatch or unknown keys)
+                val warnings = validation?.warnings.orEmpty()
+                if (warnings.isNotEmpty()) {
+                    Card(
+                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.45f)),
+                        modifier = Modifier.fillMaxWidth()
                     ) {
-                        OutlinedTextField(
-                            value = k,
-                            onValueChange = { extraPairs[idx] = it to v },
-                            label = { Text("Key") },
-                            singleLine = true,
-                            modifier = Modifier.weight(1f)
-                        )
-                        OutlinedTextField(
-                            value = v,
-                            onValueChange = { extraPairs[idx] = k to it },
-                            label = { Text("Value") },
-                            singleLine = true,
-                            modifier = Modifier.weight(1f)
-                        )
+                        Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            warnings.take(3).forEach { w ->
+                                Text("• $w", style = MaterialTheme.typography.bodySmall)
+                            }
+                        }
                     }
                 }
             }
         },
         confirmButton = {
+            val hasBlockingErrors = validation?.valid == false
             TextButton(
-                enabled = name.isNotBlank() && selectedType.isNotBlank(),
+                enabled = name.isNotBlank() && selectedType.isNotBlank() && !hasBlockingErrors,
                 onClick = {
                     val merged = linkedMapOf<String, String>()
-                    fieldValues.forEach { (k, v) -> if (v.isNotBlank()) merged[k] = v }
-                    extraPairs.forEach { (k, v) ->
+                    valuesMap.forEach { (k, v) ->
                         if (k.isNotBlank() && v.isNotBlank()) merged[k.trim()] = v.trim()
                     }
-                    val obscureKeys = template?.fields?.filter { it.obscure }?.map { it.key }.orEmpty()
+                    val obscureKeys = buildList {
+                        template?.fields?.filter { it.obscure }?.forEach { add(it.key) }
+                        schema?.allOptions?.filter { it.isPassword }?.forEach { add(it.name) }
+                    }.distinct()
                     onSave(name.trim(), selectedType.trim(), merged, obscureKeys)
                 }
             ) { Text("Save") }
         },
         dismissButton = {
             TextButton(onClick = onDismiss) { Text("Cancel") }
+        }
+    )
+
+    if (showAddOptionPicker) {
+        val availableOptions = remember(schema, primaryKeys, addedExtraKeys.toList()) {
+            val used = primaryKeys.toSet() + addedExtraKeys.toSet()
+            schema?.allOptions?.filter { it.name !in used }.orEmpty()
+        }
+        OptionPickerDialog(
+            backendType = selectedType,
+            providerName = activeProvider,
+            options = availableOptions,
+            onDismiss = { showAddOptionPicker = false },
+            onSelectOption = { opt ->
+                showAddOptionPicker = false
+                if (opt.name !in addedExtraKeys && opt.name !in primaryKeys) {
+                    addedExtraKeys.add(opt.name)
+                    if (opt.default.isNotBlank() && !valuesMap.containsKey(opt.name)) {
+                        valuesMap = LinkedHashMap(valuesMap).apply { put(opt.name, opt.default) }
+                    }
+                }
+            },
+            onAddCustomKey = { customKey ->
+                val clean = customKey.trim()
+                showAddOptionPicker = false
+                if (clean.isNotEmpty() && clean !in addedExtraKeys && clean !in primaryKeys) {
+                    addedExtraKeys.add(clean)
+                }
+            }
+        )
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun OptionInputRow(
+    spec: BackendOptionSpec,
+    displayLabel: String,
+    value: String,
+    errorText: String? = null,
+    warningText: String? = null,
+    removable: Boolean,
+    onValueChange: (String) -> Unit,
+    onRemove: () -> Unit
+) {
+    Column(modifier = Modifier.fillMaxWidth()) {
+        val labelText = buildString {
+            append(displayLabel)
+            if (spec.required) append(" *")
+            if (spec.type.isNotBlank() && spec.type != "string") append(" (${spec.type})")
+        }
+
+        if (spec.type == "bool") {
+            val checked = when (value.lowercase()) {
+                "true", "1", "yes" -> true
+                "false", "0", "no" -> false
+                else -> spec.default.equals("true", ignoreCase = true)
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(labelText, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                    if (spec.help.isNotBlank()) {
+                        Text(
+                            spec.help,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+                Switch(
+                    checked = checked,
+                    onCheckedChange = { onValueChange(it.toString()) }
+                )
+                if (removable) {
+                    IconButton(onClick = onRemove) {
+                        Icon(Icons.Default.Close, contentDescription = "Remove option")
+                    }
+                }
+            }
+        } else if (spec.examples.isNotEmpty()) {
+            var expanded by remember { mutableStateOf(false) }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                ExposedDropdownMenuBox(
+                    expanded = expanded,
+                    onExpandedChange = { expanded = it },
+                    modifier = Modifier.weight(1f)
+                ) {
+                    OutlinedTextField(
+                        value = value,
+                        onValueChange = { if (!spec.exclusive) onValueChange(it) },
+                        readOnly = spec.exclusive,
+                        label = { Text(labelText) },
+                        placeholder = { if (spec.default.isNotBlank()) Text("Default: ${spec.default}") },
+                        isError = errorText != null,
+                        singleLine = true,
+                        trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = expanded) },
+                        modifier = Modifier
+                            .menuAnchor(
+                                if (spec.exclusive) MenuAnchorType.PrimaryNotEditable else MenuAnchorType.PrimaryEditable
+                            )
+                            .fillMaxWidth()
+                    )
+                    ExposedDropdownMenu(
+                        expanded = expanded,
+                        onDismissRequest = { expanded = false }
+                    ) {
+                        spec.examples.forEach { ex ->
+                            DropdownMenuItem(
+                                text = {
+                                    Column {
+                                        Text(ex.value.ifBlank { "(empty / default)" }, fontWeight = FontWeight.Medium)
+                                        if (ex.help.isNotBlank()) {
+                                            Text(
+                                                ex.help,
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                maxLines = 2,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                    }
+                                },
+                                onClick = {
+                                    onValueChange(ex.value)
+                                    expanded = false
+                                }
+                            )
+                        }
+                    }
+                }
+                if (removable) {
+                    IconButton(onClick = onRemove) {
+                        Icon(Icons.Default.Close, contentDescription = "Remove option")
+                    }
+                }
+            }
+            if (spec.help.isNotBlank() && errorText == null) {
+                Text(
+                    spec.help,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(top = 2.dp)
+                )
+            }
+        } else {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                OutlinedTextField(
+                    value = value,
+                    onValueChange = onValueChange,
+                    label = { Text(labelText) },
+                    placeholder = { if (spec.default.isNotBlank()) Text("Default: ${spec.default}") },
+                    isError = errorText != null,
+                    singleLine = true,
+                    visualTransformation = if ((spec.sensitive || spec.isPassword) && value != "***") {
+                        PasswordVisualTransformation()
+                    } else {
+                        VisualTransformation.None
+                    },
+                    modifier = Modifier.weight(1f)
+                )
+                if (removable) {
+                    IconButton(onClick = onRemove) {
+                        Icon(Icons.Default.Close, contentDescription = "Remove option")
+                    }
+                }
+            }
+            if (spec.help.isNotBlank() && errorText == null) {
+                Text(
+                    spec.help,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(top = 2.dp)
+                )
+            }
+        }
+
+        if (errorText != null) {
+            Text(
+                text = errorText,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.error,
+                modifier = Modifier.padding(top = 2.dp)
+            )
+        } else if (warningText != null) {
+            Text(
+                text = warningText,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.tertiary,
+                modifier = Modifier.padding(top = 2.dp)
+            )
+        }
+    }
+}
+
+@Composable
+private fun OptionPickerDialog(
+    backendType: String,
+    providerName: String,
+    options: List<BackendOptionSpec>,
+    onDismiss: () -> Unit,
+    onSelectOption: (BackendOptionSpec) -> Unit,
+    onAddCustomKey: (String) -> Unit
+) {
+    var query by remember { mutableStateOf("") }
+    var filterMode by remember { mutableStateOf("all") } // "all", "basic", "advanced"
+    var showCustomInput by remember { mutableStateOf(false) }
+    var customKey by remember { mutableStateOf("") }
+
+    val filtered = remember(options, query, filterMode) {
+        val q = query.trim().lowercase()
+        options.filter { opt ->
+            val matchesTab = when (filterMode) {
+                "basic" -> !opt.advanced
+                "advanced" -> opt.advanced
+                else -> true
+            }
+            val matchesQuery = q.isEmpty() ||
+                opt.name.lowercase().contains(q) ||
+                opt.help.lowercase().contains(q)
+            matchesTab && matchesQuery
+        }
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Column {
+                Text("Add Option for $backendType")
+                if (providerName.isNotBlank()) {
+                    Text(
+                        "Provider: $providerName",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+        },
+        text = {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedTextField(
+                    value = query,
+                    onValueChange = { query = it },
+                    placeholder = { Text("Search accepted variables…") },
+                    leadingIcon = { Icon(Icons.Default.Search, null) },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    FilterChip(
+                        selected = filterMode == "all",
+                        onClick = { filterMode = "all" },
+                        label = { Text("All (${options.size})") }
+                    )
+                    FilterChip(
+                        selected = filterMode == "basic",
+                        onClick = { filterMode = "basic" },
+                        label = { Text("Common") }
+                    )
+                    FilterChip(
+                        selected = filterMode == "advanced",
+                        onClick = { filterMode = "advanced" },
+                        label = { Text("Advanced") }
+                    )
+                }
+
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 320.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    if (filtered.isEmpty()) {
+                        item {
+                            Text(
+                                "No matching rclone options found.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(vertical = 12.dp)
+                            )
+                        }
+                    } else {
+                        items(filtered, key = { it.name }) { opt ->
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable { onSelectOption(opt) }
+                                    .padding(vertical = 8.dp, horizontal = 4.dp)
+                            ) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Text(
+                                        text = opt.name,
+                                        fontWeight = FontWeight.SemiBold,
+                                        fontFamily = FontFamily.Monospace,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    Text(
+                                        text = buildString {
+                                            append(opt.type)
+                                            if (opt.advanced) append(" • adv")
+                                        },
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.primary
+                                    )
+                                }
+                                if (opt.help.isNotBlank()) {
+                                    Text(
+                                        text = opt.help,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                if (opt.default.isNotBlank()) {
+                                    Text(
+                                        text = "Default: ${opt.default}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.secondary
+                                    )
+                                }
+                            }
+                            HorizontalDivider(thickness = 0.5.dp)
+                        }
+                    }
+                }
+
+                if (!showCustomInput) {
+                    TextButton(onClick = { showCustomInput = true }) {
+                        Text("Need an unlisted custom variable?")
+                    }
+                } else {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        OutlinedTextField(
+                            value = customKey,
+                            onValueChange = { customKey = it },
+                            label = { Text("Custom key") },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f)
+                        )
+                        TextButton(
+                            enabled = customKey.isNotBlank(),
+                            onClick = { onAddCustomKey(customKey) }
+                        ) { Text("Add") }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) { Text("Close") }
         }
     )
 }

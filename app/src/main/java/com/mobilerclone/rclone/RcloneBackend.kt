@@ -11,6 +11,8 @@ interface RcloneBackend {
     suspend fun init(vaultPath: String, keypairSeedJson: String, defaultLocalRoot: String): InitResult
     suspend fun securityInfo(): SecuritySummary
     suspend fun supportedBackends(): List<BackendTemplate>
+    suspend fun backendOptions(type: String, provider: String = ""): BackendSchema
+    suspend fun validateRemote(type: String, params: Map<String, String>): ValidationResult
 
     suspend fun listRemotes(): List<RemoteInfo>
     suspend fun getRemoteConfig(name: String, redactSecrets: Boolean = true): Map<String, String>

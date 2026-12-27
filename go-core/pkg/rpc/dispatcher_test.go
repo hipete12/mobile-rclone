@@ -118,6 +118,26 @@ func TestRPCFullEndToEndCustomEndpointWorkflow(t *testing.T) {
 	}
 	_ = resp.Body.Close()
 
+	// Query live rclone backend options and validate params over RPC.
+	s3Schema := callMustOK[map[string]any](t, d, "backend_options", map[string]any{
+		"type":     "s3",
+		"provider": "Minio",
+	})
+	if s3Schema["provider_key"] != "provider" {
+		t.Fatalf("expected provider_key=provider for s3, got %v", s3Schema["provider_key"])
+	}
+	valBad := callMustOK[map[string]any](t, d, "validate_remote", map[string]any{
+		"type": "s3",
+		"params": map[string]string{
+			"provider":         "Minio",
+			"force_path_style": "invalid_bool",
+			"endpont":          "http://127.0.0.1:9000",
+		},
+	})
+	if valBad["valid"] != false {
+		t.Fatalf("expected valid=false for invalid s3 config, got %+v", valBad)
+	}
+
 	// Unknown RPC method returns clean JSON error rather than crashing.
 	errRaw := d.Dispatch("does_not_exist", "{}")
 	var errResp Response

@@ -518,7 +518,13 @@ class MainController(
         }
         scope.launch {
             runCatching {
-                backend.saveRemote(name.trim(), type.trim(), params, obscureKeys)
+                val validation = runCatching { backend.validateRemote(type.trim(), params) }.getOrNull()
+                if (validation != null && !validation.valid && validation.fieldErrors.isNotEmpty()) {
+                    val msg = validation.fieldErrors.entries.joinToString("; ") { (k, v) -> "$k: $v" }
+                    throw IllegalArgumentException("Invalid config — $msg")
+                }
+                val mergedObscure = (obscureKeys + (validation?.obscureKeys ?: emptyList())).distinct()
+                backend.saveRemote(name.trim(), type.trim(), params, mergedObscure)
                 backend.listRemotes()
             }.onSuccess { remotes ->
                 _state.update {

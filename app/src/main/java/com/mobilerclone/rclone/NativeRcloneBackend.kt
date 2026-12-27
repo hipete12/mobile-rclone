@@ -69,6 +69,26 @@ class NativeRcloneBackend : RcloneBackend {
 
     override suspend fun supportedBackends(): List<BackendTemplate> = call("supported_backends")
 
+    override suspend fun backendOptions(type: String, provider: String): BackendSchema =
+        call(
+            "backend_options",
+            buildJsonObject {
+                put("type", type)
+                put("provider", provider)
+            }
+        )
+
+    override suspend fun validateRemote(type: String, params: Map<String, String>): ValidationResult =
+        call(
+            "validate_remote",
+            buildJsonObject {
+                put("type", type)
+                putJsonObject("params") {
+                    params.forEach { (k, v) -> put(k, v) }
+                }
+            }
+        )
+
     override suspend fun listRemotes(): List<RemoteInfo> = call("list_remotes")
 
     override suspend fun getRemoteConfig(name: String, redactSecrets: Boolean): Map<String, String> =

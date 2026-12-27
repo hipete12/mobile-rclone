@@ -40,6 +40,48 @@ data class BackendTemplate(
 )
 
 @Serializable
+data class BackendOptionExample(
+    val value: String,
+    val help: String = ""
+)
+
+@Serializable
+data class BackendOptionSpec(
+    val name: String,
+    val help: String = "",
+    val type: String = "string",
+    val default: String = "",
+    val required: Boolean = false,
+    @SerialName("is_password") val isPassword: Boolean = false,
+    val sensitive: Boolean = false,
+    val advanced: Boolean = false,
+    val exclusive: Boolean = false,
+    val provider: String = "",
+    val examples: List<BackendOptionExample> = emptyList()
+)
+
+@Serializable
+data class BackendSchema(
+    val type: String,
+    val description: String = "",
+    val provider: String = "",
+    @SerialName("provider_key") val providerKey: String = "",
+    @SerialName("basic_options") val basicOptions: List<BackendOptionSpec> = emptyList(),
+    @SerialName("advanced_options") val advancedOptions: List<BackendOptionSpec> = emptyList()
+) {
+    val allOptions: List<BackendOptionSpec> get() = basicOptions + advancedOptions
+}
+
+@Serializable
+data class ValidationResult(
+    val valid: Boolean = true,
+    @SerialName("unknown_keys") val unknownKeys: List<String> = emptyList(),
+    @SerialName("field_errors") val fieldErrors: Map<String, String> = emptyMap(),
+    val warnings: List<String> = emptyList(),
+    @SerialName("obscure_keys") val obscureKeys: List<String> = emptyList()
+)
+
+@Serializable
 data class RemoteInfo(
     val name: String,
     val type: String,

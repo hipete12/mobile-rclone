@@ -22,7 +22,6 @@ import (
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/cache"
 	"github.com/rclone/rclone/fs/config"
-	"github.com/rclone/rclone/fs/config/obscure"
 	"github.com/rclone/rclone/fs/operations"
 	rcloneSync "github.com/rclone/rclone/fs/sync"
 )
@@ -275,6 +274,9 @@ func (e *Engine) CreateOrUpdateRemote(name, remoteType string, params map[string
 	for _, k := range obscureKeys {
 		obscureSet[k] = true
 	}
+	for k := range registryPasswordKeys(remoteType) {
+		obscureSet[k] = true
+	}
 
 	// Preserve existing secret values if caller passes "***" sentinel during an edit.
 	existing := make(map[string]string)
@@ -303,7 +305,7 @@ func (e *Engine) CreateOrUpdateRemote(name, remoteType string, params map[string
 			continue
 		}
 		if obscureSet[k] {
-			obs, err := obscure.Obscure(v)
+			obs, err := obscureSecret(v)
 			if err != nil {
 				return fmt.Errorf("engine: obscure %q: %w", k, err)
 			}

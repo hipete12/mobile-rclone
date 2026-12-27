@@ -127,6 +127,26 @@ func (d *Dispatcher) dispatchInner(method string, payload []byte) (any, error) {
 	case "supported_backends":
 		return engine.SupportedBackends(), nil
 
+	case "backend_options":
+		var req struct {
+			Type     string `json:"type"`
+			Provider string `json:"provider"`
+		}
+		if err := unmarshalPayload(payload, &req); err != nil {
+			return nil, err
+		}
+		return engine.GetBackendSchema(req.Type, req.Provider)
+
+	case "validate_remote":
+		var req struct {
+			Type   string            `json:"type"`
+			Params map[string]string `json:"params"`
+		}
+		if err := unmarshalPayload(payload, &req); err != nil {
+			return nil, err
+		}
+		return engine.ValidateRemoteParams(req.Type, req.Params)
+
 	case "generate_secret":
 		var req struct {
 			Bits int `json:"bits"`

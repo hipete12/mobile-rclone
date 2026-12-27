@@ -73,6 +73,29 @@ class FakeRcloneBackend : RcloneBackend {
         BackendTemplate("drive", "Google Drive", "Cloud", supportsOAuth = true)
     )
 
+    override suspend fun backendOptions(type: String, provider: String): com.mobilerclone.rclone.BackendSchema =
+        com.mobilerclone.rclone.BackendSchema(
+            type = type,
+            provider = provider,
+            providerKey = if (type == "s3") "provider" else if (type == "webdav") "vendor" else "",
+            basicOptions = listOf(
+                com.mobilerclone.rclone.BackendOptionSpec(name = "endpoint", type = "string"),
+                com.mobilerclone.rclone.BackendOptionSpec(name = "force_path_style", type = "bool")
+            )
+        )
+
+    override suspend fun validateRemote(type: String, params: Map<String, String>): com.mobilerclone.rclone.ValidationResult {
+        val errors = linkedMapOf<String, String>()
+        val fps = params["force_path_style"]
+        if (!fps.isNullOrBlank() && fps != "true" && fps != "false") {
+            errors["force_path_style"] = "Invalid bool value"
+        }
+        return com.mobilerclone.rclone.ValidationResult(
+            valid = errors.isEmpty(),
+            fieldErrors = errors
+        )
+    }
+
     override suspend fun listRemotes(): List<RemoteInfo> = configs.map { (name, cfg) ->
         val typ = cfg["type"].orEmpty()
         val ep = cfg["endpoint"] ?: cfg["url"] ?: ""
@@ -350,6 +373,18 @@ class MainControllerTest {
         advanceUntilIdle()
         assertNotNull(controller.state.value.errorMessage)
         assertFalse(fake.configs.containsKey("bad-s3"))
+
+        // Reject invalid typed option (e.g. non-boolean force_path_style)
+        controller.clearMessages()
+        controller.saveRemote(
+            name = "bad-bool-s3",
+            type = "s3",
+            params = mapOf("force_path_style" to "maybe"),
+            obscureKeys = emptyList()
+        )
+        advanceUntilIdle()
+        assertNotNull(controller.state.value.errorMessage)
+        assertFalse(fake.configs.containsKey("bad-bool-s3"))
 
         // Save valid custom S3 endpoint remote
         controller.saveRemote(
