@@ -1,15 +1,104 @@
+<?xml version="1.0" encoding="utf-8"?>
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
     android:width="108dp"
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
-    <path
-        android:fillColor="#0F172A"
-        android:pathData="M0,0h108v108h-108z" />
-    <path
-        android:fillColor="#38BDF8"
-        android:pathData="M34,38 h18 l6,8 h18 c3.3,0 6,2.7 6,6 v20 c0,3.3 -2.7,6 -6,6 H34 c-3.3,0 -6,-2.7 -6,-6 V44 c0,-3.3 2.7,-6 6,-6 z" />
-    <path
-        android:fillColor="#0F172A"
-        android:pathData="M54,53 a5,5 0 1,0 0.01,0 z M48,66 c0,-3.3 2.7,-6 6,-6 s6,2.7 6,6 v4 h-12 z" />
+
+    <group
+        android:pivotX="54"
+        android:pivotY="54"
+        android:scaleX="0.88"
+        android:scaleY="0.88"
+        android:translateY="1">
+
+        <!-- Soft ambient drop shadow under folder plate -->
+        <path
+            android:fillColor="#48020617"
+            android:pathData="M34,47 h40 c4.4,0 8,3.6 8,8 v16 c0,4.4 -3.6,8 -8,8 H34 c-4.4,0 -8,-3.6 -8,-8 V55 c0,-4.4 3.6,-8 8,-8 z" />
+
+        <!-- Back folder shell & rounded tab -->
+        <path android:pathData="M33,33 h13.5 c2.2,0 4.2,1.1 5.4,2.9 l2.6,3.9 c0.7,1.0 1.8,1.7 3.0,1.7 H75 c3.9,0 7,3.1 7,7 v21 c0,3.9 -3.1,7 -7,7 H33 c-3.9,0 -7,-3.1 -7,-7 V40 c0,-3.9 3.1,-7 7,-7 z">
+            <aapt:attr name="android:fillColor">
+                <gradient
+                    android:type="linear"
+                    android:startX="26"
+                    android:startY="33"
+                    android:endX="82"
+                    android:endY="76">
+                    <item android:offset="0.0" android:color="#FF1D4ED8" />
+                    <item android:offset="1.0" android:color="#FF4338CA" />
+                </gradient>
+            </aapt:attr>
+        </path>
+
+        <!-- Elevated frosted sheet peeking between back & front folder plates -->
+        <path
+            android:fillColor="#5AE0F2FE"
+            android:pathData="M34,41 h40 c2.2,0 4,1.8 4,4 v4 H30 v-4 c0,-2.2 1.8,-4 4,-4 z" />
+
+        <!-- Front vibrant gradient folder body -->
+        <path android:pathData="M34,44 h40 c4.4,0 8,3.6 8,8 v17 c0,4.4 -3.6,8 -8,8 H34 c-4.4,0 -8,-3.6 -8,-8 V52 c0,-4.4 3.6,-8 8,-8 z">
+            <aapt:attr name="android:fillColor">
+                <gradient
+                    android:type="linear"
+                    android:startX="28"
+                    android:startY="44"
+                    android:endX="80"
+                    android:endY="77">
+                    <item android:offset="0.0" android:color="#FF38BDF8" />
+                    <item android:offset="0.52" android:color="#FF0EA5E9" />
+                    <item android:offset="1.0" android:color="#FF4F46E5" />
+                </gradient>
+            </aapt:attr>
+        </path>
+
+        <!-- Crisp top specular glass highlight on front plate -->
+        <path
+            android:fillColor="#58FFFFFF"
+            android:pathData="M34,44 h40 c4.4,0 8,3.6 8,8 v1.3 c0,-4.4 -3.6,-8 -8,-8 H34 c-4.4,0 -8,3.6 -8,8 V52 c0,-4.4 3.6,-8 8,-8 z" />
+
+        <!-- Dual-arc rclone sync ring (top-right arc + arrowhead) -->
+        <path
+            android:fillColor="#00000000"
+            android:strokeColor="#FFFFFFFF"
+            android:strokeWidth="3.2"
+            android:strokeLineCap="round"
+            android:pathData="M45.6,56.5 A9.6,9.6 0 0,1 62.1,54.8" />
+        <path
+            android:fillColor="#FFFFFFFF"
+            android:pathData="M64.0,51.2 l0.3,6.3 l-5.8,-2.6 z" />
+
+        <!-- Dual-arc rclone sync ring (bottom-left arc + arrowhead) -->
+        <path
+            android:fillColor="#00000000"
+            android:strokeColor="#EBFFFFFF"
+            android:strokeWidth="3.2"
+            android:strokeLineCap="round"
+            android:pathData="M62.4,65.0 A9.6,9.6 0 0,1 45.9,66.7" />
+        <path
+            android:fillColor="#EBFFFFFF"
+            android:pathData="M44.0,70.3 l-0.3,-6.3 l5.8,2.6 z" />
+
+        <!-- Post-quantum vault emerald diamond core -->
+        <path android:pathData="M54,55.2 L59.4,60.75 L54,66.3 L48.6,60.75 Z">
+            <aapt:attr name="android:fillColor">
+                <gradient
+                    android:type="linear"
+                    android:startX="54"
+                    android:startY="55.2"
+                    android:endX="54"
+                    android:endY="66.3">
+                    <item android:offset="0.0" android:color="#FF6EE7B7" />
+                    <item android:offset="1.0" android:color="#FF10B981" />
+                </gradient>
+            </aapt:attr>
+        </path>
+
+        <!-- Inner specular dot -->
+        <path
+            android:fillColor="#F2FFFFFF"
+            android:pathData="M54,58.75 a2.0,2.0 0 1,0 0,4.0 a2.0,2.0 0 1,0 0,-4.0 z" />
+    </group>
 </vector>
