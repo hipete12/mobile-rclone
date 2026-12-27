@@ -1,0 +1,31 @@
+# Gradle & Android
+.gradle/
+**/build/
+local.properties
+*.iml
+.idea/
+captures/
+.cxx/
+*.apk
+*.aab
+*.ap_
+*.dex
+*.keystore
+*.jks
+
+# Native built libraries (built via scripts/build-go.sh or CI)
+app/src/main/jniLibs/
+
+# Go build artifacts
+go-core/bin/
+go-core/*.so
+go-core/*.h
+*.test
+coverage.out
+
+# OS & Editor
+.DS_Store
+Thumbs.db
+*~
+*.swp
+.vscode/
