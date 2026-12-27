@@ -1,0 +1,154 @@
+package com.mobilerclone.rclone
+
+import kotlinx.serialization.SerialName
+import kotlinx.serialization.Serializable
+
+@Serializable
+data class SecuritySummary(
+    @SerialName("vault_kem") val vaultKem: String = "",
+    @SerialName("vault_aead") val vaultAead: String = "",
+    @SerialName("export_kdf") val exportKdf: String = "",
+    @SerialName("transport_tls") val transportTls: String = "",
+    @SerialName("remote_crypt_cipher") val remoteCryptCipher: String = "",
+    @SerialName("plaintext_on_disk") val plaintextOnDisk: Boolean = false
+)
+
+@Serializable
+data class InitResult(
+    @SerialName("keypair_seed_json") val keypairSeedJson: String,
+    @SerialName("security") val security: SecuritySummary = SecuritySummary()
+)
+
+@Serializable
+data class BackendFieldSpec(
+    val key: String,
+    val label: String,
+    val required: Boolean = false,
+    val secret: Boolean = false,
+    val obscure: Boolean = false,
+    @SerialName("default_value") val defaultValue: String = "",
+    val placeholder: String = ""
+)
+
+@Serializable
+data class BackendTemplate(
+    val type: String,
+    @SerialName("display_name") val displayName: String,
+    val category: String,
+    @SerialName("supports_oauth") val supportsOAuth: Boolean = false,
+    val fields: List<BackendFieldSpec> = emptyList()
+)
+
+@Serializable
+data class RemoteInfo(
+    val name: String,
+    val type: String,
+    @SerialName("target_remote") val targetRemote: String = "",
+    val endpoint: String = "",
+    @SerialName("is_default_local") val isDefaultLocal: Boolean = false,
+    @SerialName("is_crypt") val isCrypt: Boolean = false,
+    @SerialName("supports_oauth") val supportsOAuth: Boolean = false,
+    @SerialName("has_custom_endpoint") val hasCustomEndpoint: Boolean = false
+)
+
+@Serializable
+data class FileEntry(
+    val name: String,
+    val path: String,
+    val size: Long = 0,
+    @SerialName("mime_type") val mimeType: String = "application/octet-stream",
+    @SerialName("mod_time_millis") val modTimeMillis: Long = 0,
+    @SerialName("is_dir") val isDir: Boolean = false
+)
+
+@Serializable
+data class CryptSetupRequest(
+    val name: String,
+    @SerialName("target_remote") val targetRemote: String,
+    val password: String,
+    val salt: String = "",
+    @SerialName("filename_encryption") val filenameEncryption: String = "standard",
+    @SerialName("directory_name_encryption") val directoryNameEncryption: Boolean = true,
+    @SerialName("filename_encoding") val filenameEncoding: String = ""
+)
+
+@Serializable
+data class StreamRegistration(
+    val token: String,
+    val url: String,
+    @SerialName("mime_type") val mimeType: String,
+    val size: Long,
+    @SerialName("file_name") val fileName: String
+)
+
+@Serializable
+data class HandleInfo(
+    @SerialName("handle_id") val handleId: Long,
+    val size: Long,
+    @SerialName("mime_type") val mimeType: String,
+    @SerialName("file_name") val fileName: String
+)
+
+@Serializable
+data class TransferJob(
+    val id: String,
+    val operation: String,
+    @SerialName("src_remote") val srcRemote: String,
+    @SerialName("src_path") val srcPath: String,
+    @SerialName("dst_remote") val dstRemote: String,
+    @SerialName("dst_path") val dstPath: String,
+    @SerialName("is_dir") val isDir: Boolean = false,
+    val status: String,
+    @SerialName("total_bytes") val totalBytes: Long = 0,
+    @SerialName("transferred_bytes") val transferredBytes: Long = 0,
+    @SerialName("started_at_millis") val startedAtMillis: Long = 0,
+    @SerialName("finished_at_millis") val finishedAtMillis: Long = 0,
+    val error: String = ""
+)
+
+@Serializable
+data class GeneratedSecret(
+    val secret: String,
+    val bits: Int,
+    @SerialName("entropy_bits") val entropyBits: Double
+)
+
+@Serializable
+data class EntropyEstimate(
+    @SerialName("classical_bits") val classicalBits: Double,
+    @SerialName("pq_bits") val pqBits: Double
+)
+
+@Serializable
+data class OAuthStartResult(
+    @SerialName("auth_url") val authUrl: String,
+    @SerialName("redirect_uri") val redirectUri: String,
+    val state: String
+)
+
+@Serializable
+data class OAuthWaitResult(
+    val code: String = "",
+    val state: String = "",
+    val error: String = "",
+    @SerialName("error_description") val errorDescription: String = ""
+)
+
+enum class ClipboardMode { COPY, CUT }
+
+data class ClipboardEntry(
+    val remote: String,
+    val entry: FileEntry
+)
+
+data class ClipboardState(
+    val mode: ClipboardMode,
+    val items: List<ClipboardEntry>
+)
+
+enum class OpenStrategy {
+    IN_APP_TEXT_EDITOR,
+    HTTP_STREAM,
+    PROXY_CONTENT_URI,
+    DOWNLOAD_CACHE
+}

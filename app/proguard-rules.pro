@@ -1,0 +1,2 @@
+-keep class com.mobilerclone.rclone.RcloneNative { *; }
+-keep class com.mobilerclone.rclone.** { *; }

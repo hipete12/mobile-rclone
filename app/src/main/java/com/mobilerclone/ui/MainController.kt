@@ -1,0 +1,682 @@
+package com.mobilerclone.ui
+
+import com.mobilerclone.rclone.BackendTemplate
+import com.mobilerclone.rclone.ClipboardEntry
+import com.mobilerclone.rclone.ClipboardMode
+import com.mobilerclone.rclone.ClipboardState
+import com.mobilerclone.rclone.CryptSetupRequest
+import com.mobilerclone.rclone.FileEntry
+import com.mobilerclone.rclone.OpenStrategy
+import com.mobilerclone.rclone.RcloneBackend
+import com.mobilerclone.rclone.RcloneConfigHelper
+import com.mobilerclone.rclone.RemoteInfo
+import com.mobilerclone.rclone.SecuritySummary
+import com.mobilerclone.rclone.StreamRegistration
+import com.mobilerclone.rclone.TransferJob
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+
+enum class AppTab { EXPLORER, REMOTES, TRANSFERS }
+
+enum class SortOrder { NAME_ASC, NAME_DESC, SIZE_DESC, MODIFIED_DESC }
+
+data class EditorDocument(
+    val remote: String,
+    val path: String,
+    val fileName: String,
+    val content: String,
+    val originalContent: String,
+    val isNew: Boolean
+) {
+    val isDirty: Boolean get() = content != originalContent
+}
+
+data class MainUiState(
+    val isInitializing: Boolean = true,
+    val activeTab: AppTab = AppTab.EXPLORER,
+    val security: SecuritySummary = SecuritySummary(),
+    val templates: List<BackendTemplate> = emptyList(),
+    val remotes: List<RemoteInfo> = emptyList(),
+
+    // Explorer state
+    val currentRemote: String = "local",
+    val currentPath: String = "",
+    val entries: List<FileEntry> = emptyList(),
+    val searchQuery: String = "",
+    val sortOrder: SortOrder = SortOrder.NAME_ASC,
+    val selectedPaths: Set<String> = emptySet(),
+    val clipboard: ClipboardState? = null,
+    val isLoadingFiles: Boolean = false,
+
+    // Editor state
+    val editorDoc: EditorDocument? = null,
+    val isSavingEditor: Boolean = false,
+
+    // Transfers & streaming state
+    val transfers: List<TransferJob> = emptyList(),
+    val activeStream: StreamRegistration? = null,
+
+    // Feedback
+    val statusMessage: String? = null,
+    val errorMessage: String? = null
+) {
+    val visibleEntries: List<FileEntry>
+        get() {
+            val filtered = if (searchQuery.isBlank()) {
+                entries
+            } else {
+                val q = searchQuery.trim().lowercase()
+                entries.filter { it.name.lowercase().contains(q) }
+            }
+            val dirs = filtered.filter { it.isDir }
+            val files = filtered.filterNot { it.isDir }
+            val cmp: Comparator<FileEntry> = when (sortOrder) {
+                SortOrder.NAME_ASC -> compareBy(String.CASE_INSENSITIVE_ORDER) { it.name }
+                SortOrder.NAME_DESC -> compareByDescending(String.CASE_INSENSITIVE_ORDER) { it.name }
+                SortOrder.SIZE_DESC -> compareByDescending<FileEntry> { it.size }.thenBy(String.CASE_INSENSITIVE_ORDER) { it.name }
+                SortOrder.MODIFIED_DESC -> compareByDescending<FileEntry> { it.modTimeMillis }.thenBy(String.CASE_INSENSITIVE_ORDER) { it.name }
+            }
+            return dirs.sortedWith(cmp) + files.sortedWith(cmp)
+        }
+}
+
+sealed class UiEvent {
+    data class OpenStreamUrl(val registration: StreamRegistration) : UiEvent()
+    data class OpenProxyContent(val remote: String, val entry: FileEntry) : UiEvent()
+    data class DownloadAndOpen(val remote: String, val entry: FileEntry) : UiEvent()
+    data class LaunchOAuthBrowser(val authUrl: String, val provider: String) : UiEvent()
+    data class TransfersStarted(val count: Int) : UiEvent()
+}
+
+class MainController(
+    val backend: RcloneBackend,
+    private val initializer: suspend () -> Unit = {},
+    dispatcher: CoroutineDispatcher = Dispatchers.Main.immediate
+) {
+    private val scope = CoroutineScope(SupervisorJob() + dispatcher)
+    private val _state = MutableStateFlow(MainUiState())
+    val state: StateFlow<MainUiState> = _state.asStateFlow()
+
+    private val _events = MutableSharedFlow<UiEvent>(extraBufferCapacity = 16)
+    val events: SharedFlow<UiEvent> = _events.asSharedFlow()
+
+    fun start() {
+        scope.launch {
+            _state.update { it.copy(isInitializing = true, errorMessage = null) }
+            runCatching {
+                initializer()
+                val sec = backend.securityInfo()
+                val templates = backend.supportedBackends()
+                val remotes = backend.listRemotes()
+                val initialRemote = remotes.firstOrNull { it.isDefaultLocal }?.name
+                    ?: remotes.firstOrNull()?.name
+                    ?: "local"
+                _state.update {
+                    it.copy(
+                        isInitializing = false,
+                        security = sec,
+                        templates = templates,
+                        remotes = remotes,
+                        currentRemote = initialRemote
+                    )
+                }
+                if (remotes.isNotEmpty()) {
+                    loadDirectoryInternal(initialRemote, "")
+                }
+                refreshTransfersInternal()
+            }.onFailure { err ->
+                _state.update {
+                    it.copy(isInitializing = false, errorMessage = err.message ?: "Initialization failed")
+                }
+            }
+        }
+    }
+
+    fun selectTab(tab: AppTab) {
+        _state.update { it.copy(activeTab = tab) }
+        if (tab == AppTab.TRANSFERS) {
+            refreshTransfers()
+        } else if (tab == AppTab.REMOTES) {
+            refreshRemotes()
+        }
+    }
+
+    fun clearMessages() {
+        _state.update { it.copy(statusMessage = null, errorMessage = null) }
+    }
+
+    fun setSearchQuery(query: String) {
+        _state.update { it.copy(searchQuery = query) }
+    }
+
+    fun setSortOrder(order: SortOrder) {
+        _state.update { it.copy(sortOrder = order) }
+    }
+
+    fun refreshRemotes() {
+        scope.launch {
+            runCatching { backend.listRemotes() }
+                .onSuccess { list -> _state.update { it.copy(remotes = list) } }
+                .onFailure { err -> _state.update { it.copy(errorMessage = err.message) } }
+        }
+    }
+
+    fun openRemote(remote: String, path: String = "") {
+        scope.launch {
+            _state.update {
+                it.copy(
+                    activeTab = AppTab.EXPLORER,
+                    currentRemote = remote,
+                    currentPath = path,
+                    selectedPaths = emptySet(),
+                    searchQuery = ""
+                )
+            }
+            loadDirectoryInternal(remote, path)
+        }
+    }
+
+    fun navigateToPath(path: String) {
+        val remote = _state.value.currentRemote
+        scope.launch {
+            _state.update { it.copy(currentPath = path, selectedPaths = emptySet()) }
+            loadDirectoryInternal(remote, path)
+        }
+    }
+
+    fun navigateUp(): Boolean {
+        val cur = _state.value.currentPath
+        if (cur.isEmpty()) return false
+        navigateToPath(RcloneConfigHelper.parentPath(cur))
+        return true
+    }
+
+    fun refreshCurrentDirectory() {
+        val s = _state.value
+        scope.launch { loadDirectoryInternal(s.currentRemote, s.currentPath) }
+    }
+
+    private suspend fun loadDirectoryInternal(remote: String, path: String) {
+        _state.update { it.copy(isLoadingFiles = true, errorMessage = null) }
+        runCatching { backend.list(remote, path) }
+            .onSuccess { items ->
+                _state.update {
+                    it.copy(
+                        currentRemote = remote,
+                        currentPath = path,
+                        entries = items,
+                        isLoadingFiles = false
+                    )
+                }
+            }
+            .onFailure { err ->
+                _state.update {
+                    it.copy(
+                        isLoadingFiles = false,
+                        errorMessage = err.message ?: "Failed to list $remote:$path"
+                    )
+                }
+            }
+    }
+
+    fun toggleSelection(entry: FileEntry) {
+        _state.update { s ->
+            val next = s.selectedPaths.toMutableSet()
+            if (!next.add(entry.path)) next.remove(entry.path)
+            s.copy(selectedPaths = next)
+        }
+    }
+
+    fun clearSelection() {
+        _state.update { it.copy(selectedPaths = emptySet()) }
+    }
+
+    fun selectAllVisible() {
+        _state.update { s ->
+            s.copy(selectedPaths = s.visibleEntries.map { it.path }.toSet())
+        }
+    }
+
+    fun copySelectionToClipboard(mode: ClipboardMode, singleEntry: FileEntry? = null) {
+        val s = _state.value
+        val targets = if (singleEntry != null) {
+            listOf(singleEntry)
+        } else {
+            s.entries.filter { it.path in s.selectedPaths }
+        }
+        if (targets.isEmpty()) return
+        _state.update {
+            it.copy(
+                clipboard = ClipboardState(
+                    mode = mode,
+                    items = targets.map { entry -> ClipboardEntry(s.currentRemote, entry) }
+                ),
+                selectedPaths = emptySet(),
+                statusMessage = "${targets.size} item(s) ready to ${if (mode == ClipboardMode.COPY) "copy" else "move"}"
+            )
+        }
+    }
+
+    fun clearClipboard() {
+        _state.update { it.copy(clipboard = null) }
+    }
+
+    fun pasteClipboardHere() {
+        val s = _state.value
+        val cb = s.clipboard ?: return
+        val op = if (cb.mode == ClipboardMode.COPY) "copy" else "move"
+        val dstRemote = s.currentRemote
+        val dstDir = s.currentPath
+
+        scope.launch {
+            var started = 0
+            var firstError: String? = null
+            for (item in cb.items) {
+                val dstPath = RcloneConfigHelper.joinPath(dstDir, item.entry.name)
+                if (item.remote == dstRemote && item.entry.path == dstPath) {
+                    continue
+                }
+                runCatching {
+                    backend.startTransfer(
+                        operation = op,
+                        srcRemote = item.remote,
+                        srcPath = item.entry.path,
+                        dstRemote = dstRemote,
+                        dstPath = dstPath,
+                        isDir = item.entry.isDir
+                    )
+                    started++
+                }.onFailure { err ->
+                    if (firstError == null) firstError = err.message
+                }
+            }
+            _state.update {
+                it.copy(
+                    clipboard = if (cb.mode == ClipboardMode.CUT && firstError == null) null else it.clipboard,
+                    statusMessage = if (started > 0) "Started $started background $op job(s)" else it.statusMessage,
+                    errorMessage = firstError
+                )
+            }
+            if (started > 0) {
+                _events.tryEmit(UiEvent.TransfersStarted(started))
+                refreshTransfersInternal()
+                loadDirectoryInternal(dstRemote, dstDir)
+            }
+        }
+    }
+
+    fun createFolder(folderName: String) {
+        val trimmed = folderName.trim()
+        if (trimmed.isEmpty() || trimmed.contains('/')) {
+            _state.update { it.copy(errorMessage = "Invalid folder name") }
+            return
+        }
+        val s = _state.value
+        val fullPath = RcloneConfigHelper.joinPath(s.currentPath, trimmed)
+        scope.launch {
+            runCatching { backend.mkdir(s.currentRemote, fullPath) }
+                .onSuccess {
+                    _state.update { it.copy(statusMessage = "Created folder $trimmed") }
+                    loadDirectoryInternal(s.currentRemote, s.currentPath)
+                }
+                .onFailure { err -> _state.update { it.copy(errorMessage = err.message) } }
+        }
+    }
+
+    fun createNewTextFile(fileName: String) {
+        val trimmed = fileName.trim()
+        if (trimmed.isEmpty() || trimmed.contains('/')) {
+            _state.update { it.copy(errorMessage = "Invalid file name") }
+            return
+        }
+        val s = _state.value
+        val fullPath = RcloneConfigHelper.joinPath(s.currentPath, trimmed)
+        _state.update {
+            it.copy(
+                editorDoc = EditorDocument(
+                    remote = s.currentRemote,
+                    path = fullPath,
+                    fileName = trimmed,
+                    content = "",
+                    originalContent = "",
+                    isNew = true
+                )
+            )
+        }
+    }
+
+    fun openTextEditor(entry: FileEntry) {
+        val remote = _state.value.currentRemote
+        scope.launch {
+            _state.update { it.copy(isLoadingFiles = true, errorMessage = null) }
+            runCatching { backend.readText(remote, entry.path) }
+                .onSuccess { text ->
+                    _state.update {
+                        it.copy(
+                            isLoadingFiles = false,
+                            editorDoc = EditorDocument(
+                                remote = remote,
+                                path = entry.path,
+                                fileName = entry.name,
+                                content = text,
+                                originalContent = text,
+                                isNew = false
+                            )
+                        )
+                    }
+                }
+                .onFailure { err ->
+                    _state.update {
+                        it.copy(
+                            isLoadingFiles = false,
+                            errorMessage = err.message ?: "Unable to open text file"
+                        )
+                    }
+                }
+        }
+    }
+
+    fun updateEditorContent(newContent: String) {
+        _state.update { s ->
+            s.copy(editorDoc = s.editorDoc?.copy(content = newContent))
+        }
+    }
+
+    fun saveEditorDocument(closeAfterSave: Boolean = false) {
+        val doc = _state.value.editorDoc ?: return
+        scope.launch {
+            _state.update { it.copy(isSavingEditor = true, errorMessage = null) }
+            runCatching { backend.writeText(doc.remote, doc.path, doc.content) }
+                .onSuccess {
+                    _state.update {
+                        it.copy(
+                            isSavingEditor = false,
+                            editorDoc = if (closeAfterSave) null else doc.copy(originalContent = doc.content, isNew = false),
+                            statusMessage = "Saved ${doc.fileName}"
+                        )
+                    }
+                    loadDirectoryInternal(_state.value.currentRemote, _state.value.currentPath)
+                }
+                .onFailure { err ->
+                    _state.update {
+                        it.copy(isSavingEditor = false, errorMessage = err.message ?: "Save failed")
+                    }
+                }
+        }
+    }
+
+    fun closeEditor() {
+        _state.update { it.copy(editorDoc = null) }
+    }
+
+    fun renameEntry(entry: FileEntry, newName: String) {
+        val trimmed = newName.trim()
+        if (trimmed.isEmpty() || trimmed.contains('/')) {
+            _state.update { it.copy(errorMessage = "Invalid name") }
+            return
+        }
+        val s = _state.value
+        val newPath = RcloneConfigHelper.joinPath(RcloneConfigHelper.parentPath(entry.path), trimmed)
+        scope.launch {
+            runCatching { backend.rename(s.currentRemote, entry.path, newPath, entry.isDir) }
+                .onSuccess {
+                    _state.update { it.copy(statusMessage = "Renamed to $trimmed") }
+                    loadDirectoryInternal(s.currentRemote, s.currentPath)
+                }
+                .onFailure { err -> _state.update { it.copy(errorMessage = err.message) } }
+        }
+    }
+
+    fun deleteEntries(entries: List<FileEntry>) {
+        if (entries.isEmpty()) return
+        val s = _state.value
+        scope.launch {
+            var deleted = 0
+            var firstError: String? = null
+            for (entry in entries) {
+                runCatching { backend.delete(s.currentRemote, entry.path, entry.isDir) }
+                    .onSuccess { deleted++ }
+                    .onFailure { err -> if (firstError == null) firstError = err.message }
+            }
+            _state.update {
+                it.copy(
+                    selectedPaths = emptySet(),
+                    statusMessage = if (deleted > 0) "Deleted $deleted item(s)" else it.statusMessage,
+                    errorMessage = firstError
+                )
+            }
+            loadDirectoryInternal(s.currentRemote, s.currentPath)
+        }
+    }
+
+    fun openFile(entry: FileEntry, forcedStrategy: OpenStrategy? = null) {
+        if (entry.isDir) {
+            navigateToPath(entry.path)
+            return
+        }
+        val strategy = forcedStrategy ?: RcloneConfigHelper.chooseOpenStrategy(entry)
+        val remote = _state.value.currentRemote
+        when (strategy) {
+            OpenStrategy.IN_APP_TEXT_EDITOR -> openTextEditor(entry)
+            OpenStrategy.HTTP_STREAM -> {
+                scope.launch {
+                    runCatching { backend.registerStream(remote, entry.path) }
+                        .onSuccess { reg ->
+                            _state.update { it.copy(activeStream = reg, statusMessage = "Streaming ${reg.fileName}") }
+                            _events.tryEmit(UiEvent.OpenStreamUrl(reg))
+                        }
+                        .onFailure { err -> _state.update { it.copy(errorMessage = err.message) } }
+                }
+            }
+            OpenStrategy.PROXY_CONTENT_URI -> {
+                _events.tryEmit(UiEvent.OpenProxyContent(remote, entry))
+            }
+            OpenStrategy.DOWNLOAD_CACHE -> {
+                _events.tryEmit(UiEvent.DownloadAndOpen(remote, entry))
+            }
+        }
+    }
+
+    fun stopActiveStream() {
+        val active = _state.value.activeStream ?: return
+        scope.launch {
+            runCatching { backend.revokeStream(active.token) }
+            _state.update { it.copy(activeStream = null, statusMessage = "Stream stopped") }
+        }
+    }
+
+    // --- Remote Management ---
+
+    fun saveRemote(
+        name: String,
+        type: String,
+        params: Map<String, String>,
+        obscureKeys: List<String>
+    ) {
+        if (!RcloneConfigHelper.isValidRemoteName(name)) {
+            _state.update { it.copy(errorMessage = "Invalid remote name. Use letters, digits, '.', '_', '-'") }
+            return
+        }
+        val endpointUrl = params["endpoint"] ?: params["url"]
+        if (!endpointUrl.isNullOrBlank()) {
+            val err = RcloneConfigHelper.validateEndpointUrl(endpointUrl)
+            if (err != null) {
+                _state.update { it.copy(errorMessage = err) }
+                return
+            }
+        }
+        scope.launch {
+            runCatching {
+                backend.saveRemote(name.trim(), type.trim(), params, obscureKeys)
+                backend.listRemotes()
+            }.onSuccess { remotes ->
+                _state.update {
+                    it.copy(remotes = remotes, statusMessage = "Saved remote $name")
+                }
+            }.onFailure { err ->
+                _state.update { it.copy(errorMessage = err.message) }
+            }
+        }
+    }
+
+    fun setupCryptRemote(request: CryptSetupRequest) {
+        if (!RcloneConfigHelper.isValidRemoteName(request.name)) {
+            _state.update { it.copy(errorMessage = "Invalid crypt remote name") }
+            return
+        }
+        scope.launch {
+            runCatching {
+                backend.setupCrypt(request)
+                backend.listRemotes()
+            }.onSuccess { remotes ->
+                _state.update {
+                    it.copy(remotes = remotes, statusMessage = "Created encrypted remote ${request.name}")
+                }
+            }.onFailure { err ->
+                _state.update { it.copy(errorMessage = err.message) }
+            }
+        }
+    }
+
+    fun deleteRemote(name: String) {
+        scope.launch {
+            runCatching {
+                backend.deleteRemote(name)
+                backend.listRemotes()
+            }.onSuccess { remotes ->
+                val nextRemote = if (_state.value.currentRemote == name) {
+                    remotes.firstOrNull()?.name ?: "local"
+                } else {
+                    _state.value.currentRemote
+                }
+                _state.update {
+                    it.copy(
+                        remotes = remotes,
+                        currentRemote = nextRemote,
+                        statusMessage = "Removed remote $name"
+                    )
+                }
+            }.onFailure { err ->
+                _state.update { it.copy(errorMessage = err.message) }
+            }
+        }
+    }
+
+    fun testRemote(name: String) {
+        scope.launch {
+            runCatching { backend.testRemote(name) }
+                .onSuccess { _state.update { it.copy(statusMessage = "Connection to $name succeeded") } }
+                .onFailure { err -> _state.update { it.copy(errorMessage = "Connection to $name failed: ${err.message}") } }
+        }
+    }
+
+    fun importRcloneConf(content: String, merge: Boolean) {
+        scope.launch {
+            runCatching {
+                val count = backend.importConf(content, merge)
+                val remotes = backend.listRemotes()
+                count to remotes
+            }.onSuccess { (count, remotes) ->
+                _state.update {
+                    it.copy(
+                        remotes = remotes,
+                        statusMessage = "Imported $count remote(s) into PQ-encrypted vault"
+                    )
+                }
+            }.onFailure { err ->
+                _state.update { it.copy(errorMessage = err.message) }
+            }
+        }
+    }
+
+    fun importPqVault(passphrase: String, vaultB64: String, merge: Boolean) {
+        scope.launch {
+            runCatching {
+                val count = backend.importPqVault(passphrase, vaultB64, merge)
+                val remotes = backend.listRemotes()
+                count to remotes
+            }.onSuccess { (count, remotes) ->
+                _state.update {
+                    it.copy(
+                        remotes = remotes,
+                        statusMessage = "Decrypted & imported $count remote(s) from PQ vault"
+                    )
+                }
+            }.onFailure { err ->
+                _state.update { it.copy(errorMessage = err.message) }
+            }
+        }
+    }
+
+    fun startOAuthFlow(
+        provider: String,
+        authEndpoint: String,
+        clientId: String,
+        scopeStr: String,
+        extraParams: Map<String, String> = emptyMap(),
+        onCodeReceived: (String) -> Unit
+    ) {
+        scope.launch {
+            runCatching {
+                val started = backend.oauthStart(
+                    port = 53682,
+                    authEndpoint = authEndpoint,
+                    clientId = clientId,
+                    scope = scopeStr,
+                    extraParams = extraParams
+                )
+                _events.tryEmit(UiEvent.LaunchOAuthBrowser(started.authUrl, provider))
+                backend.oauthWait(180)
+            }.onSuccess { res ->
+                if (res.error.isNotBlank()) {
+                    _state.update { it.copy(errorMessage = "OAuth error: ${res.error} ${res.errorDescription}") }
+                } else if (res.code.isNotBlank()) {
+                    _state.update { it.copy(statusMessage = "OAuth2 authorization code captured for $provider") }
+                    onCodeReceived(res.code)
+                }
+            }.onFailure { err ->
+                _state.update { it.copy(errorMessage = "OAuth failed: ${err.message}") }
+            }
+        }
+    }
+
+    // --- Transfers ---
+
+    fun refreshTransfers() {
+        scope.launch { refreshTransfersInternal() }
+    }
+
+    private suspend fun refreshTransfersInternal() {
+        runCatching { backend.listTransfers() }
+            .onSuccess { jobs -> _state.update { it.copy(transfers = jobs) } }
+    }
+
+    fun cancelTransfer(id: String) {
+        scope.launch {
+            runCatching { backend.cancelTransfer(id) }
+            refreshTransfersInternal()
+        }
+    }
+
+    fun clearFinishedTransfers() {
+        scope.launch {
+            runCatching { backend.clearFinishedTransfers() }
+            refreshTransfersInternal()
+        }
+    }
+
+    fun dispose() {
+        scope.cancel()
+    }
+}

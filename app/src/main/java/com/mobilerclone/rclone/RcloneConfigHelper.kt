@@ -1,0 +1,170 @@
+package com.mobilerclone.rclone
+
+import java.net.URI
+import kotlin.math.ln
+import kotlin.math.pow
+
+data class ParsedConfSection(
+    val name: String,
+    val type: String,
+    val endpoint: String,
+    val keyCount: Int
+)
+
+object RcloneConfigHelper {
+    private val validNameRegex = Regex("^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+
+    private val textExtensions = setOf(
+        "txt", "md", "markdown", "json", "yaml", "yml", "toml", "ini", "conf", "cfg",
+        "log", "csv", "xml", "html", "htm", "css", "js", "ts", "kt", "kts", "java",
+        "go", "rs", "py", "sh", "bash", "c", "h", "cpp", "hpp", "sql", "env", "properties"
+    )
+
+    private val streamMediaMimePrefixes = listOf("video/", "audio/")
+
+    private val proxyFriendlyMimeTypes = setOf(
+        "application/pdf",
+        "image/jpeg",
+        "image/png",
+        "image/webp",
+        "image/gif",
+        "image/bmp"
+    )
+
+    fun isValidRemoteName(name: String): Boolean = validNameRegex.matches(name.trim())
+
+    fun validateEndpointUrl(rawUrl: String): String? {
+        val trimmed = rawUrl.trim()
+        if (trimmed.isEmpty()) return null
+        return try {
+            val uri = URI(trimmed)
+            val scheme = uri.scheme?.lowercase()
+            if (scheme != "http" && scheme != "https") {
+                "Endpoint URL must start with http:// or https://"
+            } else if (uri.host.isNullOrBlank()) {
+                "Endpoint URL must include a host"
+            } else {
+                null
+            }
+        } catch (_: Exception) {
+            "Malformed endpoint URL"
+        }
+    }
+
+    /**
+     * Parses a standard rclone.conf INI string to preview remote sections prior to import.
+     */
+    fun previewRcloneConf(confText: String): List<ParsedConfSection> {
+        val sections = mutableListOf<ParsedConfSection>()
+        var currentName: String? = null
+        val currentMap = linkedMapOf<String, String>()
+
+        fun flush() {
+            val name = currentName ?: return
+            if (currentMap.isNotEmpty()) {
+                val type = currentMap["type"].orEmpty()
+                val endpoint = currentMap["endpoint"]
+                    ?: currentMap["url"]
+                    ?: currentMap["host"]
+                    ?: currentMap["remote"].orEmpty()
+                sections += ParsedConfSection(
+                    name = name,
+                    type = type,
+                    endpoint = endpoint,
+                    keyCount = currentMap.size
+                )
+            }
+            currentMap.clear()
+        }
+
+        confText.lineSequence().forEach { rawLine ->
+            val line = rawLine.trim()
+            if (line.isEmpty() || line.startsWith("#") || line.startsWith(";")) return@forEach
+            if (line.startsWith("[") && line.endsWith("]") && line.length > 2) {
+                flush()
+                currentName = line.substring(1, line.length - 1).trim()
+            } else if (currentName != null) {
+                val eq = line.indexOf('=')
+                if (eq > 0) {
+                    val key = line.substring(0, eq).trim()
+                    val value = line.substring(eq + 1).trim()
+                    if (key.isNotEmpty()) currentMap[key] = value
+                }
+            }
+        }
+        flush()
+        return sections
+    }
+
+    fun chooseOpenStrategy(entry: FileEntry): OpenStrategy {
+        val ext = entry.name.substringAfterLast('.', "").lowercase()
+        val mime = entry.mimeType.lowercase()
+
+        if (mime.startsWith("text/") || ext in textExtensions) {
+            return OpenStrategy.IN_APP_TEXT_EDITOR
+        }
+        if (streamMediaMimePrefixes.any { mime.startsWith(it) }) {
+            return OpenStrategy.HTTP_STREAM
+        }
+        if (mime in proxyFriendlyMimeTypes || mime.startsWith("image/")) {
+            return OpenStrategy.PROXY_CONTENT_URI
+        }
+        return OpenStrategy.DOWNLOAD_CACHE
+    }
+
+    fun joinPath(parent: String, childName: String): String {
+        val p = parent.trim().trim('/')
+        val c = childName.trim().trim('/')
+        return when {
+            p.isEmpty() -> c
+            c.isEmpty() -> p
+            else -> "$p/$c"
+        }
+    }
+
+    fun parentPath(path: String): String {
+        val clean = path.trim().trim('/')
+        if (clean.isEmpty() || !clean.contains('/')) return ""
+        return clean.substringBeforeLast('/')
+    }
+
+    fun breadcrumbs(remote: String, path: String): List<Pair<String, String>> {
+        val result = mutableListOf(remote to "")
+        val clean = path.trim().trim('/')
+        if (clean.isEmpty()) return result
+        val acc = StringBuilder()
+        clean.split('/').filter { it.isNotEmpty() }.forEach { seg ->
+            if (acc.isNotEmpty()) acc.append('/')
+            acc.append(seg)
+            result += seg to acc.toString()
+        }
+        return result
+    }
+
+    fun formatBytes(bytes: Long): String {
+        if (bytes < 0) return "—"
+        if (bytes < 1024) return "$bytes B"
+        val units = arrayOf("B", "KB", "MB", "GB", "TB")
+        val exp = (ln(bytes.toDouble()) / ln(1024.0)).toInt().coerceIn(1, units.lastIndex)
+        val value = bytes / 1024.0.pow(exp.toDouble())
+        return String.format(java.util.Locale.US, "%.1f %s", value, units[exp])
+    }
+
+    /**
+     * Encodes/decodes Android DocumentsProvider document IDs cleanly as "remote::relPath".
+     */
+    fun encodeDocumentId(remote: String, relPath: String): String {
+        val clean = relPath.trim().trim('/')
+        return "$remote::$clean"
+    }
+
+    fun decodeDocumentId(documentId: String): Pair<String, String> {
+        val idx = documentId.indexOf("::")
+        if (idx <= 0) {
+            return documentId.trimEnd(':') to ""
+        }
+        val remote = documentId.substring(0, idx)
+        val relPath = documentId.substring(idx + 2).trim('/')
+        return remote to relPath
+    }
+}

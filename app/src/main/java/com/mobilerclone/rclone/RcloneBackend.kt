@@ -1,0 +1,76 @@
+package com.mobilerclone.rclone
+
+class RcloneException(message: String) : Exception(message)
+
+/**
+ * High-level asynchronous interface to the embedded rclone core.
+ * Abstracted as an interface so ViewModels, DocumentsProvider helpers, and
+ * UI flows can be thoroughly unit-tested with custom mock endpoints and configs.
+ */
+interface RcloneBackend {
+    suspend fun init(vaultPath: String, keypairSeedJson: String, defaultLocalRoot: String): InitResult
+    suspend fun securityInfo(): SecuritySummary
+    suspend fun supportedBackends(): List<BackendTemplate>
+
+    suspend fun listRemotes(): List<RemoteInfo>
+    suspend fun getRemoteConfig(name: String, redactSecrets: Boolean = true): Map<String, String>
+    suspend fun saveRemote(
+        name: String,
+        type: String,
+        params: Map<String, String>,
+        obscureKeys: List<String> = emptyList()
+    )
+    suspend fun setupCrypt(request: CryptSetupRequest)
+    suspend fun deleteRemote(name: String)
+    suspend fun testRemote(name: String)
+
+    suspend fun importConf(content: String, merge: Boolean): Int
+    suspend fun exportConf(): String
+    suspend fun exportPqVault(passphrase: String): String
+    suspend fun importPqVault(passphrase: String, vaultB64: String, merge: Boolean): Int
+
+    suspend fun list(remote: String, path: String): List<FileEntry>
+    suspend fun stat(remote: String, path: String): FileEntry
+    suspend fun readText(remote: String, path: String, maxBytes: Long = 4L * 1024 * 1024): String
+    suspend fun writeText(remote: String, path: String, content: String)
+    suspend fun mkdir(remote: String, path: String)
+    suspend fun delete(remote: String, path: String, isDir: Boolean)
+    suspend fun rename(remote: String, oldPath: String, newPath: String, isDir: Boolean)
+    suspend fun copy(srcRemote: String, srcPath: String, dstRemote: String, dstPath: String, isDir: Boolean)
+    suspend fun move(srcRemote: String, srcPath: String, dstRemote: String, dstPath: String, isDir: Boolean)
+    suspend fun downloadLocal(remote: String, path: String, destLocalPath: String): Long
+    suspend fun uploadLocal(localPath: String, remote: String, path: String)
+
+    suspend fun registerStream(remote: String, path: String): StreamRegistration
+    suspend fun revokeStream(token: String)
+
+    suspend fun openHandle(remote: String, path: String): HandleInfo
+    fun readHandleBytesSync(handleId: Long, offset: Long, length: Int): ByteArray?
+    suspend fun closeHandle(handleId: Long)
+
+    suspend fun startTransfer(
+        operation: String,
+        srcRemote: String,
+        srcPath: String,
+        dstRemote: String,
+        dstPath: String,
+        isDir: Boolean
+    ): TransferJob
+    suspend fun getTransfer(id: String): TransferJob
+    suspend fun listTransfers(): List<TransferJob>
+    suspend fun cancelTransfer(id: String): Boolean
+    suspend fun clearFinishedTransfers()
+
+    suspend fun generateSecret(bits: Int = 256): GeneratedSecret
+    suspend fun estimateEntropy(password: String): EntropyEstimate
+
+    suspend fun oauthStart(
+        port: Int,
+        authEndpoint: String,
+        clientId: String,
+        scope: String,
+        extraParams: Map<String, String> = emptyMap()
+    ): OAuthStartResult
+    suspend fun oauthWait(timeoutSeconds: Int = 180): OAuthWaitResult
+    suspend fun oauthClose()
+}

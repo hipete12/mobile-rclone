@@ -1,0 +1,482 @@
+package com.mobilerclone.ui
+
+import com.mobilerclone.rclone.BackendTemplate
+import com.mobilerclone.rclone.ClipboardMode
+import com.mobilerclone.rclone.CryptSetupRequest
+import com.mobilerclone.rclone.EntropyEstimate
+import com.mobilerclone.rclone.FileEntry
+import com.mobilerclone.rclone.GeneratedSecret
+import com.mobilerclone.rclone.HandleInfo
+import com.mobilerclone.rclone.InitResult
+import com.mobilerclone.rclone.OAuthStartResult
+import com.mobilerclone.rclone.OAuthWaitResult
+import com.mobilerclone.rclone.OpenStrategy
+import com.mobilerclone.rclone.RcloneBackend
+import com.mobilerclone.rclone.RcloneConfigHelper
+import com.mobilerclone.rclone.RcloneException
+import com.mobilerclone.rclone.RemoteInfo
+import com.mobilerclone.rclone.SecuritySummary
+import com.mobilerclone.rclone.StreamRegistration
+import com.mobilerclone.rclone.TransferJob
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.advanceUntilIdle
+import kotlinx.coroutines.test.runTest
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/**
+ * Full in-memory RcloneBackend test double supporting custom endpoints, multiple
+ * remotes, nested directories, crypt wrappers, transfers, streaming tokens, and handles.
+ */
+class FakeRcloneBackend : RcloneBackend {
+    val configs = linkedMapOf<String, MutableMap<String, String>>(
+        "local" to linkedMapOf("type" to "alias", "remote" to "/storage/emulated/0")
+    )
+    // remote -> (path -> bytes; null bytes marks a directory)
+    val files = linkedMapOf<String, LinkedHashMap<String, ByteArray?>>(
+        "local" to linkedMapOf(
+            "Documents" to null,
+            "Documents/welcome.md" to "# Welcome\nLocal file".toByteArray(),
+            "Movies" to null,
+            "Movies/demo.mp4" to ByteArray(2048) { it.toByte() },
+            "guide.pdf" to ByteArray(512) { (it * 3).toByte() }
+        )
+    )
+    val transfers = mutableListOf<TransferJob>()
+    val activeStreams = mutableSetOf<String>()
+    val openHandles = linkedMapOf<Long, ByteArray>()
+    private var nextHandleId = 1L
+    private var nextTxId = 1
+
+    override suspend fun init(vaultPath: String, keypairSeedJson: String, defaultLocalRoot: String): InitResult =
+        InitResult("seed-json", securityInfo())
+
+    override suspend fun securityInfo(): SecuritySummary = SecuritySummary(
+        vaultKem = "ML-KEM-1024 + X25519",
+        vaultAead = "XChaCha20-Poly1305",
+        exportKdf = "Argon2id",
+        transportTls = "TLS 1.3 X25519MLKEM768",
+        remoteCryptCipher = "XSalsa20-Poly1305",
+        plaintextOnDisk = false
+    )
+
+    override suspend fun supportedBackends(): List<BackendTemplate> = listOf(
+        BackendTemplate("s3", "S3 / Custom", "Object Storage"),
+        BackendTemplate("webdav", "WebDAV", "Self-Hosted"),
+        BackendTemplate("drive", "Google Drive", "Cloud", supportsOAuth = true)
+    )
+
+    override suspend fun listRemotes(): List<RemoteInfo> = configs.map { (name, cfg) ->
+        val typ = cfg["type"].orEmpty()
+        val ep = cfg["endpoint"] ?: cfg["url"] ?: ""
+        RemoteInfo(
+            name = name,
+            type = typ,
+            targetRemote = cfg["remote"].orEmpty(),
+            endpoint = ep,
+            isDefaultLocal = name == "local",
+            isCrypt = typ == "crypt",
+            supportsOAuth = typ in setOf("drive", "onedrive", "dropbox"),
+            hasCustomEndpoint = ep.isNotBlank()
+        )
+    }
+
+    override suspend fun getRemoteConfig(name: String, redactSecrets: Boolean): Map<String, String> =
+        configs[name]?.toMap() ?: throw RcloneException("not found")
+
+    override suspend fun saveRemote(name: String, type: String, params: Map<String, String>, obscureKeys: List<String>) {
+        val m = linkedMapOf("type" to type)
+        m.putAll(params)
+        configs[name] = m
+        files.putIfAbsent(name, linkedMapOf())
+    }
+
+    override suspend fun setupCrypt(request: CryptSetupRequest) {
+        configs[request.name] = linkedMapOf(
+            "type" to "crypt",
+            "remote" to request.targetRemote,
+            "filename_encryption" to request.filenameEncryption,
+            "directory_name_encryption" to request.directoryNameEncryption.toString(),
+            "password" to "obscured:${request.password}"
+        )
+        files.putIfAbsent(request.name, linkedMapOf())
+    }
+
+    override suspend fun deleteRemote(name: String) {
+        configs.remove(name)
+        files.remove(name)
+    }
+
+    override suspend fun testRemote(name: String) {
+        if (!configs.containsKey(name)) throw RcloneException("missing remote $name")
+    }
+
+    override suspend fun importConf(content: String, merge: Boolean): Int {
+        val parsed = RcloneConfigHelper.previewRcloneConf(content)
+        if (!merge) {
+            val local = configs["local"]
+            configs.clear()
+            if (local != null) configs["local"] = local
+        }
+        parsed.forEach { sec ->
+            configs[sec.name] = linkedMapOf("type" to sec.type, "endpoint" to sec.endpoint)
+            files.putIfAbsent(sec.name, linkedMapOf())
+        }
+        return parsed.size
+    }
+
+    override suspend fun exportConf(): String =
+        configs.entries.joinToString("\n\n") { (name, kv) ->
+            "[$name]\n" + kv.entries.joinToString("\n") { (k, v) -> "$k = $v" }
+        }
+
+    override suspend fun exportPqVault(passphrase: String): String = "PQVAULT:$passphrase:${exportConf()}"
+
+    override suspend fun importPqVault(passphrase: String, vaultB64: String, merge: Boolean): Int {
+        val prefix = "PQVAULT:$passphrase:"
+        if (!vaultB64.startsWith(prefix)) throw RcloneException("pqvault: authentication failed")
+        return importConf(vaultB64.removePrefix(prefix), merge)
+    }
+
+    override suspend fun list(remote: String, path: String): List<FileEntry> {
+        val map = files[remote] ?: throw RcloneException("remote $remote not found")
+        val clean = path.trim('/')
+        return map.entries.mapNotNull { (p, data) ->
+            val parent = RcloneConfigHelper.parentPath(p)
+            if (parent != clean) return@mapNotNull null
+            val name = p.substringAfterLast('/')
+            val isDir = data == null
+            FileEntry(
+                name = name,
+                path = p,
+                size = data?.size?.toLong() ?: 0L,
+                mimeType = when {
+                    isDir -> "inode/directory"
+                    name.endsWith(".mp4") -> "video/mp4"
+                    name.endsWith(".pdf") -> "application/pdf"
+                    name.endsWith(".md") || name.endsWith(".txt") -> "text/markdown"
+                    else -> "application/octet-stream"
+                },
+                modTimeMillis = 1_700_000_000_000L,
+                isDir = isDir
+            )
+        }
+    }
+
+    override suspend fun stat(remote: String, path: String): FileEntry {
+        val clean = path.trim('/')
+        if (clean.isEmpty()) return FileEntry(remote, "", 0, "inode/directory", 0, true)
+        val map = files[remote] ?: throw RcloneException("remote $remote not found")
+        if (!map.containsKey(clean)) throw RcloneException("not found: $remote:$clean")
+        val data = map[clean]
+        val name = clean.substringAfterLast('/')
+        return FileEntry(
+            name = name,
+            path = clean,
+            size = data?.size?.toLong() ?: 0L,
+            mimeType = if (data == null) "inode/directory" else "application/octet-stream",
+            isDir = data == null
+        )
+    }
+
+    override suspend fun readText(remote: String, path: String, maxBytes: Long): String {
+        val bytes = files[remote]?.get(path.trim('/')) ?: throw RcloneException("not found")
+        return String(bytes, Charsets.UTF_8)
+    }
+
+    override suspend fun writeText(remote: String, path: String, content: String) {
+        files.getOrPut(remote) { linkedMapOf() }[path.trim('/')] = content.toByteArray(Charsets.UTF_8)
+    }
+
+    override suspend fun mkdir(remote: String, path: String) {
+        files.getOrPut(remote) { linkedMapOf() }[path.trim('/')] = null
+    }
+
+    override suspend fun delete(remote: String, path: String, isDir: Boolean) {
+        val clean = path.trim('/')
+        val map = files[remote] ?: return
+        map.remove(clean)
+        if (isDir) {
+            map.keys.filter { it.startsWith("$clean/") }.forEach { map.remove(it) }
+        }
+    }
+
+    override suspend fun rename(remote: String, oldPath: String, newPath: String, isDir: Boolean) {
+        val map = files[remote] ?: return
+        val data = map.remove(oldPath.trim('/'))
+        map[newPath.trim('/')] = data
+    }
+
+    override suspend fun copy(srcRemote: String, srcPath: String, dstRemote: String, dstPath: String, isDir: Boolean) {
+        val data = files[srcRemote]?.get(srcPath.trim('/'))
+        files.getOrPut(dstRemote) { linkedMapOf() }[dstPath.trim('/')] = data?.copyOf()
+    }
+
+    override suspend fun move(srcRemote: String, srcPath: String, dstRemote: String, dstPath: String, isDir: Boolean) {
+        copy(srcRemote, srcPath, dstRemote, dstPath, isDir)
+        delete(srcRemote, srcPath, isDir)
+    }
+
+    override suspend fun downloadLocal(remote: String, path: String, destLocalPath: String): Long =
+        files[remote]?.get(path.trim('/'))?.size?.toLong() ?: 0L
+
+    override suspend fun uploadLocal(localPath: String, remote: String, path: String) {
+        files.getOrPut(remote) { linkedMapOf() }[path.trim('/')] = "uploaded".toByteArray()
+    }
+
+    override suspend fun registerStream(remote: String, path: String): StreamRegistration {
+        val entry = stat(remote, path)
+        val token = "tok-${activeStreams.size + 1}"
+        activeStreams.add(token)
+        return StreamRegistration(
+            token = token,
+            url = "http://127.0.0.1:45123/stream/$token/${entry.name}",
+            mimeType = "video/mp4",
+            size = entry.size,
+            fileName = entry.name
+        )
+    }
+
+    override suspend fun revokeStream(token: String) {
+        activeStreams.remove(token)
+    }
+
+    override suspend fun openHandle(remote: String, path: String): HandleInfo {
+        val data = files[remote]?.get(path.trim('/')) ?: throw RcloneException("not found")
+        val id = nextHandleId++
+        openHandles[id] = data
+        return HandleInfo(id, data.size.toLong(), "application/pdf", path.substringAfterLast('/'))
+    }
+
+    override fun readHandleBytesSync(handleId: Long, offset: Long, length: Int): ByteArray? {
+        val data = openHandles[handleId] ?: return null
+        if (offset >= data.size) return ByteArray(0)
+        val end = minOf(data.size, (offset + length).toInt())
+        return data.copyOfRange(offset.toInt(), end)
+    }
+
+    override suspend fun closeHandle(handleId: Long) {
+        openHandles.remove(handleId)
+    }
+
+    override suspend fun startTransfer(
+        operation: String,
+        srcRemote: String,
+        srcPath: String,
+        dstRemote: String,
+        dstPath: String,
+        isDir: Boolean
+    ): TransferJob {
+        if (operation == "copy") copy(srcRemote, srcPath, dstRemote, dstPath, isDir)
+        else move(srcRemote, srcPath, dstRemote, dstPath, isDir)
+        val job = TransferJob(
+            id = "tx-${nextTxId++}",
+            operation = operation,
+            srcRemote = srcRemote,
+            srcPath = srcPath,
+            dstRemote = dstRemote,
+            dstPath = dstPath,
+            isDir = isDir,
+            status = "completed"
+        )
+        transfers.add(0, job)
+        return job
+    }
+
+    override suspend fun getTransfer(id: String): TransferJob =
+        transfers.first { it.id == id }
+
+    override suspend fun listTransfers(): List<TransferJob> = transfers.toList()
+
+    override suspend fun cancelTransfer(id: String): Boolean = true
+
+    override suspend fun clearFinishedTransfers() {
+        transfers.removeAll { it.status != "running" }
+    }
+
+    override suspend fun generateSecret(bits: Int): GeneratedSecret =
+        GeneratedSecret("CSPRNG_${bits}_BITS_SECRET", bits, bits.toDouble())
+
+    override suspend fun estimateEntropy(password: String): EntropyEstimate =
+        EntropyEstimate(password.length * 6.0, password.length * 3.0)
+
+    override suspend fun oauthStart(
+        port: Int,
+        authEndpoint: String,
+        clientId: String,
+        scope: String,
+        extraParams: Map<String, String>
+    ): OAuthStartResult = OAuthStartResult(
+        authUrl = "$authEndpoint?client_id=$clientId&redirect_uri=http://127.0.0.1:$port/",
+        redirectUri = "http://127.0.0.1:$port/",
+        state = "test-state"
+    )
+
+    override suspend fun oauthWait(timeoutSeconds: Int): OAuthWaitResult =
+        OAuthWaitResult(code = "oauth-code-xyz", state = "test-state")
+
+    override suspend fun oauthClose() {}
+}
+
+@OptIn(ExperimentalCoroutinesApi::class)
+class MainControllerTest {
+    @Test
+    fun startupCustomRemoteCryptAndCrossRemoteCopyMove() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val fake = FakeRcloneBackend()
+        val controller = MainController(fake, dispatcher = dispatcher)
+
+        controller.start()
+        advanceUntilIdle()
+
+        assertFalse(controller.state.value.isInitializing)
+        assertEquals("local", controller.state.value.currentRemote)
+        assertTrue(controller.state.value.security.vaultKem.contains("ML-KEM-1024"))
+
+        // Reject malformed custom endpoint URL
+        controller.saveRemote(
+            name = "bad-s3",
+            type = "s3",
+            params = mapOf("endpoint" to "ftp://invalid-scheme"),
+            obscureKeys = emptyList()
+        )
+        advanceUntilIdle()
+        assertNotNull(controller.state.value.errorMessage)
+        assertFalse(fake.configs.containsKey("bad-s3"))
+
+        // Save valid custom S3 endpoint remote
+        controller.saveRemote(
+            name = "custom-minio",
+            type = "s3",
+            params = mapOf(
+                "provider" to "Other",
+                "endpoint" to "http://127.0.0.1:19000",
+                "access_key_id" to "ak",
+                "secret_access_key" to "sk"
+            ),
+            obscureKeys = emptyList()
+        )
+        advanceUntilIdle()
+        assertTrue(controller.state.value.remotes.any { it.name == "custom-minio" && it.hasCustomEndpoint })
+
+        // Wrap custom S3 remote with a crypt remote
+        controller.setupCryptRemote(
+            CryptSetupRequest(
+                name = "minio-crypt",
+                targetRemote = "custom-minio:vault",
+                password = "pq-strong-secret-512"
+            )
+        )
+        advanceUntilIdle()
+        assertTrue(controller.state.value.remotes.any { it.name == "minio-crypt" && it.isCrypt })
+
+        // Navigate into Documents on local, copy welcome.md, switch to minio-crypt, and paste!
+        controller.navigateToPath("Documents")
+        advanceUntilIdle()
+        val welcome = controller.state.value.entries.first { it.name == "welcome.md" }
+        controller.copySelectionToClipboard(ClipboardMode.COPY, welcome)
+        assertEquals(1, controller.state.value.clipboard?.items?.size)
+
+        controller.openRemote("minio-crypt", "")
+        advanceUntilIdle()
+        controller.pasteClipboardHere()
+        advanceUntilIdle()
+
+        assertEquals(1, controller.state.value.transfers.size)
+        assertEquals("# Welcome\nLocal file", fake.readText("minio-crypt", "welcome.md"))
+
+        // Create and save a brand-new note inside the encrypted remote
+        controller.createNewTextFile("secrets.txt")
+        controller.updateEditorContent("Encrypted note content")
+        assertTrue(controller.state.value.editorDoc?.isDirty == true)
+        controller.saveEditorDocument(closeAfterSave = true)
+        advanceUntilIdle()
+
+        assertNull(controller.state.value.editorDoc)
+        assertEquals("Encrypted note content", fake.readText("minio-crypt", "secrets.txt"))
+
+        controller.dispose()
+    }
+
+    @Test
+    fun mediaStreamingProxyContentAndOAuthEvents() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val fake = FakeRcloneBackend()
+        val controller = MainController(fake, dispatcher = dispatcher)
+
+        controller.start()
+        advanceUntilIdle()
+
+        // Tapping .mp4 emits OpenStreamUrl with localhost HTTP stream (no full download)
+        controller.navigateToPath("Movies")
+        advanceUntilIdle()
+        val mp4 = controller.state.value.entries.first { it.name == "demo.mp4" }
+
+        var streamEvent: UiEvent.OpenStreamUrl? = null
+        val job1 = launch(dispatcher) {
+            streamEvent = controller.events.first() as UiEvent.OpenStreamUrl
+        }
+        controller.openFile(mp4)
+        advanceUntilIdle()
+        job1.join()
+
+        assertNotNull(streamEvent)
+        assertTrue(streamEvent!!.registration.url.startsWith("http://127.0.0.1:"))
+        assertEquals(1, fake.activeStreams.size)
+
+        controller.stopActiveStream()
+        advanceUntilIdle()
+        assertEquals(0, fake.activeStreams.size)
+
+        // Navigate back up and open PDF via seekable ProxyFileDescriptor ContentProvider
+        assertTrue(controller.navigateUp())
+        advanceUntilIdle()
+        val pdf = controller.state.value.entries.first { it.name == "guide.pdf" }
+
+        var proxyEvent: UiEvent.OpenProxyContent? = null
+        val job2 = launch(dispatcher) {
+            proxyEvent = controller.events.first() as UiEvent.OpenProxyContent
+        }
+        controller.openFile(pdf)
+        advanceUntilIdle()
+        job2.join()
+        assertEquals("guide.pdf", proxyEvent?.entry?.name)
+
+        // Forced Download & Open strategy emits DownloadAndOpen
+        var dlEvent: UiEvent.DownloadAndOpen? = null
+        val job3 = launch(dispatcher) {
+            dlEvent = controller.events.first() as UiEvent.DownloadAndOpen
+        }
+        controller.openFile(pdf, forcedStrategy = OpenStrategy.DOWNLOAD_CACHE)
+        advanceUntilIdle()
+        job3.join()
+        assertEquals("guide.pdf", dlEvent?.entry?.name)
+
+        // In-app OAuth2 flow launches Chrome Custom Tabs and captures auth code
+        var capturedCode = ""
+        var oauthEvent: UiEvent.LaunchOAuthBrowser? = null
+        val job4 = launch(dispatcher) {
+            oauthEvent = controller.events.first() as UiEvent.LaunchOAuthBrowser
+        }
+        controller.startOAuthFlow(
+            provider = "drive",
+            authEndpoint = "https://accounts.google.com/o/oauth2/auth",
+            clientId = "custom-client",
+            scopeStr = "drive"
+        ) { code -> capturedCode = code }
+        advanceUntilIdle()
+        job4.join()
+
+        assertTrue(oauthEvent!!.authUrl.contains("redirect_uri=http://127.0.0.1:53682/"))
+        assertEquals("oauth-code-xyz", capturedCode)
+
+        controller.dispose()
+    }
+}
