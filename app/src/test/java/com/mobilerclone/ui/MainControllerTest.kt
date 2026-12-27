@@ -408,8 +408,14 @@ class MainControllerTest {
     @Test
     fun mediaStreamingProxyContentAndOAuthEvents() = runTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
+        val collectorDispatcher = kotlinx.coroutines.test.UnconfinedTestDispatcher(testScheduler)
         val fake = FakeRcloneBackend()
         val controller = MainController(fake, dispatcher = dispatcher)
+
+        val receivedEvents = mutableListOf<UiEvent>()
+        val collectJob = launch(collectorDispatcher) {
+            controller.events.collect { receivedEvents += it }
+        }
 
         controller.start()
         advanceUntilIdle()
@@ -419,14 +425,10 @@ class MainControllerTest {
         advanceUntilIdle()
         val mp4 = controller.state.value.entries.first { it.name == "demo.mp4" }
 
-        var streamEvent: UiEvent.OpenStreamUrl? = null
-        val job1 = launch(dispatcher) {
-            streamEvent = controller.events.first() as UiEvent.OpenStreamUrl
-        }
         controller.openFile(mp4)
         advanceUntilIdle()
-        job1.join()
 
+        val streamEvent = receivedEvents.filterIsInstance<UiEvent.OpenStreamUrl>().lastOrNull()
         assertNotNull(streamEvent)
         assertTrue(streamEvent!!.registration.url.startsWith("http://127.0.0.1:"))
         assertEquals(1, fake.activeStreams.size)
@@ -440,31 +442,19 @@ class MainControllerTest {
         advanceUntilIdle()
         val pdf = controller.state.value.entries.first { it.name == "guide.pdf" }
 
-        var proxyEvent: UiEvent.OpenProxyContent? = null
-        val job2 = launch(dispatcher) {
-            proxyEvent = controller.events.first() as UiEvent.OpenProxyContent
-        }
         controller.openFile(pdf)
         advanceUntilIdle()
-        job2.join()
+        val proxyEvent = receivedEvents.filterIsInstance<UiEvent.OpenProxyContent>().lastOrNull()
         assertEquals("guide.pdf", proxyEvent?.entry?.name)
 
         // Forced Download & Open strategy emits DownloadAndOpen
-        var dlEvent: UiEvent.DownloadAndOpen? = null
-        val job3 = launch(dispatcher) {
-            dlEvent = controller.events.first() as UiEvent.DownloadAndOpen
-        }
         controller.openFile(pdf, forcedStrategy = OpenStrategy.DOWNLOAD_CACHE)
         advanceUntilIdle()
-        job3.join()
+        val dlEvent = receivedEvents.filterIsInstance<UiEvent.DownloadAndOpen>().lastOrNull()
         assertEquals("guide.pdf", dlEvent?.entry?.name)
 
         // In-app OAuth2 flow launches Chrome Custom Tabs and captures auth code
         var capturedCode = ""
-        var oauthEvent: UiEvent.LaunchOAuthBrowser? = null
-        val job4 = launch(dispatcher) {
-            oauthEvent = controller.events.first() as UiEvent.LaunchOAuthBrowser
-        }
         controller.startOAuthFlow(
             provider = "drive",
             authEndpoint = "https://accounts.google.com/o/oauth2/auth",
@@ -472,10 +462,72 @@ class MainControllerTest {
             scopeStr = "drive"
         ) { code -> capturedCode = code }
         advanceUntilIdle()
-        job4.join()
 
+        val oauthEvent = receivedEvents.filterIsInstance<UiEvent.LaunchOAuthBrowser>().lastOrNull()
+        assertNotNull(oauthEvent)
         assertTrue(oauthEvent!!.authUrl.contains("redirect_uri=http://127.0.0.1:53682/"))
         assertEquals("oauth-code-xyz", capturedCode)
+
+        collectJob.cancel()
+        controller.dispose()
+    }
+
+    @Test
+    fun importConfPqVaultSearchSortRenameAndDelete() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val fake = FakeRcloneBackend()
+        val controller = MainController(fake, dispatcher = dispatcher)
+
+        controller.start()
+        advanceUntilIdle()
+
+        // Import custom multi-endpoint rclone.conf
+        val customConf = """
+            [lab-s3]
+            type = s3
+            endpoint = http://127.0.0.1:9000
+
+            [lab-dav]
+            type = webdav
+            url = https://dav.lab.internal/files/
+        """.trimIndent()
+        controller.importRcloneConf(customConf, merge = true)
+        advanceUntilIdle()
+        assertTrue(controller.state.value.remotes.any { it.name == "lab-s3" })
+        assertTrue(controller.state.value.remotes.any { it.name == "lab-dav" })
+        assertTrue(controller.state.value.remotes.any { it.name == "local" })
+
+        // Export PQ vault and verify wrong passphrase produces clean error, right passphrase succeeds
+        val exportedVault = fake.exportPqVault("strong-pq-pass")
+        controller.importPqVault("wrong-pass", exportedVault, merge = true)
+        advanceUntilIdle()
+        assertNotNull(controller.state.value.errorMessage)
+
+        controller.clearMessages()
+        controller.importPqVault("strong-pq-pass", exportedVault, merge = true)
+        advanceUntilIdle()
+        assertNull(controller.state.value.errorMessage)
+
+        // Create folder, rename file, filter with searchQuery, sort descending, and delete
+        controller.createFolder("Projects")
+        advanceUntilIdle()
+        assertTrue(controller.state.value.entries.any { it.name == "Projects" && it.isDir })
+
+        controller.setSearchQuery("guide")
+        assertEquals(listOf("guide.pdf"), controller.state.value.visibleEntries.map { it.name })
+        controller.setSearchQuery("")
+
+        controller.setSortOrder(SortOrder.NAME_DESC)
+        val dirNamesDesc = controller.state.value.visibleEntries.filter { it.isDir }.map { it.name }
+        assertEquals(listOf("Projects", "Movies", "Documents"), dirNamesDesc)
+
+        val pdf = controller.state.value.entries.first { it.name == "guide.pdf" }
+        controller.renameEntry(pdf, "manual.pdf")
+        advanceUntilIdle()
+        val renamed = controller.state.value.entries.first { it.name == "manual.pdf" }
+        controller.deleteEntries(listOf(renamed))
+        advanceUntilIdle()
+        assertFalse(controller.state.value.entries.any { it.name == "manual.pdf" })
 
         controller.dispose()
     }
