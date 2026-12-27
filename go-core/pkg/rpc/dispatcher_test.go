@@ -1,0 +1,128 @@
+package rpc
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"testing"
+
+	"github.com/rclone/gofakes3"
+	"github.com/rclone/gofakes3/s3mem"
+)
+
+func callMustOK[T any](t *testing.T, d *Dispatcher, method string, payload any) T {
+	t.Helper()
+	var payloadStr string
+	if payload != nil {
+		b, err := json.Marshal(payload)
+		if err != nil {
+			t.Fatalf("marshal payload: %v", err)
+		}
+		payloadStr = string(b)
+	}
+	raw := d.Dispatch(method, payloadStr)
+	var resp Response
+	if err := json.Unmarshal([]byte(raw), &resp); err != nil {
+		t.Fatalf("unmarshal response for %s: %v (raw=%s)", method, err, raw)
+	}
+	if !resp.OK {
+		t.Fatalf("RPC %s failed: %s", method, resp.Error)
+	}
+	var out T
+	if err := json.Unmarshal(resp.Data, &out); err != nil {
+		t.Fatalf("unmarshal data for %s: %v (data=%s)", method, err, string(resp.Data))
+	}
+	return out
+}
+
+func TestRPCFullEndToEndCustomEndpointWorkflow(t *testing.T) {
+	backend := s3mem.New()
+	if err := backend.CreateBucket(context.Background(), "rpc-bucket"); err != nil {
+		t.Fatal(err)
+	}
+	s3Srv := httptest.NewServer(gofakes3.New(backend).Server())
+	defer s3Srv.Close()
+
+	d := NewDispatcher()
+	dir := t.TempDir()
+
+	initRes := callMustOK[map[string]any](t, d, "init", map[string]any{
+		"vault_path":         filepath.Join(dir, "config.pqvault"),
+		"default_local_root": filepath.Join(dir, "local"),
+	})
+	if initRes["keypair_seed_json"] == "" {
+		t.Fatalf("expected generated PQ keypair seed")
+	}
+	defer func() { _ = d.Dispatch("close", "{}") }()
+
+	// Save custom S3 endpoint remote over RPC.
+	callMustOK[map[string]any](t, d, "save_remote", map[string]any{
+		"name": "my-minio",
+		"type": "s3",
+		"params": map[string]string{
+			"provider":          "Other",
+			"endpoint":          s3Srv.URL,
+			"region":            "us-east-1",
+			"access_key_id":     "ak",
+			"secret_access_key": "sk",
+			"force_path_style":  "true",
+		},
+	})
+
+	// Generate a 256-bit crypt secret over RPC and create a crypt remote wrapping custom S3.
+	sec := callMustOK[map[string]any](t, d, "generate_secret", map[string]any{"bits": 256})
+	pw := sec["secret"].(string)
+
+	callMustOK[map[string]any](t, d, "setup_crypt", map[string]any{
+		"name":                      "encrypted-minio",
+		"target_remote":             "my-minio:rpc-bucket/pq-dir",
+		"password":                  pw,
+		"filename_encryption":       "standard",
+		"directory_name_encryption": true,
+	})
+
+	// Write text note, read it back, open seekable handle, and register HTTP stream over RPC.
+	callMustOK[map[string]any](t, d, "write_text", map[string]any{
+		"remote":  "encrypted-minio",
+		"path":    "journal.md",
+		"content": "Line 1\nLine 2\nHello mobile-rclone!",
+	})
+	readRes := callMustOK[map[string]string](t, d, "read_text", map[string]any{
+		"remote": "encrypted-minio",
+		"path":   "journal.md",
+	})
+	if readRes["content"] != "Line 1\nLine 2\nHello mobile-rclone!" {
+		t.Fatalf("unexpected note content: %q", readRes["content"])
+	}
+
+	h := callMustOK[map[string]any](t, d, "open_handle", map[string]any{
+		"remote": "encrypted-minio",
+		"path":   "journal.md",
+	})
+	handleID := int64(h["handle_id"].(float64))
+	chunk, err := d.ReadHandleBytes(handleID, 7, 6)
+	if err != nil || string(chunk) != "Line 2" {
+		t.Fatalf("ReadHandleBytes: got %q err=%v", string(chunk), err)
+	}
+	callMustOK[map[string]any](t, d, "close_handle", map[string]any{"handle_id": handleID})
+
+	stream := callMustOK[map[string]any](t, d, "register_stream", map[string]any{
+		"remote": "encrypted-minio",
+		"path":   "journal.md",
+	})
+	resp, err := http.Get(stream["url"].(string))
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("stream GET failed: resp=%v err=%v", resp, err)
+	}
+	_ = resp.Body.Close()
+
+	// Unknown RPC method returns clean JSON error rather than crashing.
+	errRaw := d.Dispatch("does_not_exist", "{}")
+	var errResp Response
+	_ = json.Unmarshal([]byte(errRaw), &errResp)
+	if errResp.OK || errResp.Error == "" {
+		t.Fatalf("expected error response for unknown method, got %s", errRaw)
+	}
+}
