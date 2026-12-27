@@ -51,6 +51,9 @@ object RcloneConfigHelper {
         }
     }
 
+    private fun stripInvisible(s: String): String =
+        s.filterNot { it == '\uFEFF' || it == '\u200B' || it == '\u200C' || it == '\u200D' || it == '\u2060' }
+
     /**
      * Parses a standard rclone.conf INI string to preview remote sections prior to import.
      */
@@ -78,15 +81,18 @@ object RcloneConfigHelper {
         }
 
         confText.lineSequence().forEach { rawLine ->
-            val line = rawLine.trim()
+            val line = stripInvisible(rawLine).trim()
             if (line.isEmpty() || line.startsWith("#") || line.startsWith(";")) return@forEach
-            if (line.startsWith("[") && line.endsWith("]") && line.length > 2) {
-                flush()
-                currentName = line.substring(1, line.length - 1).trim()
+            if (line.startsWith("[")) {
+                val closeIdx = line.indexOf(']')
+                if (closeIdx > 1) {
+                    flush()
+                    currentName = stripInvisible(line.substring(1, closeIdx)).trim()
+                }
             } else if (currentName != null) {
                 val eq = line.indexOf('=')
                 if (eq > 0) {
-                    val key = line.substring(0, eq).trim()
+                    val key = stripInvisible(line.substring(0, eq)).trim().lowercase()
                     val value = line.substring(eq + 1).trim()
                     if (key.isNotEmpty()) currentMap[key] = value
                 }

@@ -120,8 +120,18 @@ func NewEngine(vaultPath string, keyPairSeedJSON []byte, defaultLocalRoot string
 		return nil, nil, err
 	}
 
-	// Install PQEncryptedStorage as rclone's active config storage.
+	// Ensure rclone's configPath is always non-empty and points to a writable private path
+	// (on Android, HOME/XDG_CONFIG_HOME are unset; SetData silently returns if configPath == "").
+	cfgPath := vaultPath
+	if cfgPath == "" {
+		cfgPath = filepath.Join(os.TempDir(), "mobile-rclone-memory.pqvault")
+	}
+	_ = config.SetConfigPath(cfgPath)
+
+	// Install PQEncryptedStorage as rclone's active config storage and mark it loaded immediately
+	// so rclone never reloads stale state over subsequent in-memory imports/edits.
 	config.SetData(storage)
+	_ = config.LoadedData()
 	cache.Clear()
 
 	e := &Engine{
@@ -804,10 +814,18 @@ func (e *Engine) getFs(ctx context.Context, remote string) (fs.Fs, error) {
 		return nil, errors.New("engine: remote name is required")
 	}
 	if !e.storage.HasSection(remote) {
-		return nil, fmt.Errorf("engine: remote %q is not configured", remote)
+		return nil, fmt.Errorf("engine: remote %q is not configured (available: %v)", remote, e.storage.GetSectionList())
+	}
+	// Guarantee rclone's global config storage points to this engine's PQEncryptedStorage.
+	if config.Data() != e.storage {
+		config.SetData(e.storage)
+		_ = config.LoadedData()
 	}
 	f, err := cache.Get(ctx, remote+":")
 	if err != nil {
+		if errors.Is(err, fs.ErrorNotFoundInConfigFile) {
+			return nil, fmt.Errorf("engine: open remote %q: %w (configured remotes: %v)", remote, err, e.storage.GetSectionList())
+		}
 		return nil, fmt.Errorf("engine: open remote %q: %w", remote, err)
 	}
 	return f, nil

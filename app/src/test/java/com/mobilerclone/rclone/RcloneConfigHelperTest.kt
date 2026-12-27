@@ -69,6 +69,18 @@ class RcloneConfigHelperTest {
     }
 
     @Test
+    fun previewRcloneConfHandlesBomCommentsAndCaseInsensitiveKeys() {
+        val conf = "\uFEFF[gdrive_1\u200B] # primary\r\nType = drive\r\nscope = drive\r\n\r\n[gdrive_crypt]\r\ntype = crypt\r\nRemote = gdrive_1:rclone\r\n"
+        val sections = RcloneConfigHelper.previewRcloneConf(conf)
+        assertEquals(2, sections.size)
+        assertEquals("gdrive_1", sections[0].name)
+        assertEquals("drive", sections[0].type)
+        assertEquals("gdrive_crypt", sections[1].name)
+        assertEquals("crypt", sections[1].type)
+        assertEquals("gdrive_1:rclone", sections[1].endpoint)
+    }
+
+    @Test
     fun openStrategySelection() {
         assertEquals(
             OpenStrategy.IN_APP_TEXT_EDITOR,

@@ -5,7 +5,6 @@ go 1.26.0
 require (
 	github.com/rclone/gofakes3 v0.0.4
 	github.com/rclone/rclone v1.69.1
-	github.com/unknwon/goconfig v1.0.0
 	golang.org/x/crypto v0.62.0
 	golang.org/x/net v0.65.0
 )
@@ -92,7 +91,6 @@ require (
 	github.com/shirou/gopsutil/v4 v4.24.12 // indirect
 	github.com/sirupsen/logrus v1.9.3 // indirect
 	github.com/skratchdot/open-golang v0.0.0-20200116055534-eef842397966 // indirect
-	github.com/smartystreets/goconvey v0.0.0-20190330032615-68dc04aab96a // indirect
 	github.com/spf13/pflag v1.0.5 // indirect
 	github.com/t3rm1n4l/go-mega v0.0.0-20241213150454-ec0027fb0002 // indirect
 	github.com/tklauser/go-sysconf v0.3.13 // indirect

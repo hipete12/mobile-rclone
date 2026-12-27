@@ -12,7 +12,6 @@ import (
 
 	"github.com/hipete12/mobile-rclone/go-core/pkg/pqvault"
 	"github.com/rclone/rclone/fs/config"
-	"github.com/unknwon/goconfig"
 )
 
 const vaultConfigAAD = "mobile-rclone:rclone.conf:v1"
@@ -42,6 +41,26 @@ func NewPQEncryptedStorage(vaultPath string, kp *pqvault.KeyPair) (*PQEncryptedS
 	}, nil
 }
 
+// resolveSectionLocked returns the canonical section key in s.sections,
+// preferring an exact match and falling back to a case-insensitive match.
+func (s *PQEncryptedStorage) resolveSectionLocked(section string) (string, map[string]string, bool) {
+	if m, ok := s.sections[section]; ok {
+		return section, m, true
+	}
+	cleaned := stripInvisible(strings.TrimSpace(section))
+	if cleaned != section {
+		if m, ok := s.sections[cleaned]; ok {
+			return cleaned, m, true
+		}
+	}
+	for name, m := range s.sections {
+		if strings.EqualFold(name, cleaned) {
+			return name, m, true
+		}
+	}
+	return "", nil, false
+}
+
 func (s *PQEncryptedStorage) GetSectionList() []string {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -56,20 +75,22 @@ func (s *PQEncryptedStorage) GetSectionList() []string {
 func (s *PQEncryptedStorage) HasSection(section string) bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	_, ok := s.sections[section]
+	_, _, ok := s.resolveSectionLocked(section)
 	return ok
 }
 
 func (s *PQEncryptedStorage) DeleteSection(section string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	delete(s.sections, section)
+	if canonical, _, ok := s.resolveSectionLocked(section); ok {
+		delete(s.sections, canonical)
+	}
 }
 
 func (s *PQEncryptedStorage) GetKeyList(section string) []string {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	m, ok := s.sections[section]
+	_, m, ok := s.resolveSectionLocked(section)
 	if !ok {
 		return nil
 	}
@@ -84,21 +105,29 @@ func (s *PQEncryptedStorage) GetKeyList(section string) []string {
 func (s *PQEncryptedStorage) GetValue(section, key string) (string, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	m, ok := s.sections[section]
+	_, m, ok := s.resolveSectionLocked(section)
 	if !ok {
 		return "", false
 	}
-	v, found := m[key]
-	return v, found
+	if v, found := m[key]; found {
+		return v, true
+	}
+	for k, v := range m {
+		if strings.EqualFold(k, key) {
+			return v, true
+		}
+	}
+	return "", false
 }
 
 func (s *PQEncryptedStorage) SetValue(section, key, value string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	m, ok := s.sections[section]
+	canonical, m, ok := s.resolveSectionLocked(section)
 	if !ok {
+		canonical = stripInvisible(strings.TrimSpace(section))
 		m = make(map[string]string)
-		s.sections[section] = m
+		s.sections[canonical] = m
 	}
 	m[key] = value
 }
@@ -106,15 +135,21 @@ func (s *PQEncryptedStorage) SetValue(section, key, value string) {
 func (s *PQEncryptedStorage) DeleteKey(section, key string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	m, ok := s.sections[section]
+	_, m, ok := s.resolveSectionLocked(section)
 	if !ok {
 		return false
 	}
-	if _, exists := m[key]; !exists {
-		return false
+	if _, exists := m[key]; exists {
+		delete(m, key)
+		return true
 	}
-	delete(m, key)
-	return true
+	for k := range m {
+		if strings.EqualFold(k, key) {
+			delete(m, k)
+			return true
+		}
+	}
+	return false
 }
 
 // Load reads and decrypts the post-quantum vault file from disk into memory.
@@ -225,9 +260,15 @@ func (s *PQEncryptedStorage) Serialize() (string, error) {
 // ImportINI parses a standard rclone.conf INI string into the storage.
 // When merge is false, existing sections are replaced; when merge is true,
 // imported sections are added or updated while preserving other remotes.
+//
+// Unlike goconfig, this parser handles BOMs/zero-width characters anywhere,
+// inline comments after [section] headers, CRLF/CR endings, quoted remote targets,
+// and JSON values containing ':' or '=' without corrupting keys or dropping sections.
 func (s *PQEncryptedStorage) ImportINI(iniText string, merge bool) (int, error) {
-	trimmed := strings.TrimSpace(iniText)
-	if trimmed == "" {
+	normalized := strings.ReplaceAll(iniText, "\r\n", "\n")
+	normalized = strings.ReplaceAll(normalized, "\r", "\n")
+
+	if strings.TrimSpace(stripInvisible(normalized)) == "" {
 		if !merge {
 			s.mu.Lock()
 			s.sections = make(map[string]map[string]string)
@@ -236,28 +277,76 @@ func (s *PQEncryptedStorage) ImportINI(iniText string, merge bool) (int, error) 
 		return 0, nil
 	}
 
-	gc, err := goconfig.LoadFromReader(strings.NewReader(iniText))
-	if err != nil {
-		return 0, fmt.Errorf("engine: parse rclone.conf INI: %w", err)
+	parsed := make(map[string]map[string]string)
+	var currentSection string
+
+	for lineNo, rawLine := range strings.Split(normalized, "\n") {
+		line := strings.TrimSpace(stripInvisible(rawLine))
+		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, ";") {
+			continue
+		}
+
+		// Section header: [name] (optionally followed by an inline # or ; comment)
+		if strings.HasPrefix(line, "[") {
+			closeIdx := strings.IndexByte(line, ']')
+			if closeIdx <= 1 {
+				return 0, fmt.Errorf("engine: parse rclone.conf line %d: invalid section header %q", lineNo+1, line)
+			}
+			trailing := strings.TrimSpace(line[closeIdx+1:])
+			if trailing != "" && !strings.HasPrefix(trailing, "#") && !strings.HasPrefix(trailing, ";") {
+				return 0, fmt.Errorf("engine: parse rclone.conf line %d: unexpected trailing text in %q", lineNo+1, line)
+			}
+			secName := strings.TrimSpace(stripInvisible(line[1:closeIdx]))
+			if secName == "" {
+				return 0, fmt.Errorf("engine: parse rclone.conf line %d: empty section name", lineNo+1)
+			}
+			currentSection = secName
+			if _, exists := parsed[currentSection]; !exists {
+				parsed[currentSection] = make(map[string]string)
+			}
+			continue
+		}
+
+		if currentSection == "" {
+			return 0, fmt.Errorf("engine: parse rclone.conf line %d: key-value outside section: %q", lineNo+1, line)
+		}
+
+		// Split strictly on the first '=' (falling back to ':' only if '=' is absent).
+		sep := strings.IndexByte(line, '=')
+		if sep <= 0 {
+			sep = strings.IndexByte(line, ':')
+		}
+		if sep <= 0 {
+			return 0, fmt.Errorf("engine: parse rclone.conf line %d: expected key = value, got %q", lineNo+1, line)
+		}
+
+		key := strings.TrimSpace(stripInvisible(line[:sep]))
+		val := strings.TrimSpace(line[sep+1:])
+		if key == "" {
+			continue
+		}
+
+		// Normalize standard rclone option key casing (e.g. "Type" -> "type").
+		lowerKey := strings.ToLower(key)
+		switch lowerKey {
+		case "type", "remote", "password", "password2",
+			"filename_encryption", "directory_name_encryption", "filename_encoding",
+			"endpoint", "url", "user", "pass", "token", "scope", "client_id", "client_secret":
+			key = lowerKey
+		}
+
+		if key == "remote" {
+			val = sanitizeRemoteTarget(val)
+		}
+
+		parsed[currentSection][key] = val
 	}
 
-	parsed := make(map[string]map[string]string)
-	for _, sec := range gc.GetSectionList() {
-		if sec == goconfig.DEFAULT_SECTION {
-			continue
-		}
-		kv, err := gc.GetSection(sec)
-		if err != nil {
-			return 0, fmt.Errorf("engine: read section %q: %w", sec, err)
-		}
+	// Remove empty sections that contained no keys.
+	for sec, kv := range parsed {
 		if len(kv) == 0 {
-			continue
+			delete(parsed, sec)
 		}
-		cp := make(map[string]string, len(kv))
-		for k, v := range kv {
-			cp[k] = v
-		}
-		parsed[sec] = cp
 	}
 
 	s.mu.Lock()
@@ -266,8 +355,38 @@ func (s *PQEncryptedStorage) ImportINI(iniText string, merge bool) (int, error) 
 		s.sections = parsed
 	} else {
 		for sec, kv := range parsed {
+			// Replace existing section even if casing differed.
+			if existingName, _, ok := s.resolveSectionLocked(sec); ok && existingName != sec {
+				delete(s.sections, existingName)
+			}
 			s.sections[sec] = kv
 		}
 	}
 	return len(parsed), nil
+}
+
+func stripInvisible(s string) string {
+	return strings.Map(func(r rune) rune {
+		switch r {
+		case '\uFEFF', '\u200B', '\u200C', '\u200D', '\u2060':
+			return -1
+		default:
+			return r
+		}
+	}, s)
+}
+
+func sanitizeRemoteTarget(val string) string {
+	val = strings.TrimSpace(stripInvisible(val))
+	// Strip matching surrounding quotes if the user quoted the remote path in rclone.conf.
+	if len(val) >= 2 && ((val[0] == '"' && val[len(val)-1] == '"') || (val[0] == '\'' && val[len(val)-1] == '\'')) {
+		val = strings.TrimSpace(val[1 : len(val)-1])
+	}
+	// Normalize accidental spaces immediately before ':' in "remote :path".
+	if colon := strings.IndexByte(val, ':'); colon > 0 {
+		left := strings.TrimSpace(val[:colon])
+		right := val[colon+1:]
+		val = left + ":" + right
+	}
+	return val
 }
