@@ -995,8 +995,86 @@ fn render_list_view(
         });
 }
 
-/// Uncropped Masonry Grid Viewer: preserves every image and video poster's full natural
-/// aspect ratio across N configurable columns separated by exact `spacing_px` margins.
+const MAX_GRID_THUMBS_IN_FLIGHT: usize = 4;
+
+fn partition_grid_indices(entries: &[FileEntry]) -> (Vec<usize>, Vec<usize>) {
+    let mut picture_indices = Vec::new();
+    let mut other_indices = Vec::new();
+    for (idx, entry) in entries.iter().enumerate() {
+        if !entry.is_dir && is_image_entry(entry) {
+            picture_indices.push(idx);
+        } else {
+            other_indices.push(idx);
+        }
+    }
+    (picture_indices, other_indices)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_masonry_section(
+    ui: &mut egui::Ui,
+    section_indices: &[usize],
+    visible: &[FileEntry],
+    col_w: f32,
+    cols: usize,
+    spacing: f32,
+    label_h: f32,
+    corner: CornerRadius,
+    tile_keys: &[Option<String>],
+    tile_cached_flags: &[bool],
+    tile_aspects: &[f32],
+    textures: &HashMap<String, (TextureHandle, f32)>,
+    state: &mut DesktopAppState,
+    dialogs: &mut ExplorerDialogState,
+    pending_drop_folder: &mut Option<(String, String)>,
+) {
+    if section_indices.is_empty() {
+        return;
+    }
+    let section_heights: Vec<f32> = section_indices
+        .iter()
+        .map(|&idx| (col_w / tile_aspects[idx].max(0.25)) + label_h)
+        .collect();
+    let buckets = assign_masonry_columns(&section_heights, cols, spacing);
+
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = spacing;
+        for col_local_indices in &buckets {
+            ui.allocate_ui_with_layout(
+                Vec2::new(col_w, 0.0),
+                Layout::top_down(Align::Min),
+                |ui| {
+                    ui.spacing_mut().item_spacing.y = spacing;
+                    for &local_i in col_local_indices {
+                        let idx = section_indices[local_i];
+                        let entry = &visible[idx];
+                        let key_opt = &tile_keys[idx];
+                        let has_cached = tile_cached_flags[idx];
+                        let aspect = tile_aspects[idx];
+                        render_masonry_tile(
+                            ui,
+                            entry,
+                            visible,
+                            col_w,
+                            aspect,
+                            corner,
+                            key_opt.as_deref(),
+                            has_cached,
+                            textures,
+                            state,
+                            dialogs,
+                            pending_drop_folder,
+                        );
+                    }
+                },
+            );
+        }
+    });
+}
+
+/// Uncropped Masonry Grid Viewer: starts with pictures at the top and works its way down
+/// across N configurable columns separated by exact `spacing_px` margins, followed below by
+/// any videos, subfolders, and other files. Thumbnails are also loaded progressively from top to bottom.
 #[allow(clippy::too_many_arguments)]
 fn render_masonry_grid(
     _ctx: &egui::Context,
@@ -1023,9 +1101,12 @@ fn render_masonry_grid(
     let current_path = state.current_path.clone();
     let media_cache_on = state.media_cache_config.enabled;
 
-    let mut tile_keys: Vec<Option<String>> = Vec::with_capacity(visible.len());
-    let mut tile_cached_flags: Vec<bool> = Vec::with_capacity(visible.len());
-    let mut tile_aspects: Vec<f32> = Vec::with_capacity(visible.len());
+    let (picture_indices, other_indices) = partition_grid_indices(visible);
+
+    let mut tile_keys: Vec<Option<String>> = vec![None; visible.len()];
+    let mut tile_cached_flags: Vec<bool> = vec![false; visible.len()];
+    let mut tile_aspects: Vec<f32> = vec![1.0; visible.len()];
+    let mut pending_thumb_requests: Vec<(usize, Option<String>)> = Vec::new();
 
     let avail_w = (ui.available_width() - spacing * 2.0 - 10.0).max(120.0);
     let total_gap = spacing * (cols.saturating_sub(1) as f32);
@@ -1036,7 +1117,10 @@ fn render_masonry_grid(
         0.0
     };
 
-    for entry in visible {
+    // Prepare metadata & thumbnail keys starting strictly with the top Pictures section,
+    // then working down into Videos/Folders/Other items below.
+    for &idx in picture_indices.iter().chain(other_indices.iter()) {
+        let entry = &visible[idx];
         let cached_rec = if media_cache_on {
             state.current_folder_cache_manifest.entries.get(&entry.name)
         } else {
@@ -1047,12 +1131,12 @@ fn render_masonry_grid(
             .filter(|s| !s.is_empty())
             .map(|thumb| join_path(&media_cache_dir_path(&current_path), thumb));
         let has_cached = cached_rec.is_some_and(|r| !r.cached_file_name.is_empty());
-        tile_cached_flags.push(has_cached);
+        tile_cached_flags[idx] = has_cached;
 
         let can_load = is_image_entry(entry)
             || (is_video_entry(entry) && cached_thumb_path.is_some());
         if can_load {
-            let key = state.request_thumbnail(
+            let (key, ready_or_busy) = state.prepare_thumbnail_key(
                 &remote,
                 entry,
                 target_px,
@@ -1069,19 +1153,32 @@ fn render_masonry_grid(
                         .map(|t| t.aspect_ratio())
                 })
                 .unwrap_or(1.0);
-            tile_keys.push(Some(key));
-            tile_aspects.push(aspect);
+            tile_keys[idx] = Some(key);
+            tile_aspects[idx] = aspect;
+            if !ready_or_busy {
+                pending_thumb_requests.push((idx, cached_thumb_path));
+            }
         } else {
-            tile_keys.push(None);
-            tile_aspects.push(if entry.is_dir { 2.4 } else { 2.0 });
+            tile_keys[idx] = None;
+            tile_aspects[idx] = if entry.is_dir { 2.4 } else { 2.0 };
         }
     }
 
-    let est_heights: Vec<f32> = tile_aspects
-        .iter()
-        .map(|ar| (col_w / ar.max(0.25)) + label_h)
-        .collect();
-    let buckets = assign_masonry_columns(&est_heights, cols, spacing);
+    // Dispatch uncached thumbnails strictly from top to bottom up to MAX_GRID_THUMBS_IN_FLIGHT
+    // so upper-row pictures always render first before lower items compete for I/O.
+    for (idx, cached_thumb_path) in pending_thumb_requests {
+        if state.in_flight_thumbs.len() >= MAX_GRID_THUMBS_IN_FLIGHT {
+            break;
+        }
+        let entry = &visible[idx];
+        let key = state.request_thumbnail(
+            &remote,
+            entry,
+            target_px,
+            cached_thumb_path.as_deref(),
+        );
+        tile_keys[idx] = Some(key);
+    }
 
     let corner = if cfg.spacing_px == 0 {
         CornerRadius::ZERO
@@ -1102,38 +1199,57 @@ fn render_masonry_grid(
                     bottom: pad_bottom.round() as i8,
                 })
                 .show(ui, |ui| {
-                    ui.horizontal_top(|ui| {
-                        ui.spacing_mut().item_spacing.x = spacing;
-                        for col_indices in &buckets {
-                            ui.allocate_ui_with_layout(
-                                Vec2::new(col_w, 0.0),
-                                Layout::top_down(Align::Min),
-                                |ui| {
-                                    ui.spacing_mut().item_spacing.y = spacing;
-                                    for &idx in col_indices {
-                                        let entry = &visible[idx];
-                                        let key_opt = &tile_keys[idx];
-                                        let has_cached = tile_cached_flags[idx];
-                                        let aspect = tile_aspects[idx];
-                                        render_masonry_tile(
-                                            ui,
-                                            entry,
-                                            visible,
-                                            col_w,
-                                            aspect,
-                                            corner,
-                                            key_opt.as_deref(),
-                                            has_cached,
-                                            textures,
-                                            state,
-                                            dialogs,
-                                            pending_drop_folder,
-                                        );
-                                    }
-                                },
+                    if !picture_indices.is_empty() {
+                        render_masonry_section(
+                            ui,
+                            &picture_indices,
+                            visible,
+                            col_w,
+                            cols,
+                            spacing,
+                            label_h,
+                            corner,
+                            &tile_keys,
+                            &tile_cached_flags,
+                            &tile_aspects,
+                            textures,
+                            state,
+                            dialogs,
+                            pending_drop_folder,
+                        );
+                    }
+
+                    if !picture_indices.is_empty() && !other_indices.is_empty() {
+                        ui.add_space((spacing * 1.25).max(8.0));
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("Folders & Other Files")
+                                    .size(11.5)
+                                    .color(TEXT_MUTED),
                             );
-                        }
-                    });
+                        });
+                        ui.add_space((spacing * 0.5).max(4.0));
+                    }
+
+                    if !other_indices.is_empty() {
+                        render_masonry_section(
+                            ui,
+                            &other_indices,
+                            visible,
+                            col_w,
+                            cols,
+                            spacing,
+                            label_h,
+                            corner,
+                            &tile_keys,
+                            &tile_cached_flags,
+                            &tile_aspects,
+                            textures,
+                            state,
+                            dialogs,
+                            pending_drop_folder,
+                        );
+                    }
                 });
         });
 }

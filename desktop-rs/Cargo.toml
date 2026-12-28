@@ -1,6 +1,6 @@
 [package]
 name = "mobile-rclone-desktop"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 description = "Cross-platform Rust desktop client for mobile-rclone with Post-Quantum vault encryption, uncropped masonry Grid Viewer, and per-folder .img media caching"
 license = "MIT"

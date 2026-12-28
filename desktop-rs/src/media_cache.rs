@@ -1034,10 +1034,17 @@ impl FolderMediaCacheManager {
         config: &MediaCacheConfig,
     ) -> FolderCacheDiff {
         let cfg = config.normalized();
-        let media_entries: Vec<&FileEntry> = folder_entries
+        let mut media_entries: Vec<&FileEntry> = folder_entries
             .iter()
             .filter(|e| is_cacheable_media_entry(e))
             .collect();
+        media_entries.sort_by(|a, b| {
+            let a_non_img = !is_image_entry(a);
+            let b_non_img = !is_image_entry(b);
+            a_non_img
+                .cmp(&b_non_img)
+                .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+        });
         let media_names: HashSet<&str> = media_entries.iter().map(|e| e.name.as_str()).collect();
 
         let mut to_process = Vec::new();

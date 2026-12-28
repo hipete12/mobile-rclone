@@ -659,7 +659,12 @@ class FolderMediaCacheManager(
             config: MediaCacheConfig
         ): FolderCacheDiff {
             val normalized = config.normalized()
-            val mediaEntries = folderEntries.filter { RcloneConfigHelper.isCacheableMediaEntry(it) }
+            val mediaEntries = folderEntries
+                .filter { RcloneConfigHelper.isCacheableMediaEntry(it) }
+                .sortedWith(
+                    compareBy<FileEntry> { !RcloneConfigHelper.isImageEntry(it) }
+                        .thenBy(String.CASE_INSENSITIVE_ORDER) { it.name }
+                )
             val mediaByName = mediaEntries.associateBy { it.name }
 
             val toProcess = mutableListOf<FileEntry>()

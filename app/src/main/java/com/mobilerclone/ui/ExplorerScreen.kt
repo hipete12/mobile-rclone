@@ -1367,6 +1367,13 @@ private fun ExplorerGridView(
         }
     }
 
+    val pictureEntries = remember(entries) {
+        entries.filter { !it.isDir && RcloneConfigHelper.isImageEntry(it) }
+    }
+    val otherEntries = remember(entries) {
+        entries.filter { it.isDir || !RcloneConfigHelper.isImageEntry(it) }
+    }
+
     LazyVerticalStaggeredGrid(
         columns = StaggeredGridCells.Fixed(gridConfig.columns),
         modifier = Modifier.fillMaxSize(),
@@ -1379,32 +1386,76 @@ private fun ExplorerGridView(
         horizontalArrangement = Arrangement.spacedBy(spacing),
         verticalItemSpacing = spacing
     ) {
-        staggeredItems(
-            items = entries,
-            key = { "$remote:${it.path}" }
-        ) { entry ->
-            val cachedRecord = if (mediaCacheEnabled) cacheManifest.entries[entry.name] else null
-            val cachedThumbPath = cachedRecord?.preferredThumbnailFileName()
-                ?.takeIf { it.isNotBlank() }
-                ?.let { thumbFile ->
-                    RcloneConfigHelper.joinPath(RcloneConfigHelper.mediaCacheDirPath(currentPath), thumbFile)
-                }
-            val hasCachedVersion = cachedRecord?.cachedFileName?.isNotBlank() == true
+        if (pictureEntries.isNotEmpty()) {
+            staggeredItems(
+                items = pictureEntries,
+                key = { "$remote:${it.path}" }
+            ) { entry ->
+                val cachedRecord = if (mediaCacheEnabled) cacheManifest.entries[entry.name] else null
+                val cachedThumbPath = cachedRecord?.preferredThumbnailFileName()
+                    ?.takeIf { it.isNotBlank() }
+                    ?.let { thumbFile ->
+                        RcloneConfigHelper.joinPath(RcloneConfigHelper.mediaCacheDirPath(currentPath), thumbFile)
+                    }
+                val hasCachedVersion = cachedRecord?.cachedFileName?.isNotBlank() == true
 
-            ExplorerGridTile(
-                remote = remote,
-                entry = entry,
-                cachedThumbPath = cachedThumbPath,
-                hasCachedVersion = hasCachedVersion,
-                gridConfig = gridConfig,
-                targetThumbPx = targetThumbPx,
-                isSelected = entry.path in selectedPaths,
-                inSelectionMode = inSelectionMode,
-                thumbnailCache = thumbnailCache,
-                controller = controller,
-                onRename = { onRename(entry) },
-                onDelete = { onDelete(entry) }
-            )
+                ExplorerGridTile(
+                    remote = remote,
+                    entry = entry,
+                    cachedThumbPath = cachedThumbPath,
+                    hasCachedVersion = hasCachedVersion,
+                    gridConfig = gridConfig,
+                    targetThumbPx = targetThumbPx,
+                    isSelected = entry.path in selectedPaths,
+                    inSelectionMode = inSelectionMode,
+                    thumbnailCache = thumbnailCache,
+                    controller = controller,
+                    onRename = { onRename(entry) },
+                    onDelete = { onDelete(entry) }
+                )
+            }
+        }
+        if (pictureEntries.isNotEmpty() && otherEntries.isNotEmpty()) {
+            item(span = StaggeredGridItemSpan.FullLine, key = "grid_other_files_header") {
+                Column(modifier = Modifier.fillMaxWidth().padding(top = 4.dp, bottom = 2.dp)) {
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        text = "Folders & Other Files",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+        }
+        if (otherEntries.isNotEmpty()) {
+            staggeredItems(
+                items = otherEntries,
+                key = { "$remote:${it.path}" }
+            ) { entry ->
+                val cachedRecord = if (mediaCacheEnabled) cacheManifest.entries[entry.name] else null
+                val cachedThumbPath = cachedRecord?.preferredThumbnailFileName()
+                    ?.takeIf { it.isNotBlank() }
+                    ?.let { thumbFile ->
+                        RcloneConfigHelper.joinPath(RcloneConfigHelper.mediaCacheDirPath(currentPath), thumbFile)
+                    }
+                val hasCachedVersion = cachedRecord?.cachedFileName?.isNotBlank() == true
+
+                ExplorerGridTile(
+                    remote = remote,
+                    entry = entry,
+                    cachedThumbPath = cachedThumbPath,
+                    hasCachedVersion = hasCachedVersion,
+                    gridConfig = gridConfig,
+                    targetThumbPx = targetThumbPx,
+                    isSelected = entry.path in selectedPaths,
+                    inSelectionMode = inSelectionMode,
+                    thumbnailCache = thumbnailCache,
+                    controller = controller,
+                    onRename = { onRename(entry) },
+                    onDelete = { onDelete(entry) }
+                )
+            }
         }
         if (!isFullScreen) {
             item(span = StaggeredGridItemSpan.FullLine) {

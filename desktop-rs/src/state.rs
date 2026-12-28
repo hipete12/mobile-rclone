@@ -2,8 +2,8 @@ use crate::backend::RcloneBackend;
 use crate::external_open::{open_target, trim_open_cache};
 use crate::helpers::{
     cache_key_file_name, choose_open_strategy, file_extension_lower, is_hidden_media_cache_folder,
-    is_inside_media_cache_path, join_path, media_cache_dir_path, parent_path,
-    is_valid_remote_name, validate_endpoint_url,
+    is_image_entry, is_inside_media_cache_path, is_valid_remote_name, is_video_entry, join_path,
+    media_cache_dir_path, parent_path, validate_endpoint_url,
 };
 use crate::media_cache::FolderMediaCacheManager;
 use crate::models::{
@@ -308,22 +308,17 @@ impl DesktopAppState {
 
     pub fn visible_entries(&self) -> Vec<FileEntry> {
         let q = self.search_query.trim().to_ascii_lowercase();
-        let mut dirs = Vec::new();
-        let mut files = Vec::new();
-        for e in &self.entries {
-            if !self.media_cache_config.show_hidden_cache_folders && is_hidden_media_cache_folder(e)
-            {
-                continue;
-            }
-            if !q.is_empty() && !e.name.to_ascii_lowercase().contains(&q) {
-                continue;
-            }
-            if e.is_dir {
-                dirs.push(e.clone());
-            } else {
-                files.push(e.clone());
-            }
-        }
+        let filtered: Vec<FileEntry> = self
+            .entries
+            .iter()
+            .filter(|e| {
+                self.media_cache_config.show_hidden_cache_folders
+                    || !is_hidden_media_cache_folder(e)
+            })
+            .filter(|e| q.is_empty() || e.name.to_ascii_lowercase().contains(&q))
+            .cloned()
+            .collect();
+
         let cmp = |a: &FileEntry, b: &FileEntry| match self.sort_order {
             SortOrder::NameAsc => a
                 .name
@@ -342,10 +337,47 @@ impl DesktopAppState {
                 .cmp(&a.mod_time_millis)
                 .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase())),
         };
-        dirs.sort_by(cmp);
-        files.sort_by(cmp);
-        dirs.extend(files);
-        dirs
+
+        if self.view_mode == ExplorerViewMode::Grid {
+            let mut pictures = Vec::new();
+            let mut videos = Vec::new();
+            let mut dirs = Vec::new();
+            let mut other_files = Vec::new();
+            for e in filtered {
+                if e.is_dir {
+                    dirs.push(e);
+                } else if is_image_entry(&e) {
+                    pictures.push(e);
+                } else if is_video_entry(&e) {
+                    videos.push(e);
+                } else {
+                    other_files.push(e);
+                }
+            }
+            pictures.sort_by(cmp);
+            videos.sort_by(cmp);
+            dirs.sort_by(cmp);
+            other_files.sort_by(cmp);
+            let mut out = pictures;
+            out.extend(videos);
+            out.extend(dirs);
+            out.extend(other_files);
+            out
+        } else {
+            let mut dirs = Vec::new();
+            let mut files = Vec::new();
+            for e in filtered {
+                if e.is_dir {
+                    dirs.push(e);
+                } else {
+                    files.push(e);
+                }
+            }
+            dirs.sort_by(cmp);
+            files.sort_by(cmp);
+            dirs.extend(files);
+            dirs
+        }
     }
 
     pub fn start(&mut self) {
@@ -839,6 +871,31 @@ impl DesktopAppState {
         });
     }
 
+    /// Checks L1 memory / already-decoded cache synchronously without spawning an async load.
+    /// Returns `(cache_key, already_resolved)` so Grid View can paint instant hits and
+    /// schedule remaining uncached thumbnails strictly from the top down.
+    pub fn prepare_thumbnail_key(
+        &mut self,
+        remote: &str,
+        entry: &FileEntry,
+        target_px: u32,
+        cached_remote_path: Option<&str>,
+    ) -> (String, bool) {
+        let key = ThumbnailCache::compute_key(remote, entry, target_px, cached_remote_path);
+        if self.decoded_thumbs.contains_key(&key) {
+            return (key, true);
+        }
+        if let Some(hit) = self
+            .thumbnail_cache
+            .peek_memory(remote, entry, target_px, cached_remote_path)
+        {
+            self.decoded_thumbs.insert(key.clone(), Some(hit));
+            return (key, true);
+        }
+        let busy = self.in_flight_thumbs.contains(&key);
+        (key, busy)
+    }
+
     pub fn request_thumbnail(
         &mut self,
         remote: &str,
@@ -846,15 +903,9 @@ impl DesktopAppState {
         target_px: u32,
         cached_remote_path: Option<&str>,
     ) -> String {
-        let key = ThumbnailCache::compute_key(remote, entry, target_px, cached_remote_path);
-        if self.decoded_thumbs.contains_key(&key) || self.in_flight_thumbs.contains(&key) {
-            return key;
-        }
-        if let Some(hit) = self
-            .thumbnail_cache
-            .peek_memory(remote, entry, target_px, cached_remote_path)
-        {
-            self.decoded_thumbs.insert(key.clone(), Some(hit));
+        let (key, ready_or_busy) =
+            self.prepare_thumbnail_key(remote, entry, target_px, cached_remote_path);
+        if ready_or_busy {
             return key;
         }
         self.in_flight_thumbs.insert(key.clone());
