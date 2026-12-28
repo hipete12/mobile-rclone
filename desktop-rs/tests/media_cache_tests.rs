@@ -855,3 +855,75 @@ async fn priority_scheduler_preempts_for_open_folder_resumes_visited_and_crawls_
     assert!(st.files.contains_key(&format!("cloud::album_slow/.img/{}", MEDIA_CACHE_MANIFEST_NAME)));
     assert!(st.files.contains_key(&format!("cloud::album_slow/nested/.img/{}", MEDIA_CACHE_MANIFEST_NAME)));
 }
+
+#[tokio::test]
+async fn enabling_media_cache_reuses_existing_img_and_on_demand_cache() {
+    let backend = Arc::new(FakeBackend::new());
+    let compressor = Arc::new(StubCompressor::default());
+    let work_dir = TempDir::new().unwrap();
+    {
+        let mut st = backend.state.lock().unwrap();
+        st.put_file("cloud", "gallery/a.jpg", vec![1u8; 1000], 1_700_000_000_000);
+        st.put_file("cloud", "gallery/b.jpg", vec![2u8; 1200], 1_700_000_000_000);
+    }
+
+    let mgr = FolderMediaCacheManager::new(
+        Arc::clone(&backend) as Arc<dyn RcloneBackend>,
+        Arc::clone(&compressor) as Arc<dyn MediaCompressionEngine>,
+        work_dir.path(),
+        None,
+    );
+    let cfg = MediaCacheConfig {
+        enabled: true,
+        ..Default::default()
+    };
+
+    // 1. On-demand single image cache (used by Image Viewer sequential strip)
+    let entries_before = backend.state.lock().unwrap().list_entries("cloud", "gallery");
+    let a_entry = entries_before.iter().find(|e| e.name == "a.jpg").unwrap().clone();
+    let rec = mgr
+        .cache_single_image_if_needed("cloud", "gallery", &a_entry, &cfg, None, |_| {})
+        .await;
+    assert!(rec.is_some());
+    assert_eq!(compressor.image_calls.load(Ordering::SeqCst), 1);
+
+    // 2. Syncing folder with STALE entries snapshot missing `.img` still finds `.img`, skips `a.jpg`, and only compresses `b.jpg`.
+    let status = mgr
+        .sync_folder(
+            "cloud",
+            "gallery",
+            &entries_before,
+            &cfg,
+            false,
+            Arc::new(AtomicBool::new(false)),
+            |_| {},
+            |_| {},
+        )
+        .await;
+    assert_eq!(status.cached_item_count, 2);
+    assert_eq!(status.processed_count, 1);
+    assert_eq!(compressor.image_calls.load(Ordering::SeqCst), 2);
+
+    // 3. Fresh manager turning `.img` caching ON with stale snapshot performs ZERO compressions.
+    let mgr2 = FolderMediaCacheManager::new(
+        Arc::clone(&backend) as Arc<dyn RcloneBackend>,
+        Arc::clone(&compressor) as Arc<dyn MediaCompressionEngine>,
+        work_dir.path(),
+        None,
+    );
+    let status2 = mgr2
+        .sync_folder(
+            "cloud",
+            "gallery",
+            &entries_before,
+            &cfg,
+            false,
+            Arc::new(AtomicBool::new(false)),
+            |_| {},
+            |_| {},
+        )
+        .await;
+    assert_eq!(status2.cached_item_count, 2);
+    assert_eq!(status2.processed_count, 0);
+    assert_eq!(compressor.image_calls.load(Ordering::SeqCst), 2);
+}

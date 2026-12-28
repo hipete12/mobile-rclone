@@ -573,7 +573,11 @@ class MainControllerTest {
         val collectorDispatcher = kotlinx.coroutines.test.UnconfinedTestDispatcher(testScheduler)
         val fake = FakeRcloneBackend()
         fake.files["local"]!!["pic.jpg"] = ByteArray(1024) { 1 }
-        val controller = MainController(fake, dispatcher = dispatcher)
+        val controller = MainController(
+            fake,
+            dispatcher = dispatcher,
+            initialUseBuiltinImageViewer = false
+        )
 
         val receivedEvents = mutableListOf<UiEvent>()
         val collectJob = launch(collectorDispatcher) {
@@ -773,7 +777,8 @@ class MainControllerTest {
                     preferCachedWhenOpening = true,
                     showHiddenCacheFolders = false
                 ),
-                onMediaCacheConfigChanged = { savedConfigs += it }
+                onMediaCacheConfigChanged = { savedConfigs += it },
+                initialUseBuiltinImageViewer = false
             )
 
             val receivedEvents = mutableListOf<UiEvent>()
@@ -893,6 +898,59 @@ class MainControllerTest {
             listOf("a_photo.jpg", "z_photo.png", "clip.mp4", "AlbumFolder", "Documents", "Movies", "guide.pdf", "notes.md"),
             gridNames
         )
+        controller.dispose()
+    }
+
+    @Test
+    fun `clicking image opens builtin image viewer by default and respects configurable opt-out`() = runTest {
+        val backend = FakeRcloneBackend()
+        backend.files["local"]!!["b_second.png"] = ByteArray(150)
+        backend.files["local"]!!["a_first.jpg"] = ByteArray(120)
+        backend.files["local"]!!["doc.txt"] = "note".toByteArray()
+
+        var persistedViewerPref: Boolean? = null
+        val controller = MainController(
+            backend = backend,
+            dispatcher = StandardTestDispatcher(testScheduler),
+            initialUseBuiltinImageViewer = true,
+            onUseBuiltinImageViewerChanged = { persistedViewerPref = it }
+        )
+        val collectorDispatcher = StandardTestDispatcher(testScheduler)
+        val events = mutableListOf<UiEvent>()
+        val collectJob = launch(collectorDispatcher) { controller.events.collect { events += it } }
+
+        controller.start()
+        advanceUntilIdle()
+
+        assertTrue(controller.state.value.useBuiltinImageViewer)
+        val first = controller.state.value.visibleEntries.first { it.name == "a_first.jpg" }
+        val second = controller.state.value.visibleEntries.first { it.name == "b_second.png" }
+
+        // Default click opens built-in image viewer with ordered folder images
+        controller.openFile(second)
+        advanceUntilIdle()
+        val viewer = controller.state.value.imageViewer!!
+        assertEquals(listOf("a_first.jpg", "b_second.png"), viewer.entries.map { it.name })
+        assertEquals(1, viewer.currentIndex)
+
+        controller.setImageViewerIndex(0)
+        assertEquals("a_first.jpg", controller.state.value.imageViewer?.currentEntry?.name)
+
+        controller.toggleImageViewerOriginal(first.path)
+        assertTrue(first.path in controller.state.value.imageViewer!!.forceOriginalPaths)
+
+        controller.closeImageViewer()
+        assertEquals(null, controller.state.value.imageViewer)
+
+        // Opting out routes normal image clicks to external open events
+        controller.setUseBuiltinImageViewer(false)
+        assertEquals(false, persistedViewerPref)
+        controller.openFile(first)
+        advanceUntilIdle()
+        assertEquals(null, controller.state.value.imageViewer)
+        assertTrue(events.filterIsInstance<UiEvent.DownloadAndOpen>().any { it.entry.path == first.path })
+
+        collectJob.cancel()
         controller.dispose()
     }
 }

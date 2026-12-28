@@ -277,3 +277,87 @@ fn grid_view_orders_pictures_at_top_and_media_cache_diff_images_first() {
     let diff_names: Vec<String> = diff.to_process.into_iter().map(|e| e.name).collect();
     assert_eq!(diff_names, vec!["a_photo.jpg", "z_photo.png", "clip.mp4"]);
 }
+
+#[test]
+fn builtin_image_viewer_default_and_toggle() {
+    use mobile_rclone_desktop::backend::FfiRcloneBackend;
+    use mobile_rclone_desktop::media_cache::FolderMediaCacheManager;
+    use mobile_rclone_desktop::state::DesktopAppState;
+    use mobile_rclone_desktop::thumbnail_cache::ThumbnailCache;
+    use std::sync::Arc;
+
+    let tmp = TempDir::new().unwrap();
+    let local = TempDir::new().unwrap();
+    let paths = DesktopPaths::resolve(Some(tmp.path()), Some(local.path()));
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let backend: Arc<dyn mobile_rclone_desktop::backend::RcloneBackend> =
+        Arc::new(FfiRcloneBackend::load(None).expect("load FFI bridge"));
+    let thumb_cache = Arc::new(ThumbnailCache::new(
+        Arc::clone(&backend),
+        &paths.cache_dir,
+        Some(local.path().to_path_buf()),
+        2,
+        16,
+        1024 * 1024,
+    ));
+    let compressor = Arc::new(mobile_rclone_desktop::media_cache::RustMediaCompressor);
+    let cache_mgr = Arc::new(FolderMediaCacheManager::new(
+        Arc::clone(&backend),
+        compressor,
+        &paths.cache_dir,
+        Some(local.path().to_path_buf()),
+    ));
+    let mut app = DesktopAppState::new(backend, paths, rt.handle().clone(), thumb_cache, cache_mgr);
+
+    assert!(app.use_builtin_image_viewer);
+    app.entries = vec![
+        FileEntry {
+            name: "two.png".into(),
+            path: "two.png".into(),
+            size: 100,
+            mime_type: "image/png".into(),
+            mod_time_millis: 1,
+            is_dir: false,
+        },
+        FileEntry {
+            name: "one.jpg".into(),
+            path: "one.jpg".into(),
+            size: 100,
+            mime_type: "image/jpeg".into(),
+            mod_time_millis: 1,
+            is_dir: false,
+        },
+        FileEntry {
+            name: "readme.md".into(),
+            path: "readme.md".into(),
+            size: 50,
+            mime_type: "text/markdown".into(),
+            mod_time_millis: 1,
+            is_dir: false,
+        },
+    ];
+
+    let two = app.entries[0].clone();
+    app.open_file(two.clone(), None, false, false);
+    let viewer = app.image_viewer.as_ref().expect("image viewer opened by default");
+    let names: Vec<String> = viewer.entries.iter().map(|e| e.name.clone()).collect();
+    assert_eq!(names, vec!["one.jpg", "two.png"]);
+    assert_eq!(viewer.current_index, 1);
+
+    app.set_image_viewer_index(0);
+    assert_eq!(
+        app.image_viewer.as_ref().and_then(|v| v.current_entry()).map(|e| e.name.as_str()),
+        Some("one.jpg")
+    );
+    app.close_image_viewer();
+    assert!(app.image_viewer.is_none());
+
+    app.set_use_builtin_image_viewer(false);
+    assert!(!app.use_builtin_image_viewer);
+    assert!(!app.paths.load_settings().use_builtin_image_viewer);
+    app.open_file(two, None, false, false);
+    assert!(app.image_viewer.is_none());
+}

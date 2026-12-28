@@ -569,11 +569,9 @@ impl FolderMediaCacheManager {
             return empty;
         }
 
-        let existing_cache_entries = if has_cache_dir {
-            self.backend.list(remote, &cache_dir).await.unwrap_or_default()
-        } else {
-            Vec::new()
-        };
+        let listed = self.backend.list(remote, &cache_dir).await;
+        let existing_cache_entries = listed.unwrap_or_default();
+        let dir_already_exists = has_cache_dir || !existing_cache_entries.is_empty();
         let existing_cache_files: HashSet<String> = existing_cache_entries
             .into_iter()
             .filter(|e| !e.is_dir)
@@ -612,7 +610,7 @@ impl FolderMediaCacheManager {
             return done;
         }
 
-        if !has_cache_dir {
+        if !dir_already_exists {
             if let Err(err) = self.backend.mkdir(remote, &cache_dir).await {
                 let msg = err.to_string();
                 let ro = Self::is_likely_read_only_error(&msg);
@@ -671,6 +669,24 @@ impl FolderMediaCacheManager {
             if cancel_flag.load(Ordering::Relaxed) {
                 break;
             }
+
+            let expected_fp = if is_image_entry(entry) {
+                cfg.image_settings_fingerprint()
+            } else {
+                cfg.video_settings_fingerprint()
+            };
+            let concurrent_hit = self
+                .manifests
+                .lock()
+                .ok()
+                .and_then(|map| map.get(&key).and_then(|m| m.entries.get(&entry.name).cloned()))
+                .filter(|rec| rec.matches_source(entry, &expected_fp));
+            if let Some(rec) = concurrent_hit {
+                working.insert(entry.name.clone(), rec);
+                processed += 1;
+                continue;
+            }
+
             on_progress(build_status(
                 remote,
                 &clean,
@@ -691,14 +707,23 @@ impl FolderMediaCacheManager {
                 Ok(Some(record)) => {
                     working.insert(entry.name.clone(), record);
                     dirty = true;
-                    let snapshot = MediaCacheManifest {
-                        schema_version: MediaCacheManifest::CURRENT_SCHEMA_VERSION,
-                        updated_at_millis: now_millis(),
-                        entries: working.clone(),
+                    let snapshot = {
+                        let mut map = self.manifests.lock().unwrap();
+                        let mut merged = map
+                            .get(&key)
+                            .map(|m| m.entries.clone())
+                            .unwrap_or_default();
+                        for (k, v) in &working {
+                            merged.insert(k.clone(), v.clone());
+                        }
+                        let snap = MediaCacheManifest {
+                            schema_version: MediaCacheManifest::CURRENT_SCHEMA_VERSION,
+                            updated_at_millis: now_millis(),
+                            entries: merged,
+                        };
+                        map.insert(key.clone(), snap.clone());
+                        snap
                     };
-                    if let Ok(mut map) = self.manifests.lock() {
-                        map.insert(key.clone(), snapshot.clone());
-                    }
                     on_manifest(snapshot);
                 }
                 Ok(None) => {}
@@ -716,10 +741,20 @@ impl FolderMediaCacheManager {
 
             processed += 1;
             if dirty && processed % 3 == 0 {
-                let snap = MediaCacheManifest {
-                    schema_version: MediaCacheManifest::CURRENT_SCHEMA_VERSION,
-                    updated_at_millis: now_millis(),
-                    entries: working.clone(),
+                let snap = {
+                    let map = self.manifests.lock().unwrap();
+                    let mut merged = map
+                        .get(&key)
+                        .map(|m| m.entries.clone())
+                        .unwrap_or_default();
+                    for (k, v) in &working {
+                        merged.insert(k.clone(), v.clone());
+                    }
+                    MediaCacheManifest {
+                        schema_version: MediaCacheManifest::CURRENT_SCHEMA_VERSION,
+                        updated_at_millis: now_millis(),
+                        entries: merged,
+                    }
                 };
                 if let Ok(body) = serde_json::to_string(&snap) {
                     let _ = self.backend.write_text(remote, &manifest_path, &body).await;
@@ -728,18 +763,30 @@ impl FolderMediaCacheManager {
             }
         }
 
-        let final_manifest = MediaCacheManifest {
-            schema_version: MediaCacheManifest::CURRENT_SCHEMA_VERSION,
-            updated_at_millis: now_millis(),
-            entries: working,
+        let final_manifest = {
+            let mut map = self.manifests.lock().unwrap();
+            let mut merged = map
+                .get(&key)
+                .map(|m| m.entries.clone())
+                .unwrap_or_default();
+            for rm in &diff.removed_source_names {
+                merged.remove(rm);
+            }
+            for (k, v) in working {
+                merged.insert(k, v);
+            }
+            let snap = MediaCacheManifest {
+                schema_version: MediaCacheManifest::CURRENT_SCHEMA_VERSION,
+                updated_at_millis: now_millis(),
+                entries: merged,
+            };
+            map.insert(key, snap.clone());
+            snap
         };
         if dirty {
             if let Ok(body) = serde_json::to_string(&final_manifest) {
                 let _ = self.backend.write_text(remote, &manifest_path, &body).await;
             }
-        }
-        if let Ok(mut map) = self.manifests.lock() {
-            map.insert(key, final_manifest.clone());
         }
         on_manifest(final_manifest.clone());
 
@@ -763,6 +810,119 @@ impl FolderMediaCacheManager {
         final_status
     }
 
+    pub async fn cache_single_image_if_needed<FM>(
+        &self,
+        remote: &str,
+        folder_path: &str,
+        entry: &FileEntry,
+        config: &MediaCacheConfig,
+        local_source: Option<&Path>,
+        mut on_manifest: FM,
+    ) -> Option<CachedMediaEntry>
+    where
+        FM: FnMut(MediaCacheManifest),
+    {
+        let cfg = config.normalized();
+        let clean = folder_path.trim().trim_matches('/').to_string();
+        if !cfg.enabled
+            || entry.is_dir
+            || !is_image_entry(entry)
+            || is_inside_media_cache_path(&clean)
+            || self.is_remote_read_only(remote)
+        {
+            return None;
+        }
+
+        let key = Self::folder_key(remote, &clean);
+        let expected_fp = cfg.image_settings_fingerprint();
+        let cache_dir = media_cache_dir_path(&clean);
+        let manifest_path = join_path(&cache_dir, MEDIA_CACHE_MANIFEST_NAME);
+
+        let mut existing = self
+            .manifests
+            .lock()
+            .ok()
+            .and_then(|map| map.get(&key).and_then(|m| m.entries.get(&entry.name).cloned()));
+        if existing.is_none() {
+            if let Ok(entries) = self.backend.list(remote, &cache_dir).await {
+                if entries.iter().any(|e| !e.is_dir && e.name == MEDIA_CACHE_MANIFEST_NAME) {
+                    if let Ok(raw) = self
+                        .backend
+                        .read_text(remote, &manifest_path, 4 * 1024 * 1024)
+                        .await
+                    {
+                        if let Ok(parsed) = serde_json::from_str::<MediaCacheManifest>(&raw) {
+                            let mut map = self.manifests.lock().unwrap();
+                            let mut merged = parsed.entries.clone();
+                            if let Some(prev) = map.get(&key) {
+                                for (k, v) in &prev.entries {
+                                    merged.insert(k.clone(), v.clone());
+                                }
+                            }
+                            let updated = MediaCacheManifest {
+                                schema_version: parsed.schema_version,
+                                updated_at_millis: parsed.updated_at_millis,
+                                entries: merged,
+                            };
+                            existing = updated.entries.get(&entry.name).cloned();
+                            map.insert(key.clone(), updated);
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(rec) = existing {
+            if rec.matches_source(entry, &expected_fp) {
+                return Some(rec);
+            }
+        }
+
+        if let Err(err) = self.backend.mkdir(remote, &cache_dir).await {
+            if Self::is_likely_read_only_error(&err.to_string()) {
+                if let Ok(mut set) = self.read_only_remotes.lock() {
+                    set.insert(remote.to_string());
+                }
+            }
+            return None;
+        }
+
+        let record = match self
+            .process_image_with_optional_source(remote, &cache_dir, entry, &cfg, local_source)
+            .await
+        {
+            Ok(rec) => rec,
+            Err(err) => {
+                if Self::is_likely_read_only_error(&err) {
+                    if let Ok(mut set) = self.read_only_remotes.lock() {
+                        set.insert(remote.to_string());
+                    }
+                }
+                return None;
+            }
+        };
+
+        let updated_manifest = {
+            let mut map = self.manifests.lock().unwrap();
+            let mut merged = map
+                .get(&key)
+                .map(|m| m.entries.clone())
+                .unwrap_or_default();
+            merged.insert(entry.name.clone(), record.clone());
+            let snap = MediaCacheManifest {
+                schema_version: MediaCacheManifest::CURRENT_SCHEMA_VERSION,
+                updated_at_millis: now_millis(),
+                entries: merged,
+            };
+            map.insert(key, snap.clone());
+            snap
+        };
+        if let Ok(body) = serde_json::to_string(&updated_manifest) {
+            let _ = self.backend.write_text(remote, &manifest_path, &body).await;
+        }
+        on_manifest(updated_manifest);
+        Some(record)
+    }
+
     async fn process_entry(
         &self,
         remote: &str,
@@ -771,53 +931,10 @@ impl FolderMediaCacheManager {
         cfg: &MediaCacheConfig,
     ) -> Result<Option<CachedMediaEntry>, String> {
         if is_image_entry(entry) {
-            let out_name = cfg.cached_image_file_name(&entry.name);
-            let tmp_out = self.work_dir.join(format!(
-                "img_out_{}.{}",
-                Uuid::new_v4(),
-                cfg.image_algorithm.file_extension()
-            ));
-            let (src_path, cleanup_src) = self.resolve_or_download_source(remote, entry).await?;
-            let res = self
-                .compressor
-                .compress_image(
-                    &src_path,
-                    &tmp_out,
-                    cfg.image_algorithm,
-                    cfg.image_quality_percent,
-                    cfg.image_max_dimension_px,
-                )
-                .await;
-            if let Some(tmp) = cleanup_src {
-                let _ = fs::remove_file(tmp);
-            }
-            let compressed = match res {
-                Ok(c) => c,
-                Err(e) => {
-                    let _ = fs::remove_file(&tmp_out);
-                    return Err(e);
-                }
-            };
-            let remote_dest = join_path(cache_dir, &out_name);
-            let up = self
-                .backend
-                .upload_local(&compressed.output_file.to_string_lossy(), remote, &remote_dest)
-                .await;
-            let _ = fs::remove_file(&tmp_out);
-            up.map_err(|e| e.to_string())?;
-            return Ok(Some(CachedMediaEntry {
-                source_name: entry.name.clone(),
-                source_size: entry.size,
-                source_mod_time_millis: entry.mod_time_millis,
-                media_kind: MediaKind::Image,
-                cached_file_name: out_name,
-                cached_mime_type: compressed.mime_type,
-                cached_size: compressed.size_bytes,
-                poster_file_name: String::new(),
-                poster_size: 0,
-                settings_fingerprint: cfg.image_settings_fingerprint(),
-                updated_at_millis: now_millis(),
-            }));
+            return self
+                .process_image_with_optional_source(remote, cache_dir, entry, cfg, None)
+                .await
+                .map(Some);
         }
 
         if is_video_entry(entry) {
@@ -983,6 +1100,68 @@ impl FolderMediaCacheManager {
         }
 
         Ok(None)
+    }
+
+    async fn process_image_with_optional_source(
+        &self,
+        remote: &str,
+        cache_dir: &str,
+        entry: &FileEntry,
+        cfg: &MediaCacheConfig,
+        local_source: Option<&Path>,
+    ) -> Result<CachedMediaEntry, String> {
+        let out_name = cfg.cached_image_file_name(&entry.name);
+        let tmp_out = self.work_dir.join(format!(
+            "img_out_{}.{}",
+            Uuid::new_v4(),
+            cfg.image_algorithm.file_extension()
+        ));
+        let (src_path, cleanup_src) = match local_source {
+            Some(p) if p.exists() && p.is_file() && fs::metadata(p).map(|m| m.len() > 0).unwrap_or(false) => {
+                (p.to_path_buf(), None)
+            }
+            _ => self.resolve_or_download_source(remote, entry).await?,
+        };
+        let res = self
+            .compressor
+            .compress_image(
+                &src_path,
+                &tmp_out,
+                cfg.image_algorithm,
+                cfg.image_quality_percent,
+                cfg.image_max_dimension_px,
+            )
+            .await;
+        if let Some(tmp) = cleanup_src {
+            let _ = fs::remove_file(tmp);
+        }
+        let compressed = match res {
+            Ok(c) => c,
+            Err(e) => {
+                let _ = fs::remove_file(&tmp_out);
+                return Err(e);
+            }
+        };
+        let remote_dest = join_path(cache_dir, &out_name);
+        let up = self
+            .backend
+            .upload_local(&compressed.output_file.to_string_lossy(), remote, &remote_dest)
+            .await;
+        let _ = fs::remove_file(&tmp_out);
+        up.map_err(|e| e.to_string())?;
+        Ok(CachedMediaEntry {
+            source_name: entry.name.clone(),
+            source_size: entry.size,
+            source_mod_time_millis: entry.mod_time_millis,
+            media_kind: MediaKind::Image,
+            cached_file_name: out_name,
+            cached_mime_type: compressed.mime_type,
+            cached_size: compressed.size_bytes,
+            poster_file_name: String::new(),
+            poster_size: 0,
+            settings_fingerprint: cfg.image_settings_fingerprint(),
+            updated_at_millis: now_millis(),
+        })
     }
 
     fn resolve_existing_local_or_open_cache(

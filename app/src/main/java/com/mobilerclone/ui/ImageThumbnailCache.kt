@@ -326,14 +326,14 @@ open class ThumbnailCacheCore<T : Any>(
  * (native EXIF rotation, HEIC/AVIF/WebP/PNG/JPEG support) with [BitmapFactory] fallback on API 26-27.
  */
 class ImageThumbnailCache(
-    backend: RcloneBackend,
-    cacheRootDir: File,
-    localStorageRoot: File? = null,
+    private val backend: RcloneBackend,
+    private val cacheRootDir: File,
+    private val localStorageRoot: File? = null,
     maxConcurrency: Int = 4,
     maxDiskCacheBytes: Long = 64L * 1024 * 1024,
     maxRemoteDownloadBytes: Long = 35L * 1024 * 1024,
     memoryCacheKb: Int = defaultMemoryCacheKb(),
-    ioDispatcher: CoroutineDispatcher = Dispatchers.IO
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO
 ) : ThumbnailCacheCore<Bitmap>(
     backend = backend,
     cacheRootDir = cacheRootDir,
@@ -347,6 +347,125 @@ class ImageThumbnailCache(
     encoder = ::encodeBitmapToFile,
     sizeOfKb = ::bitmapSizeKb
 ) {
+    private val viewerOpenCacheDir = File(cacheRootDir, "open_cache")
+    private val viewerCache = ByteBoundedLruCache<String, Bitmap>(
+        min(48 * 1024, defaultMemoryCacheKb())
+    ) { bitmapSizeKb(it) }
+
+    fun peekViewerBitmap(
+        remote: String,
+        entry: FileEntry,
+        cachedRemotePath: String?,
+        maxDimPx: Int = 2560
+    ): Bitmap? {
+        val key = viewerKey(remote, entry, cachedRemotePath, maxDimPx)
+        return viewerCache.get(key)
+    }
+
+    /**
+     * Resolves or downloads an image (`.img` compressed version if [cachedRemotePath] is provided,
+     * otherwise local storage, `open_cache`, or remote download) and decodes a high-res [Bitmap]
+     * suitable for zooming cleanly inside the built-in image viewer.
+     */
+    suspend fun loadViewerBitmap(
+        remote: String,
+        entry: FileEntry,
+        cachedRemotePath: String? = null,
+        maxDimPx: Int = 2560
+    ): Pair<Bitmap, File?>? = withContext(ioDispatcher) {
+        val key = viewerKey(remote, entry, cachedRemotePath, maxDimPx)
+        viewerCache.get(key)?.let { return@withContext it to null }
+
+        if (!cachedRemotePath.isNullOrBlank()) {
+            val cachedBmp = decodeFromRemotePathTransient(remote, cachedRemotePath, maxDimPx)
+            if (cachedBmp != null) {
+                viewerCache.put(key, cachedBmp)
+                return@withContext cachedBmp to null
+            }
+        }
+
+        val (sourceFile, isOwnedOpenCache) = resolveOriginalSourceFile(remote, entry) ?: return@withContext null
+        val bmp = runCatching { decodeSampledBitmap(sourceFile, maxDimPx) }.getOrNull() ?: return@withContext null
+        viewerCache.put(key, bmp)
+        bmp to (if (isOwnedOpenCache || remote == "local") sourceFile else null)
+    }
+
+    /**
+     * Resolves the original image file locally or caches it once into `open_cache/` so the
+     * sequential thumbnail strip can both decode a thumbnail and populate `.img` without downloading twice.
+     */
+    suspend fun resolveOriginalSourceFile(
+        remote: String,
+        entry: FileEntry
+    ): Pair<File, Boolean>? = withContext(ioDispatcher) {
+        if (remote == "local" && localStorageRoot != null) {
+            val localFile = resolveSafeLocalFile(localStorageRoot, entry.path)
+            if (localFile != null && localFile.exists() && localFile.isFile && localFile.canRead()) {
+                return@withContext localFile to false
+            }
+        }
+        viewerOpenCacheDir.mkdirs()
+        val destFile = File(viewerOpenCacheDir, RcloneConfigHelper.cacheKeyFileName(remote, entry))
+        val already = destFile.exists() && destFile.length() > 0L && (entry.size <= 0L || destFile.length() == entry.size)
+        if (already) {
+            destFile.setLastModified(System.currentTimeMillis())
+            return@withContext destFile to true
+        }
+        trimOpenCacheDir(viewerOpenCacheDir, maxBytes = 250L * 1024L * 1024L)
+        val ok = runCatching {
+            backend.downloadLocal(remote, entry.path, destFile.absolutePath)
+            destFile.exists() && destFile.length() > 0L
+        }.getOrDefault(false)
+        if (ok) {
+            destFile to true
+        } else {
+            destFile.delete()
+            null
+        }
+    }
+
+    private suspend fun decodeFromRemotePathTransient(
+        remote: String,
+        remoteRelPath: String,
+        maxDimPx: Int
+    ): Bitmap? {
+        if (remote == "local" && localStorageRoot != null) {
+            val localFile = resolveSafeLocalFile(localStorageRoot, remoteRelPath)
+            if (localFile != null && localFile.exists() && localFile.isFile && localFile.canRead()) {
+                return runCatching { decodeSampledBitmap(localFile, maxDimPx) }.getOrNull()
+            }
+        }
+        val tmpDir = File(cacheRootDir, "thumb_cache").apply { mkdirs() }
+        val tmpFile = File(tmpDir, "vw_${UUID.randomUUID()}.tmp")
+        return try {
+            backend.downloadLocal(remote, remoteRelPath, tmpFile.absolutePath)
+            if (tmpFile.exists() && tmpFile.length() > 0L) {
+                runCatching { decodeSampledBitmap(tmpFile, maxDimPx) }.getOrNull()
+            } else {
+                null
+            }
+        } catch (_: Exception) {
+            null
+        } finally {
+            tmpFile.delete()
+        }
+    }
+
+    private fun viewerKey(remote: String, entry: FileEntry, cachedRemotePath: String?, maxDimPx: Int): String {
+        val suffix = if (cachedRemotePath.isNullOrBlank()) "orig" else "img:${cachedRemotePath.hashCode()}"
+        return "${RcloneConfigHelper.thumbnailCacheKey(remote, entry, maxDimPx)}_$suffix"
+    }
+
+    private fun trimOpenCacheDir(dir: File, maxBytes: Long) {
+        val files = dir.listFiles()?.sortedBy { it.lastModified() } ?: return
+        var total = files.sumOf { it.length() }
+        for (f in files) {
+            if (total <= maxBytes) break
+            val len = f.length()
+            if (f.delete()) total -= len
+        }
+    }
+
     companion object {
         private fun bitmapSizeKb(bitmap: Bitmap): Int {
             val bytes = runCatching { bitmap.allocationByteCount }.getOrElse { bitmap.byteCount }

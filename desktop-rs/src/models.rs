@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SecuritySummary {
@@ -757,8 +757,27 @@ impl EditorDocument {
     }
 }
 
-/// Persistent desktop settings (grid options, `.img` media cache config, and "Always use this app" defaults per extension).
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone)]
+pub struct ImageViewerState {
+    pub remote: String,
+    pub folder_path: String,
+    pub entries: Vec<FileEntry>,
+    pub current_index: usize,
+    pub force_original_paths: HashSet<String>,
+    pub zoom: f32,
+    pub pan: [f32; 2],
+    pub show_chrome: bool,
+}
+
+impl ImageViewerState {
+    pub fn current_entry(&self) -> Option<&FileEntry> {
+        self.entries.get(self.current_index)
+    }
+}
+
+/// Persistent desktop settings (grid options, `.img` media cache config, built-in viewer preference,
+/// and "Always use this app" defaults per extension).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DesktopSettings {
     #[serde(default)]
     pub grid_config: GridViewConfig,
@@ -768,4 +787,17 @@ pub struct DesktopSettings {
     /// when the user chooses "Always use this app".
     #[serde(default)]
     pub default_apps_by_ext: HashMap<String, String>,
+    #[serde(default = "default_true")]
+    pub use_builtin_image_viewer: bool,
+}
+
+impl Default for DesktopSettings {
+    fn default() -> Self {
+        Self {
+            grid_config: GridViewConfig::default(),
+            media_cache_config: MediaCacheConfig::default(),
+            default_apps_by_ext: HashMap::new(),
+            use_builtin_image_viewer: true,
+        }
+    }
 }
