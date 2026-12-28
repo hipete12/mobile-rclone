@@ -23,6 +23,12 @@ go-core/*.h
 *.test
 coverage.out
 
+# Rust desktop build artifacts
+desktop-rs/target/
+desktop-rs/native/
+dist-desktop/
+*.AppImage
+
 # OS & Editor
 .DS_Store
 Thumbs.db

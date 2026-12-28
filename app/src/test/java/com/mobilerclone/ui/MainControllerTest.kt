@@ -814,4 +814,50 @@ class MainControllerTest {
             workRoot.deleteRecursively()
         }
     }
+
+    @Test
+    fun `transfer job reports progress fraction, speed formatting, ETA, and upload operation tag`() = runTest {
+        val runningJob = TransferJob(
+            id = "tx-up-1",
+            operation = "upload",
+            srcRemote = "local",
+            srcPath = "video.mp4",
+            dstRemote = "minio_s3",
+            dstPath = "backups/video.mp4",
+            isDir = false,
+            status = "running",
+            totalBytes = 100L * 1024L * 1024L,
+            transferredBytes = 25L * 1024L * 1024L,
+            speedBytesPerSec = 5.0 * 1024.0 * 1024.0
+        )
+        assertEquals(0.25f, runningJob.progressFraction ?: -1f, 0.001f)
+        assertEquals(15L, runningJob.etaSeconds)
+        assertEquals("5.0 MB/s", RcloneConfigHelper.formatSpeed(runningJob.speedBytesPerSec))
+        assertEquals("15s", RcloneConfigHelper.formatDuration(15L))
+        assertEquals("2m 5s", RcloneConfigHelper.formatDuration(125L))
+
+        val unknownSizeJob = runningJob.copy(totalBytes = 0L, speedBytesPerSec = 0.0)
+        assertEquals(null, unknownSizeJob.progressFraction)
+        assertEquals(null, unknownSizeJob.etaSeconds)
+        assertEquals("", RcloneConfigHelper.formatSpeed(0.0))
+
+        // Verify uploadLocalEntries tags remote uploads as operation = "upload"
+        val backend = FakeRcloneBackend()
+        val controller = MainController(
+            backend = backend,
+            dispatcher = StandardTestDispatcher(testScheduler)
+        )
+        controller.start()
+        advanceUntilIdle()
+        controller.openRemote("minio_s3", "backups")
+        advanceUntilIdle()
+
+        val localFile = FileEntry("photo.jpg", "DCIM/photo.jpg", 4096, "image/jpeg", 0L, false)
+        controller.uploadLocalEntries(listOf(localFile))
+        advanceUntilIdle()
+
+        val recorded = controller.state.value.transfers.firstOrNull { it.dstPath == "backups/photo.jpg" }
+        assertTrue(recorded != null && recorded.operation == "upload")
+        controller.dispose()
+    }
 }

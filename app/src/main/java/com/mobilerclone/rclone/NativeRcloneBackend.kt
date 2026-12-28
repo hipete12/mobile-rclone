@@ -267,25 +267,49 @@ class NativeRcloneBackend : RcloneBackend {
         )
     }
 
-    override suspend fun downloadLocal(remote: String, path: String, destLocalPath: String): Long {
+    override suspend fun downloadLocal(remote: String, path: String, destLocalPath: String): Long =
+        downloadLocalInternal(remote, path, destLocalPath, trackTransfer = false)
+
+    override suspend fun downloadLocalTracked(remote: String, path: String, destLocalPath: String): Long =
+        downloadLocalInternal(remote, path, destLocalPath, trackTransfer = true)
+
+    private suspend fun downloadLocalInternal(
+        remote: String,
+        path: String,
+        destLocalPath: String,
+        trackTransfer: Boolean
+    ): Long {
         val el = callRaw(
             "download_local",
             buildJsonObject {
                 put("remote", remote)
                 put("path", path)
                 put("dest_local_path", destLocalPath)
+                if (trackTransfer) put("track_transfer", true)
             }
         )
         return el.jsonObject["bytes"]?.jsonPrimitive?.long ?: 0L
     }
 
-    override suspend fun uploadLocal(localPath: String, remote: String, path: String) {
+    override suspend fun uploadLocal(localPath: String, remote: String, path: String) =
+        uploadLocalInternal(localPath, remote, path, trackTransfer = false)
+
+    override suspend fun uploadLocalTracked(localPath: String, remote: String, path: String) =
+        uploadLocalInternal(localPath, remote, path, trackTransfer = true)
+
+    private suspend fun uploadLocalInternal(
+        localPath: String,
+        remote: String,
+        path: String,
+        trackTransfer: Boolean
+    ) {
         callRaw(
             "upload_local",
             buildJsonObject {
                 put("local_path", localPath)
                 put("remote", remote)
                 put("path", path)
+                if (trackTransfer) put("track_transfer", true)
             }
         )
     }

@@ -1,0 +1,757 @@
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap};
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SecuritySummary {
+    #[serde(default)]
+    pub vault_kem: String,
+    #[serde(default)]
+    pub vault_aead: String,
+    #[serde(default)]
+    pub export_kdf: String,
+    #[serde(default)]
+    pub transport_tls: String,
+    #[serde(default)]
+    pub remote_crypt_cipher: String,
+    #[serde(default)]
+    pub plaintext_on_disk: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct InitResult {
+    #[serde(default)]
+    pub keypair_seed_json: String,
+    #[serde(default)]
+    pub security: SecuritySummary,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct BackendFieldSpec {
+    #[serde(default)]
+    pub key: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub required: bool,
+    #[serde(default)]
+    pub secret: bool,
+    #[serde(default)]
+    pub obscure: bool,
+    #[serde(default)]
+    pub default_value: String,
+    #[serde(default)]
+    pub placeholder: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct BackendTemplate {
+    #[serde(default)]
+    pub r#type: String,
+    #[serde(default)]
+    pub display_name: String,
+    #[serde(default)]
+    pub category: String,
+    #[serde(default)]
+    pub supports_oauth: bool,
+    #[serde(default)]
+    pub fields: Vec<BackendFieldSpec>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct BackendOptionExample {
+    #[serde(default)]
+    pub value: String,
+    #[serde(default)]
+    pub help: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct BackendOptionSpec {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub help: String,
+    #[serde(default = "default_string_type")]
+    pub r#type: String,
+    #[serde(default)]
+    pub default: String,
+    #[serde(default)]
+    pub required: bool,
+    #[serde(default)]
+    pub is_password: bool,
+    #[serde(default)]
+    pub sensitive: bool,
+    #[serde(default)]
+    pub advanced: bool,
+    #[serde(default)]
+    pub exclusive: bool,
+    #[serde(default)]
+    pub provider: String,
+    #[serde(default)]
+    pub examples: Vec<BackendOptionExample>,
+}
+
+fn default_string_type() -> String {
+    "string".to_string()
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct BackendSchema {
+    #[serde(default)]
+    pub r#type: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub provider: String,
+    #[serde(default)]
+    pub provider_key: String,
+    #[serde(default)]
+    pub basic_options: Vec<BackendOptionSpec>,
+    #[serde(default)]
+    pub advanced_options: Vec<BackendOptionSpec>,
+}
+
+impl BackendSchema {
+    pub fn all_options(&self) -> Vec<&BackendOptionSpec> {
+        self.basic_options
+            .iter()
+            .chain(self.advanced_options.iter())
+            .collect()
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ValidationResult {
+    #[serde(default = "default_true")]
+    pub valid: bool,
+    #[serde(default)]
+    pub unknown_keys: Vec<String>,
+    #[serde(default)]
+    pub field_errors: BTreeMap<String, String>,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+    #[serde(default)]
+    pub obscure_keys: Vec<String>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RemoteInfo {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub r#type: String,
+    #[serde(default)]
+    pub target_remote: String,
+    #[serde(default)]
+    pub endpoint: String,
+    #[serde(default)]
+    pub is_default_local: bool,
+    #[serde(default)]
+    pub is_crypt: bool,
+    #[serde(default)]
+    pub supports_oauth: bool,
+    #[serde(default)]
+    pub has_custom_endpoint: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FileEntry {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub path: String,
+    #[serde(default)]
+    pub size: i64,
+    #[serde(default = "default_mime")]
+    pub mime_type: String,
+    #[serde(default)]
+    pub mod_time_millis: i64,
+    #[serde(default)]
+    pub is_dir: bool,
+}
+
+fn default_mime() -> String {
+    "application/octet-stream".to_string()
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CryptSetupRequest {
+    pub name: String,
+    pub target_remote: String,
+    pub password: String,
+    #[serde(default)]
+    pub salt: String,
+    #[serde(default = "default_filename_enc")]
+    pub filename_encryption: String,
+    #[serde(default = "default_true")]
+    pub directory_name_encryption: bool,
+    #[serde(default)]
+    pub filename_encoding: String,
+}
+
+fn default_filename_enc() -> String {
+    "standard".to_string()
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct StreamRegistration {
+    #[serde(default)]
+    pub token: String,
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub mime_type: String,
+    #[serde(default)]
+    pub size: i64,
+    #[serde(default)]
+    pub file_name: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct HandleInfo {
+    #[serde(default)]
+    pub handle_id: i64,
+    #[serde(default)]
+    pub size: i64,
+    #[serde(default)]
+    pub mime_type: String,
+    #[serde(default)]
+    pub file_name: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TransferJob {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub operation: String,
+    #[serde(default)]
+    pub src_remote: String,
+    #[serde(default)]
+    pub src_path: String,
+    #[serde(default)]
+    pub dst_remote: String,
+    #[serde(default)]
+    pub dst_path: String,
+    #[serde(default)]
+    pub is_dir: bool,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub total_bytes: i64,
+    #[serde(default)]
+    pub transferred_bytes: i64,
+    #[serde(default)]
+    pub speed_bytes_per_sec: f64,
+    #[serde(default)]
+    pub started_at_millis: i64,
+    #[serde(default)]
+    pub finished_at_millis: i64,
+    #[serde(default)]
+    pub error: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct GeneratedSecret {
+    #[serde(default)]
+    pub secret: String,
+    #[serde(default)]
+    pub bits: i32,
+    #[serde(default)]
+    pub entropy_bits: f64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct EntropyEstimate {
+    #[serde(default)]
+    pub classical_bits: f64,
+    #[serde(default)]
+    pub pq_bits: f64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct OAuthStartResult {
+    #[serde(default)]
+    pub auth_url: String,
+    #[serde(default)]
+    pub redirect_uri: String,
+    #[serde(default)]
+    pub state: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct OAuthWaitResult {
+    #[serde(default)]
+    pub code: String,
+    #[serde(default)]
+    pub state: String,
+    #[serde(default)]
+    pub error: String,
+    #[serde(default)]
+    pub error_description: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AppTab {
+    Explorer,
+    Remotes,
+    Transfers,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SortOrder {
+    NameAsc,
+    NameDesc,
+    SizeDesc,
+    ModifiedDesc,
+}
+
+impl SortOrder {
+    pub const ALL: [SortOrder; 4] = [
+        SortOrder::NameAsc,
+        SortOrder::NameDesc,
+        SortOrder::SizeDesc,
+        SortOrder::ModifiedDesc,
+    ];
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            SortOrder::NameAsc => "Name (A → Z)",
+            SortOrder::NameDesc => "Name (Z → A)",
+            SortOrder::SizeDesc => "Largest first",
+            SortOrder::ModifiedDesc => "Newest first",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ExplorerViewMode {
+    List,
+    Grid,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ClipboardMode {
+    Copy,
+    Cut,
+}
+
+#[derive(Debug, Clone)]
+pub struct ClipboardEntry {
+    pub remote: String,
+    pub entry: FileEntry,
+}
+
+#[derive(Debug, Clone)]
+pub struct ClipboardState {
+    pub mode: ClipboardMode,
+    pub items: Vec<ClipboardEntry>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpenStrategy {
+    InAppTextEditor,
+    HttpStream,
+    DownloadCache,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GridViewConfig {
+    pub columns: usize,
+    pub spacing_px: u32,
+    pub show_labels: bool,
+}
+
+impl Default for GridViewConfig {
+    fn default() -> Self {
+        Self {
+            columns: Self::DEFAULT_COLUMNS,
+            spacing_px: Self::DEFAULT_SPACING_PX,
+            show_labels: true,
+        }
+    }
+}
+
+impl GridViewConfig {
+    pub const MIN_COLUMNS: usize = 1;
+    pub const MAX_COLUMNS: usize = 8;
+    pub const DEFAULT_COLUMNS: usize = 4;
+    pub const MIN_SPACING_PX: u32 = 0;
+    pub const MAX_SPACING_PX: u32 = 32;
+    pub const DEFAULT_SPACING_PX: u32 = 10;
+
+    pub fn normalized(&self) -> Self {
+        Self {
+            columns: self.columns.clamp(Self::MIN_COLUMNS, Self::MAX_COLUMNS),
+            spacing_px: self
+                .spacing_px
+                .clamp(Self::MIN_SPACING_PX, Self::MAX_SPACING_PX),
+            show_labels: self.show_labels,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ImageCompressionAlgorithm {
+    #[serde(rename = "WEBP_LOSSY")]
+    WebpLossy,
+    #[serde(rename = "JPEG")]
+    Jpeg,
+    #[serde(rename = "WEBP_LOSSLESS")]
+    WebpLossless,
+    #[serde(rename = "PNG")]
+    Png,
+}
+
+impl ImageCompressionAlgorithm {
+    pub const ALL: [Self; 4] = [Self::WebpLossy, Self::Jpeg, Self::WebpLossless, Self::Png];
+
+    pub fn display_name(&self) -> &'static str {
+        match self {
+            Self::WebpLossy => "WebP (Lossy)",
+            Self::Jpeg => "JPEG",
+            Self::WebpLossless => "WebP (Lossless)",
+            Self::Png => "PNG (Lossless)",
+        }
+    }
+
+    pub fn file_extension(&self) -> &'static str {
+        match self {
+            Self::WebpLossy | Self::WebpLossless => "webp",
+            Self::Jpeg => "jpg",
+            Self::Png => "png",
+        }
+    }
+
+    pub fn mime_type(&self) -> &'static str {
+        match self {
+            Self::WebpLossy | Self::WebpLossless => "image/webp",
+            Self::Jpeg => "image/jpeg",
+            Self::Png => "image/png",
+        }
+    }
+
+    pub fn is_lossless(&self) -> bool {
+        matches!(self, Self::WebpLossless | Self::Png)
+    }
+
+    pub fn fingerprint_tag(&self) -> &'static str {
+        match self {
+            Self::WebpLossy => "WEBP_LOSSY",
+            Self::Jpeg => "JPEG",
+            Self::WebpLossless => "WEBP_LOSSLESS",
+            Self::Png => "PNG",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum VideoCompressionAlgorithm {
+    #[serde(rename = "H264_AVC")]
+    H264Avc,
+    #[serde(rename = "H265_HEVC")]
+    H265Hevc,
+    #[serde(rename = "THUMBNAIL_ONLY")]
+    ThumbnailOnly,
+}
+
+impl VideoCompressionAlgorithm {
+    pub const ALL: [Self; 3] = [Self::H264Avc, Self::H265Hevc, Self::ThumbnailOnly];
+
+    pub fn display_name(&self) -> &'static str {
+        match self {
+            Self::H264Avc => "H.264 / AVC",
+            Self::H265Hevc => "H.265 / HEVC (Smaller)",
+            Self::ThumbnailOnly => "Poster Thumbnail Only (Fast)",
+        }
+    }
+
+    pub fn file_extension(&self) -> &'static str {
+        match self {
+            Self::H264Avc | Self::H265Hevc => "mp4",
+            Self::ThumbnailOnly => "webp",
+        }
+    }
+
+    pub fn mime_type(&self) -> &'static str {
+        match self {
+            Self::H264Avc | Self::H265Hevc => "video/mp4",
+            Self::ThumbnailOnly => "image/webp",
+        }
+    }
+
+    pub fn transcodes_full_video(&self) -> bool {
+        matches!(self, Self::H264Avc | Self::H265Hevc)
+    }
+
+    pub fn fingerprint_tag(&self) -> &'static str {
+        match self {
+            Self::H264Avc => "H264_AVC",
+            Self::H265Hevc => "H265_HEVC",
+            Self::ThumbnailOnly => "THUMBNAIL_ONLY",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MediaKind {
+    #[serde(rename = "IMAGE")]
+    Image,
+    #[serde(rename = "VIDEO")]
+    Video,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaCacheConfig {
+    pub enabled: bool,
+    pub image_algorithm: ImageCompressionAlgorithm,
+    pub image_quality_percent: u8,
+    pub image_max_dimension_px: u32,
+    pub video_algorithm: VideoCompressionAlgorithm,
+    pub video_quality_percent: u8,
+    pub video_max_width_px: u32,
+    pub max_video_source_size_mb: u32,
+    pub prefer_cached_when_opening: bool,
+    pub show_hidden_cache_folders: bool,
+}
+
+impl Default for MediaCacheConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            image_algorithm: ImageCompressionAlgorithm::WebpLossy,
+            image_quality_percent: Self::DEFAULT_IMAGE_QUALITY,
+            image_max_dimension_px: Self::DEFAULT_IMAGE_MAX_DIM,
+            video_algorithm: VideoCompressionAlgorithm::H264Avc,
+            video_quality_percent: Self::DEFAULT_VIDEO_QUALITY,
+            video_max_width_px: Self::DEFAULT_VIDEO_MAX_WIDTH,
+            max_video_source_size_mb: Self::DEFAULT_MAX_VIDEO_SOURCE_MB,
+            prefer_cached_when_opening: false,
+            show_hidden_cache_folders: false,
+        }
+    }
+}
+
+impl MediaCacheConfig {
+    pub const MIN_QUALITY_PERCENT: u8 = 10;
+    pub const MAX_QUALITY_PERCENT: u8 = 95;
+    pub const DEFAULT_IMAGE_QUALITY: u8 = 60;
+    pub const DEFAULT_IMAGE_MAX_DIM: u32 = 1440;
+    pub const DEFAULT_VIDEO_QUALITY: u8 = 50;
+    pub const DEFAULT_VIDEO_MAX_WIDTH: u32 = 720;
+    pub const DEFAULT_MAX_VIDEO_SOURCE_MB: u32 = 100;
+
+    pub fn normalized(&self) -> Self {
+        Self {
+            enabled: self.enabled,
+            image_algorithm: self.image_algorithm,
+            image_quality_percent: self
+                .image_quality_percent
+                .clamp(Self::MIN_QUALITY_PERCENT, Self::MAX_QUALITY_PERCENT),
+            image_max_dimension_px: self.image_max_dimension_px.min(4320),
+            video_algorithm: self.video_algorithm,
+            video_quality_percent: self
+                .video_quality_percent
+                .clamp(Self::MIN_QUALITY_PERCENT, Self::MAX_QUALITY_PERCENT),
+            video_max_width_px: self.video_max_width_px.clamp(240, 2160),
+            max_video_source_size_mb: self.max_video_source_size_mb.min(2048),
+            prefer_cached_when_opening: self.prefer_cached_when_opening,
+            show_hidden_cache_folders: self.show_hidden_cache_folders,
+        }
+    }
+
+    pub fn max_video_source_bytes(&self) -> i64 {
+        if self.max_video_source_size_mb == 0 {
+            i64::MAX
+        } else {
+            (self.max_video_source_size_mb as i64) * 1024 * 1024
+        }
+    }
+
+    pub fn image_settings_fingerprint(&self) -> String {
+        format!(
+            "img:{}:q={}:max={}",
+            self.image_algorithm.fingerprint_tag(),
+            self.image_quality_percent,
+            self.image_max_dimension_px
+        )
+    }
+
+    pub fn video_settings_fingerprint(&self) -> String {
+        format!(
+            "vid:{}:q={}:w={}:maxMb={}:imgQ={}",
+            self.video_algorithm.fingerprint_tag(),
+            self.video_quality_percent,
+            self.video_max_width_px,
+            self.max_video_source_size_mb,
+            self.image_quality_percent
+        )
+    }
+
+    pub fn sanitize_cache_prefix(source_name: &str) -> String {
+        source_name
+            .chars()
+            .map(|c| {
+                if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+                    || (c as u32) < 0x20
+                {
+                    '_'
+                } else {
+                    c
+                }
+            })
+            .collect()
+    }
+
+    pub fn cached_image_file_name(&self, source_name: &str) -> String {
+        format!(
+            "{}.{}",
+            Self::sanitize_cache_prefix(source_name),
+            self.image_algorithm.file_extension()
+        )
+    }
+
+    pub fn cached_video_file_name(&self, source_name: &str) -> String {
+        format!(
+            "{}.{}",
+            Self::sanitize_cache_prefix(source_name),
+            self.video_algorithm.file_extension()
+        )
+    }
+
+    pub fn cached_video_poster_file_name(&self, source_name: &str) -> String {
+        let ext = if self.image_algorithm == ImageCompressionAlgorithm::Jpeg {
+            "jpg"
+        } else {
+            "webp"
+        };
+        format!("{}.poster.{}", Self::sanitize_cache_prefix(source_name), ext)
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MediaCacheManifest {
+    #[serde(default = "default_schema_version")]
+    pub schema_version: u32,
+    #[serde(default)]
+    pub updated_at_millis: i64,
+    #[serde(default)]
+    pub entries: BTreeMap<String, CachedMediaEntry>,
+}
+
+fn default_schema_version() -> u32 {
+    MediaCacheManifest::CURRENT_SCHEMA_VERSION
+}
+
+impl MediaCacheManifest {
+    pub const CURRENT_SCHEMA_VERSION: u32 = 1;
+    pub const MOD_TIME_TOLERANCE_MS: i64 = 2_000;
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CachedMediaEntry {
+    #[serde(default)]
+    pub source_name: String,
+    #[serde(default)]
+    pub source_size: i64,
+    #[serde(default)]
+    pub source_mod_time_millis: i64,
+    pub media_kind: MediaKind,
+    #[serde(default)]
+    pub cached_file_name: String,
+    #[serde(default)]
+    pub cached_mime_type: String,
+    #[serde(default)]
+    pub cached_size: i64,
+    #[serde(default)]
+    pub poster_file_name: String,
+    #[serde(default)]
+    pub poster_size: i64,
+    #[serde(default)]
+    pub settings_fingerprint: String,
+    #[serde(default)]
+    pub updated_at_millis: i64,
+}
+
+impl Default for MediaKind {
+    fn default() -> Self {
+        MediaKind::Image
+    }
+}
+
+impl CachedMediaEntry {
+    pub fn matches_source(&self, entry: &FileEntry, expected_fingerprint: &str) -> bool {
+        if self.source_name != entry.name {
+            return false;
+        }
+        if self.source_size != entry.size {
+            return false;
+        }
+        if self.settings_fingerprint != expected_fingerprint {
+            return false;
+        }
+        (self.source_mod_time_millis - entry.mod_time_millis).abs()
+            <= MediaCacheManifest::MOD_TIME_TOLERANCE_MS
+    }
+
+    pub fn preferred_thumbnail_file_name(&self) -> &str {
+        match self.media_kind {
+            MediaKind::Image => &self.cached_file_name,
+            MediaKind::Video => &self.poster_file_name,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FolderCacheStatus {
+    pub remote: String,
+    pub folder_path: String,
+    pub is_syncing: bool,
+    pub processed_count: usize,
+    pub total_to_process: usize,
+    pub cached_item_count: usize,
+    pub total_original_bytes: i64,
+    pub total_cached_bytes: i64,
+    pub current_file_name: String,
+    pub read_only_skipped: bool,
+    pub last_error: Option<String>,
+}
+
+impl FolderCacheStatus {
+    pub fn saved_bytes(&self) -> i64 {
+        (self.total_original_bytes - self.total_cached_bytes).max(0)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EditorDocument {
+    pub remote: String,
+    pub path: String,
+    pub file_name: String,
+    pub content: String,
+    pub original_content: String,
+    pub is_new: bool,
+}
+
+impl EditorDocument {
+    pub fn is_dirty(&self) -> bool {
+        self.content != self.original_content
+    }
+}
+
+/// Persistent desktop settings (grid options, `.img` media cache config, and "Always use this app" defaults per extension).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DesktopSettings {
+    #[serde(default)]
+    pub grid_config: GridViewConfig,
+    #[serde(default)]
+    pub media_cache_config: MediaCacheConfig,
+    /// Maps lowercase file extension (e.g., "mp4", "jpg", "pdf") to a custom command/app path
+    /// when the user chooses "Always use this app".
+    #[serde(default)]
+    pub default_apps_by_ext: HashMap<String, String>,
+}

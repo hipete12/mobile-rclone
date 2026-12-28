@@ -694,7 +694,7 @@ class MainController(
                 if (dstRemote == "local" && entry.path == dstPath) continue
                 runCatching {
                     backend.startTransfer(
-                        operation = "copy",
+                        operation = if (dstRemote != "local") "upload" else "copy",
                         srcRemote = "local",
                         srcPath = entry.path,
                         dstRemote = dstRemote,

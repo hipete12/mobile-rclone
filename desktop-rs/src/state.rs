@@ -1,0 +1,2208 @@
+use crate::backend::RcloneBackend;
+use crate::external_open::{open_target, trim_open_cache};
+use crate::helpers::{
+    cache_key_file_name, choose_open_strategy, file_extension_lower, is_hidden_media_cache_folder,
+    is_inside_media_cache_path, join_path, media_cache_dir_path, parent_path,
+    is_valid_remote_name, validate_endpoint_url,
+};
+use crate::media_cache::FolderMediaCacheManager;
+use crate::models::{
+    AppTab, BackendSchema, BackendTemplate, ClipboardEntry, ClipboardMode, ClipboardState,
+    CryptSetupRequest, DesktopSettings, EditorDocument, EntropyEstimate, ExplorerViewMode,
+    FileEntry, FolderCacheStatus, GeneratedSecret, GridViewConfig, MediaCacheConfig,
+    MediaCacheManifest, OpenStrategy, RemoteInfo, SecuritySummary, SortOrder, StreamRegistration,
+    TransferJob, ValidationResult,
+};
+use crate::thumbnail_cache::{DecodedThumb, ThumbnailCache};
+use crate::vault_seed::DesktopPaths;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use tokio::runtime::Handle;
+use tokio::sync::mpsc;
+
+/// Messages sent from background Tokio worker tasks back to the UI state.
+#[derive(Debug)]
+pub enum AppMessage {
+    Initialized {
+        security: SecuritySummary,
+        templates: Vec<BackendTemplate>,
+        remotes: Vec<RemoteInfo>,
+        initial_remote: String,
+    },
+    InitFailed(String),
+    RemotesLoaded(Vec<RemoteInfo>),
+    DirectoryLoaded {
+        remote: String,
+        path: String,
+        entries: Vec<FileEntry>,
+    },
+    DirectoryFailed(String),
+    TransfersLoaded(Vec<TransferJob>),
+    TextLoaded {
+        remote: String,
+        entry: FileEntry,
+        content: String,
+    },
+    EditorSaved {
+        file_name: String,
+        close_after: bool,
+    },
+    StreamRegistered {
+        registration: StreamRegistration,
+        always_choose: bool,
+    },
+    DownloadedForOpen {
+        remote: String,
+        entry: FileEntry,
+        local_path: PathBuf,
+        always_choose: bool,
+    },
+    BackendSchemaLoaded(BackendSchema),
+    ValidationLoaded(ValidationResult),
+    RemoteConfigLoaded {
+        name: String,
+        params: BTreeMap<String, String>,
+    },
+    GeneratedSecretLoaded {
+        for_salt: bool,
+        secret: GeneratedSecret,
+    },
+    EntropyLoaded(EntropyEstimate),
+    ExportedText {
+        title: String,
+        content: String,
+    },
+    OAuthCodeCaptured {
+        provider: String,
+        code: String,
+    },
+    ThumbnailLoaded {
+        cache_key: String,
+        thumb: Option<Arc<DecodedThumb>>,
+    },
+    FolderCacheManifestUpdated {
+        remote: String,
+        path: String,
+        manifest: MediaCacheManifest,
+    },
+    FolderCacheStatusUpdated {
+        remote: String,
+        path: String,
+        status: FolderCacheStatus,
+    },
+    LocalPickerLoaded {
+        path: String,
+        entries: Result<Vec<FileEntry>, String>,
+    },
+    Status(String),
+    Error(String),
+    RefreshDirectory,
+    RefreshRemotesAndTransfers,
+    PushUndo(UndoAction),
+}
+
+/// Reversible file-explorer operations supported by `Ctrl+Z` Undo.
+#[derive(Debug, Clone)]
+pub enum UndoAction {
+    Moved {
+        items: Vec<(String, String, String, String, bool)>,
+    },
+    Copied {
+        items: Vec<(String, String, bool)>,
+    },
+    Renamed {
+        remote: String,
+        old_path: String,
+        new_path: String,
+        is_dir: bool,
+    },
+    CreatedFolder {
+        remote: String,
+        path: String,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct PendingOpenWith {
+    pub display_name: String,
+    pub target: String,
+    pub extension: String,
+    pub is_stream: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct ExportedTextModal {
+    pub title: String,
+    pub content: String,
+}
+
+/// Core UI & application state container (cleanly decoupled from `egui::Context` so it can be
+/// exercised deterministically in unit tests without needing a display server).
+pub struct DesktopAppState {
+    pub backend: Arc<dyn RcloneBackend>,
+    pub paths: DesktopPaths,
+    pub rt: Handle,
+    pub thumbnail_cache: Arc<ThumbnailCache>,
+    pub media_cache_manager: Arc<FolderMediaCacheManager>,
+
+    pub tx: mpsc::UnboundedSender<AppMessage>,
+    pub rx: mpsc::UnboundedReceiver<AppMessage>,
+
+    pub is_initializing: bool,
+    pub active_tab: AppTab,
+    pub security: SecuritySummary,
+    pub templates: Vec<BackendTemplate>,
+    pub remotes: Vec<RemoteInfo>,
+
+    // Explorer state
+    pub current_remote: String,
+    pub current_path: String,
+    pub entries: Vec<FileEntry>,
+    pub search_query: String,
+    pub sort_order: SortOrder,
+    pub view_mode: ExplorerViewMode,
+    pub grid_config: GridViewConfig,
+    pub is_grid_full_screen: bool,
+    pub selected_paths: HashSet<String>,
+    pub selection_anchor: Option<String>,
+    pub dragging_entries: Option<Vec<FileEntry>>,
+    pub clipboard: Option<ClipboardState>,
+    pub undo_stack: Vec<UndoAction>,
+    pub is_loading_files: bool,
+
+    // Media cache (.img) state
+    pub media_cache_config: MediaCacheConfig,
+    pub folder_cache_status: Option<FolderCacheStatus>,
+    pub current_folder_cache_manifest: MediaCacheManifest,
+    folder_cache_cancel: Option<Arc<AtomicBool>>,
+
+    // Default apps ("Always use this app" per extension)
+    pub default_apps_by_ext: HashMap<String, String>,
+    pub pending_open_with: Option<PendingOpenWith>,
+
+    // Editor state
+    pub editor_doc: Option<EditorDocument>,
+    pub is_saving_editor: bool,
+
+    // Transfers & streaming state
+    pub transfers: Vec<TransferJob>,
+    pub active_stream: Option<StreamRegistration>,
+
+    // Remote editor / schema / validation / crypt helper state
+    pub active_schema: Option<BackendSchema>,
+    pub active_validation: Option<ValidationResult>,
+    pub loaded_edit_config: Option<(String, BTreeMap<String, String>)>,
+    pub last_generated_secret: Option<(bool, GeneratedSecret)>,
+    pub last_entropy: Option<EntropyEstimate>,
+    pub last_oauth_code: Option<(String, String)>,
+    pub exported_text_modal: Option<ExportedTextModal>,
+
+    // In-app Device Upload Picker state
+    pub local_picker_path: String,
+    pub local_picker_entries: Vec<FileEntry>,
+    pub local_picker_loading: bool,
+    pub local_picker_error: Option<String>,
+    pub local_picker_selected: BTreeMap<String, FileEntry>,
+
+    // Thumbnail tracking
+    pub decoded_thumbs: HashMap<String, Option<Arc<DecodedThumb>>>,
+    pub in_flight_thumbs: HashSet<String>,
+
+    // Feedback toast
+    pub status_message: Option<String>,
+    pub error_message: Option<String>,
+
+    // Repaint hook for GUI mode
+    pub on_notify: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+impl DesktopAppState {
+    pub fn new(
+        backend: Arc<dyn RcloneBackend>,
+        paths: DesktopPaths,
+        rt: Handle,
+        thumbnail_cache: Arc<ThumbnailCache>,
+        media_cache_manager: Arc<FolderMediaCacheManager>,
+    ) -> Self {
+        let settings = paths.load_settings();
+        let (tx, rx) = mpsc::unbounded_channel();
+        Self {
+            backend,
+            paths,
+            rt,
+            thumbnail_cache,
+            media_cache_manager,
+            tx,
+            rx,
+            is_initializing: true,
+            active_tab: AppTab::Explorer,
+            security: SecuritySummary::default(),
+            templates: Vec::new(),
+            remotes: Vec::new(),
+            current_remote: "local".to_string(),
+            current_path: String::new(),
+            entries: Vec::new(),
+            search_query: String::new(),
+            sort_order: SortOrder::NameAsc,
+            view_mode: ExplorerViewMode::List,
+            grid_config: settings.grid_config.normalized(),
+            is_grid_full_screen: false,
+            selected_paths: HashSet::new(),
+            selection_anchor: None,
+            dragging_entries: None,
+            clipboard: None,
+            undo_stack: Vec::new(),
+            is_loading_files: false,
+            media_cache_config: settings.media_cache_config.normalized(),
+            folder_cache_status: None,
+            current_folder_cache_manifest: MediaCacheManifest::default(),
+            folder_cache_cancel: None,
+            default_apps_by_ext: settings.default_apps_by_ext,
+            pending_open_with: None,
+            editor_doc: None,
+            is_saving_editor: false,
+            transfers: Vec::new(),
+            active_stream: None,
+            active_schema: None,
+            active_validation: None,
+            loaded_edit_config: None,
+            last_generated_secret: None,
+            last_entropy: None,
+            last_oauth_code: None,
+            exported_text_modal: None,
+            local_picker_path: String::new(),
+            local_picker_entries: Vec::new(),
+            local_picker_loading: false,
+            local_picker_error: None,
+            local_picker_selected: BTreeMap::new(),
+            decoded_thumbs: HashMap::new(),
+            in_flight_thumbs: HashSet::new(),
+            status_message: None,
+            error_message: None,
+            on_notify: None,
+        }
+    }
+
+
+    fn emit_from(
+        tx: &mpsc::UnboundedSender<AppMessage>,
+        notify: &Option<Arc<dyn Fn() + Send + Sync>>,
+        msg: AppMessage,
+    ) {
+        let _ = tx.send(msg);
+        if let Some(cb) = notify {
+            cb();
+        }
+    }
+
+    pub fn persist_settings(&self) {
+        let settings = DesktopSettings {
+            grid_config: self.grid_config.normalized(),
+            media_cache_config: self.media_cache_config.normalized(),
+            default_apps_by_ext: self.default_apps_by_ext.clone(),
+        };
+        let _ = self.paths.save_settings(&settings);
+    }
+
+    pub fn visible_entries(&self) -> Vec<FileEntry> {
+        let q = self.search_query.trim().to_ascii_lowercase();
+        let mut dirs = Vec::new();
+        let mut files = Vec::new();
+        for e in &self.entries {
+            if !self.media_cache_config.show_hidden_cache_folders && is_hidden_media_cache_folder(e)
+            {
+                continue;
+            }
+            if !q.is_empty() && !e.name.to_ascii_lowercase().contains(&q) {
+                continue;
+            }
+            if e.is_dir {
+                dirs.push(e.clone());
+            } else {
+                files.push(e.clone());
+            }
+        }
+        let cmp = |a: &FileEntry, b: &FileEntry| match self.sort_order {
+            SortOrder::NameAsc => a
+                .name
+                .to_ascii_lowercase()
+                .cmp(&b.name.to_ascii_lowercase()),
+            SortOrder::NameDesc => b
+                .name
+                .to_ascii_lowercase()
+                .cmp(&a.name.to_ascii_lowercase()),
+            SortOrder::SizeDesc => b
+                .size
+                .cmp(&a.size)
+                .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase())),
+            SortOrder::ModifiedDesc => b
+                .mod_time_millis
+                .cmp(&a.mod_time_millis)
+                .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase())),
+        };
+        dirs.sort_by(cmp);
+        files.sort_by(cmp);
+        dirs.extend(files);
+        dirs
+    }
+
+    pub fn start(&mut self) {
+        self.is_initializing = true;
+        self.error_message = None;
+        let backend = Arc::clone(&self.backend);
+        let paths = self.paths.clone();
+        let tx = self.tx.clone();
+        let notify = self.on_notify.clone();
+
+        self.rt.spawn(async move {
+            let existing_seed = paths.load_seed_or_empty();
+            let vault_path = paths.vault_path().to_string_lossy().into_owned();
+            let local_root = paths.default_local_root.to_string_lossy().into_owned();
+
+            match backend.init(&vault_path, &existing_seed, &local_root).await {
+                Ok(init_res) => {
+                    if existing_seed.trim().is_empty() && !init_res.keypair_seed_json.trim().is_empty()
+                    {
+                        let _ = paths.save_seed(&init_res.keypair_seed_json);
+                    }
+                    let templates = backend.supported_backends().await.unwrap_or_default();
+                    let remotes = backend.list_remotes().await.unwrap_or_default();
+                    let initial_remote = remotes
+                        .iter()
+                        .find(|r| r.is_default_local)
+                        .or_else(|| remotes.first())
+                        .map(|r| r.name.clone())
+                        .unwrap_or_else(|| "local".to_string());
+                    let transfers = backend.list_transfers().await.unwrap_or_default();
+                    Self::emit_from(
+                        &tx,
+                        &notify,
+                        AppMessage::Initialized {
+                            security: init_res.security,
+                            templates,
+                            remotes,
+                            initial_remote,
+                        },
+                    );
+                    Self::emit_from(&tx, &notify, AppMessage::TransfersLoaded(transfers));
+                }
+                Err(err) => {
+                    Self::emit_from(&tx, &notify, AppMessage::InitFailed(err.to_string()));
+                }
+            }
+        });
+    }
+
+    /// Drains all pending background worker messages into UI state. Returns true if anything changed.
+    pub fn poll_messages(&mut self) -> bool {
+        let mut changed = false;
+        while let Ok(msg) = self.rx.try_recv() {
+            changed = true;
+            match msg {
+                AppMessage::Initialized {
+                    security,
+                    templates,
+                    remotes,
+                    initial_remote,
+                } => {
+                    self.is_initializing = false;
+                    self.security = security;
+                    self.templates = templates;
+                    self.remotes = remotes;
+                    self.current_remote = initial_remote.clone();
+                    if !self.remotes.is_empty() {
+                        self.load_directory(&initial_remote, "", false);
+                    }
+                }
+                AppMessage::InitFailed(err) => {
+                    self.is_initializing = false;
+                    self.error_message = Some(err);
+                }
+                AppMessage::RemotesLoaded(list) => {
+                    self.remotes = list;
+                }
+                AppMessage::DirectoryLoaded {
+                    remote,
+                    path,
+                    entries,
+                } => {
+                    if remote == self.current_remote && path == self.current_path {
+                        self.entries = entries.clone();
+                        self.is_loading_files = false;
+                        self.trigger_folder_cache_sync(&remote, &path, &entries, false);
+                    }
+                }
+                AppMessage::DirectoryFailed(err) => {
+                    self.is_loading_files = false;
+                    self.error_message = Some(err);
+                }
+                AppMessage::TransfersLoaded(jobs) => {
+                    self.transfers = jobs;
+                }
+                AppMessage::TextLoaded {
+                    remote,
+                    entry,
+                    content,
+                } => {
+                    self.is_loading_files = false;
+                    self.editor_doc = Some(EditorDocument {
+                        remote,
+                        path: entry.path,
+                        file_name: entry.name,
+                        original_content: content.clone(),
+                        content,
+                        is_new: false,
+                    });
+                }
+                AppMessage::EditorSaved {
+                    file_name,
+                    close_after,
+                } => {
+                    self.is_saving_editor = false;
+                    if close_after {
+                        self.editor_doc = None;
+                    } else if let Some(doc) = &mut self.editor_doc {
+                        doc.original_content = doc.content.clone();
+                        doc.is_new = false;
+                    }
+                    self.status_message = Some(format!("Saved {}", file_name));
+                    self.refresh_current_directory();
+                }
+                AppMessage::StreamRegistered {
+                    registration,
+                    always_choose,
+                } => {
+                    let ext = file_extension_lower(&registration.file_name);
+                    self.active_stream = Some(registration.clone());
+                    if always_choose {
+                        self.pending_open_with = Some(PendingOpenWith {
+                            display_name: registration.file_name.clone(),
+                            target: registration.url.clone(),
+                            extension: ext,
+                            is_stream: true,
+                        });
+                    } else {
+                        let custom = self.default_apps_by_ext.get(&ext).map(String::as_str);
+                        match open_target(&registration.url, custom) {
+                            Ok(()) => {
+                                self.status_message =
+                                    Some(format!("Streaming {}", registration.file_name));
+                            }
+                            Err(err) => {
+                                self.error_message = Some(err);
+                            }
+                        }
+                    }
+                }
+                AppMessage::DownloadedForOpen {
+                    entry,
+                    local_path,
+                    always_choose,
+                    ..
+                } => {
+                    let target = local_path.to_string_lossy().into_owned();
+                    let ext = file_extension_lower(&entry.name);
+                    if always_choose {
+                        self.pending_open_with = Some(PendingOpenWith {
+                            display_name: entry.name,
+                            target,
+                            extension: ext,
+                            is_stream: false,
+                        });
+                    } else {
+                        let custom = self.default_apps_by_ext.get(&ext).map(String::as_str);
+                        match open_target(&target, custom) {
+                            Ok(()) => {
+                                self.status_message = Some(format!("Opened {}", entry.name));
+                            }
+                            Err(err) => {
+                                self.error_message = Some(err);
+                            }
+                        }
+                    }
+                }
+                AppMessage::BackendSchemaLoaded(schema) => {
+                    self.active_schema = Some(schema);
+                }
+                AppMessage::ValidationLoaded(res) => {
+                    self.active_validation = Some(res);
+                }
+                AppMessage::RemoteConfigLoaded { name, params } => {
+                    self.loaded_edit_config = Some((name, params));
+                }
+                AppMessage::GeneratedSecretLoaded { for_salt, secret } => {
+                    self.last_generated_secret = Some((for_salt, secret));
+                }
+                AppMessage::EntropyLoaded(est) => {
+                    self.last_entropy = Some(est);
+                }
+                AppMessage::ExportedText { title, content } => {
+                    self.exported_text_modal = Some(ExportedTextModal { title, content });
+                }
+                AppMessage::OAuthCodeCaptured { provider, code } => {
+                    self.status_message =
+                        Some(format!("OAuth2 authorization code captured for {}", provider));
+                    self.last_oauth_code = Some((provider, code));
+                }
+                AppMessage::ThumbnailLoaded { cache_key, thumb } => {
+                    self.in_flight_thumbs.remove(&cache_key);
+                    self.decoded_thumbs.insert(cache_key, thumb);
+                }
+                AppMessage::FolderCacheManifestUpdated {
+                    remote,
+                    path,
+                    manifest,
+                } => {
+                    if remote == self.current_remote && path == self.current_path {
+                        self.current_folder_cache_manifest = manifest;
+                    }
+                }
+                AppMessage::FolderCacheStatusUpdated {
+                    remote,
+                    path,
+                    status,
+                } => {
+                    if remote == self.current_remote && path == self.current_path {
+                        self.folder_cache_status = Some(status);
+                    }
+                }
+                AppMessage::LocalPickerLoaded { path, entries } => {
+                    if path == self.local_picker_path {
+                        self.local_picker_loading = false;
+                        match entries {
+                            Ok(list) => {
+                                self.local_picker_entries = list;
+                                self.local_picker_error = None;
+                            }
+                            Err(err) => {
+                                self.local_picker_entries.clear();
+                                self.local_picker_error = Some(err);
+                            }
+                        }
+                    }
+                }
+                AppMessage::Status(msg) => {
+                    self.status_message = Some(msg);
+                    self.error_message = None;
+                }
+                AppMessage::Error(err) => {
+                    self.error_message = Some(err);
+                    self.is_saving_editor = false;
+                    self.is_loading_files = false;
+                }
+                AppMessage::RefreshDirectory => {
+                    self.refresh_current_directory();
+                }
+                AppMessage::RefreshRemotesAndTransfers => {
+                    self.refresh_remotes();
+                    self.refresh_transfers();
+                }
+                AppMessage::PushUndo(action) => {
+                    self.undo_stack.push(action);
+                    if self.undo_stack.len() > 50 {
+                        self.undo_stack.remove(0);
+                    }
+                }
+            }
+        }
+        changed
+    }
+
+    pub fn select_tab(&mut self, tab: AppTab) {
+        self.active_tab = tab;
+        if tab != AppTab::Explorer {
+            self.is_grid_full_screen = false;
+        }
+        match tab {
+            AppTab::Remotes => self.refresh_remotes(),
+            AppTab::Transfers => self.refresh_transfers(),
+            AppTab::Explorer => {}
+        }
+    }
+
+    pub fn open_remote(&mut self, remote: &str, path: &str) {
+        self.active_tab = AppTab::Explorer;
+        self.current_remote = remote.to_string();
+        self.current_path = path.trim().trim_matches('/').to_string();
+        self.selected_paths.clear();
+        self.search_query.clear();
+        self.load_directory(&self.current_remote.clone(), &self.current_path.clone(), false);
+    }
+
+    pub fn navigate_to(&mut self, path: &str) {
+        self.current_path = path.trim().trim_matches('/').to_string();
+        self.selected_paths.clear();
+        self.load_directory(&self.current_remote.clone(), &self.current_path.clone(), false);
+    }
+
+    pub fn navigate_up(&mut self) -> bool {
+        if self.current_path.is_empty() {
+            return false;
+        }
+        let parent = parent_path(&self.current_path);
+        self.navigate_to(&parent);
+        true
+    }
+
+    pub fn refresh_current_directory(&mut self) {
+        self.load_directory(&self.current_remote.clone(), &self.current_path.clone(), false);
+    }
+
+    fn cancel_active_folder_cache(&mut self) {
+        if let Some(flag) = self.folder_cache_cancel.take() {
+            flag.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn load_directory(&mut self, remote: &str, path: &str, skip_cache_reset: bool) {
+        if !skip_cache_reset {
+            self.cancel_active_folder_cache();
+            self.folder_cache_status = None;
+            self.current_folder_cache_manifest = MediaCacheManifest::default();
+        }
+        self.is_loading_files = true;
+        self.error_message = None;
+        let backend = Arc::clone(&self.backend);
+        let remote_s = remote.to_string();
+        let path_s = path.to_string();
+        let tx = self.tx.clone();
+        let notify = self.on_notify.clone();
+
+        self.rt.spawn(async move {
+            match backend.list(&remote_s, &path_s).await {
+                Ok(entries) => Self::emit_from(
+                    &tx,
+                    &notify,
+                    AppMessage::DirectoryLoaded {
+                        remote: remote_s,
+                        path: path_s,
+                        entries,
+                    },
+                ),
+                Err(err) => Self::emit_from(&tx, &notify, AppMessage::DirectoryFailed(err.to_string())),
+            }
+        });
+    }
+
+    pub fn enter_grid_view(&mut self, config: GridViewConfig, full_screen: bool) {
+        self.grid_config = config.normalized();
+        self.view_mode = ExplorerViewMode::Grid;
+        self.is_grid_full_screen = full_screen;
+        self.persist_settings();
+    }
+
+    pub fn update_grid_config(&mut self, config: GridViewConfig) {
+        self.grid_config = config.normalized();
+        self.persist_settings();
+    }
+
+    pub fn set_grid_full_screen(&mut self, enabled: bool) {
+        self.is_grid_full_screen = enabled && self.view_mode == ExplorerViewMode::Grid;
+    }
+
+    pub fn toggle_grid_full_screen(&mut self) {
+        self.set_grid_full_screen(!self.is_grid_full_screen);
+    }
+
+    pub fn exit_grid_view(&mut self) {
+        self.view_mode = ExplorerViewMode::List;
+        self.is_grid_full_screen = false;
+    }
+
+    pub fn update_media_cache_config(&mut self, config: MediaCacheConfig) {
+        self.media_cache_config = config.normalized();
+        self.persist_settings();
+        if self.media_cache_config.enabled {
+            let remote = self.current_remote.clone();
+            let path = self.current_path.clone();
+            let entries = self.entries.clone();
+            self.trigger_folder_cache_sync(&remote, &path, &entries, true);
+        } else {
+            self.cancel_active_folder_cache();
+            self.folder_cache_status = None;
+            self.current_folder_cache_manifest = MediaCacheManifest::default();
+        }
+    }
+
+    pub fn sync_current_folder_cache_now(&mut self) {
+        if !self.media_cache_config.enabled {
+            self.status_message = Some("Enable .img media caching first".to_string());
+            return;
+        }
+        let remote = self.current_remote.clone();
+        let path = self.current_path.clone();
+        let entries = self.entries.clone();
+        self.trigger_folder_cache_sync(&remote, &path, &entries, true);
+    }
+
+    pub fn cancel_current_folder_cache_sync(&mut self) {
+        self.cancel_active_folder_cache();
+        if let Some(status) = &mut self.folder_cache_status {
+            status.is_syncing = false;
+            status.current_file_name.clear();
+        }
+        self.status_message = Some("Stopped .img cache sync".to_string());
+    }
+
+    pub fn clear_current_folder_cache(&mut self) {
+        self.cancel_active_folder_cache();
+        let manager = Arc::clone(&self.media_cache_manager);
+        let remote = self.current_remote.clone();
+        let path = self.current_path.clone();
+        let tx = self.tx.clone();
+        let notify = self.on_notify.clone();
+        self.folder_cache_status = None;
+        self.current_folder_cache_manifest = MediaCacheManifest::default();
+
+        self.rt.spawn(async move {
+            let removed = manager.clear_folder_cache(&remote, &path).await;
+            Self::emit_from(
+                &tx,
+                &notify,
+                AppMessage::Status(if removed {
+                    "Cleared .img cache for this folder".to_string()
+                } else {
+                    "No .img cache found in this folder".to_string()
+                }),
+            );
+            Self::emit_from(&tx, &notify, AppMessage::RefreshDirectory);
+        });
+    }
+
+    fn trigger_folder_cache_sync(
+        &mut self,
+        remote: &str,
+        path: &str,
+        entries: &[FileEntry],
+        force_retry_ro: bool,
+    ) {
+        self.cancel_active_folder_cache();
+        if !self.media_cache_config.enabled || is_inside_media_cache_path(path) {
+            return;
+        }
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        self.folder_cache_cancel = Some(Arc::clone(&cancel_flag));
+
+        let manager = Arc::clone(&self.media_cache_manager);
+        let remote_s = remote.to_string();
+        let path_s = path.to_string();
+        let entries_vec = entries.to_vec();
+        let cfg = self.media_cache_config.clone();
+        let tx = self.tx.clone();
+        let notify = self.on_notify.clone();
+
+        self.rt.spawn(async move {
+            let r_m = remote_s.clone();
+            let p_m = path_s.clone();
+            let tx_m = tx.clone();
+            let notify_m = notify.clone();
+
+            let r_p = remote_s.clone();
+            let p_p = path_s.clone();
+            let tx_p = tx.clone();
+            let notify_p = notify.clone();
+
+            manager
+                .sync_folder(
+                    &remote_s,
+                    &path_s,
+                    &entries_vec,
+                    &cfg,
+                    force_retry_ro,
+                    cancel_flag,
+                    move |manifest| {
+                        Self::emit_from(
+                            &tx_m,
+                            &notify_m,
+                            AppMessage::FolderCacheManifestUpdated {
+                                remote: r_m.clone(),
+                                path: p_m.clone(),
+                                manifest,
+                            },
+                        );
+                    },
+                    move |status| {
+                        Self::emit_from(
+                            &tx_p,
+                            &notify_p,
+                            AppMessage::FolderCacheStatusUpdated {
+                                remote: r_p.clone(),
+                                path: p_p.clone(),
+                                status,
+                            },
+                        );
+                    },
+                )
+                .await;
+        });
+    }
+
+    pub fn request_thumbnail(
+        &mut self,
+        remote: &str,
+        entry: &FileEntry,
+        target_px: u32,
+        cached_remote_path: Option<&str>,
+    ) -> String {
+        let key = ThumbnailCache::compute_key(remote, entry, target_px, cached_remote_path);
+        if self.decoded_thumbs.contains_key(&key) || self.in_flight_thumbs.contains(&key) {
+            return key;
+        }
+        if let Some(hit) = self
+            .thumbnail_cache
+            .peek_memory(remote, entry, target_px, cached_remote_path)
+        {
+            self.decoded_thumbs.insert(key.clone(), Some(hit));
+            return key;
+        }
+        self.in_flight_thumbs.insert(key.clone());
+        let cache = Arc::clone(&self.thumbnail_cache);
+        let remote_s = remote.to_string();
+        let entry_c = entry.clone();
+        let cached_s = cached_remote_path.map(str::to_string);
+        let key_c = key.clone();
+        let tx = self.tx.clone();
+        let notify = self.on_notify.clone();
+
+        self.rt.spawn(async move {
+            let loaded = cache
+                .load_thumbnail(&remote_s, &entry_c, target_px, cached_s.as_deref())
+                .await;
+            Self::emit_from(
+                &tx,
+                &notify,
+                AppMessage::ThumbnailLoaded {
+                    cache_key: key_c,
+                    thumb: loaded,
+                },
+            );
+        });
+        key
+    }
+
+    pub fn select_single(&mut self, entry: &FileEntry) {
+        self.selected_paths.clear();
+        self.selected_paths.insert(entry.path.clone());
+        self.selection_anchor = Some(entry.path.clone());
+    }
+
+    pub fn toggle_selection(&mut self, entry: &FileEntry) {
+        if !self.selected_paths.insert(entry.path.clone()) {
+            self.selected_paths.remove(&entry.path);
+        }
+        self.selection_anchor = Some(entry.path.clone());
+    }
+
+    pub fn select_range_to(&mut self, visible: &[FileEntry], target_path: &str) {
+        let Some(target_idx) = visible.iter().position(|e| e.path == target_path) else {
+            return;
+        };
+        let anchor_idx = self
+            .selection_anchor
+            .as_deref()
+            .and_then(|a| visible.iter().position(|e| e.path == a))
+            .unwrap_or(target_idx);
+        let (start, end) = if anchor_idx <= target_idx {
+            (anchor_idx, target_idx)
+        } else {
+            (target_idx, anchor_idx)
+        };
+        self.selected_paths.clear();
+        for entry in &visible[start..=end] {
+            self.selected_paths.insert(entry.path.clone());
+        }
+        if self.selection_anchor.is_none() {
+            self.selection_anchor = Some(target_path.to_string());
+        }
+    }
+
+    pub fn move_selection_by(&mut self, delta: isize) {
+        let visible = self.visible_entries();
+        if visible.is_empty() {
+            return;
+        }
+        let current_idx = self
+            .selection_anchor
+            .as_deref()
+            .and_then(|a| visible.iter().position(|e| e.path == a))
+            .or_else(|| {
+                visible
+                    .iter()
+                    .position(|e| self.selected_paths.contains(&e.path))
+            });
+        let next_idx = match current_idx {
+            Some(idx) => {
+                let target = idx as isize + delta;
+                target.clamp(0, (visible.len() as isize) - 1) as usize
+            }
+            None => {
+                if delta >= 0 {
+                    0
+                } else {
+                    visible.len() - 1
+                }
+            }
+        };
+        let entry = visible[next_idx].clone();
+        self.select_single(&entry);
+    }
+
+    pub fn selected_entries(&self) -> Vec<FileEntry> {
+        self.visible_entries()
+            .into_iter()
+            .filter(|e| self.selected_paths.contains(&e.path))
+            .collect()
+    }
+
+    pub fn select_all_visible(&mut self) {
+        let vis = self.visible_entries();
+        self.selected_paths = vis.iter().map(|e| e.path.clone()).collect();
+        self.selection_anchor = vis.first().map(|e| e.path.clone());
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.selected_paths.clear();
+        self.selection_anchor = None;
+    }
+
+    pub fn is_path_cut(&self, path: &str) -> bool {
+        self.clipboard.as_ref().is_some_and(|cb| {
+            cb.mode == ClipboardMode::Cut
+                && cb
+                    .items
+                    .iter()
+                    .any(|it| it.remote == self.current_remote && it.entry.path == path)
+        })
+    }
+
+    pub fn copy_selection_to_clipboard(&mut self, mode: ClipboardMode, single: Option<FileEntry>) {
+        let targets: Vec<FileEntry> = if let Some(entry) = single {
+            vec![entry]
+        } else {
+            self.entries
+                .iter()
+                .filter(|e| self.selected_paths.contains(&e.path))
+                .cloned()
+                .collect()
+        };
+        if targets.is_empty() {
+            return;
+        }
+        let count = targets.len();
+        self.clipboard = Some(ClipboardState {
+            mode,
+            items: targets
+                .into_iter()
+                .map(|entry| ClipboardEntry {
+                    remote: self.current_remote.clone(),
+                    entry,
+                })
+                .collect(),
+        });
+        self.status_message = Some(format!(
+            "{} item(s) ready to {} (Ctrl+V to paste)",
+            count,
+            if mode == ClipboardMode::Copy {
+                "copy"
+            } else {
+                "move"
+            }
+        ));
+    }
+
+    pub fn clear_clipboard(&mut self) {
+        self.clipboard = None;
+    }
+
+    /// Moves one or more entries into `dst_folder_path` on the current remote (used by Drag-and-Drop).
+    /// Records an `UndoAction::Moved` entry so `Ctrl+Z` moves them cleanly back.
+    pub fn move_entries_to_folder(&mut self, entries: Vec<FileEntry>, dst_folder_path: &str) {
+        if entries.is_empty() {
+            return;
+        }
+        let remote = self.current_remote.clone();
+        let clean_dst = dst_folder_path.trim().trim_matches('/').to_string();
+        let mut moves: Vec<(FileEntry, String)> = Vec::new();
+        for entry in entries {
+            let clean_src = entry.path.trim().trim_matches('/');
+            // Prevent moving a folder into itself or a descendant, or moving into its own parent.
+            if entry.is_dir
+                && (clean_dst == clean_src
+                    || clean_dst.starts_with(&format!("{}/", clean_src)))
+            {
+                continue;
+            }
+            let new_path = join_path(&clean_dst, &entry.name);
+            if new_path == clean_src {
+                continue;
+            }
+            moves.push((entry, new_path));
+        }
+        if moves.is_empty() {
+            return;
+        }
+
+        self.selected_paths.clear();
+        self.selection_anchor = None;
+        let backend = Arc::clone(&self.backend);
+        let tx = self.tx.clone();
+        let notify = self.on_notify.clone();
+        let dst_label = if clean_dst.is_empty() {
+            format!("{}:/", remote)
+        } else {
+            clean_dst
+                .rsplit('/')
+                .next()
+                .unwrap_or(&clean_dst)
+                .to_string()
+        };
+
+        self.rt.spawn(async move {
+            let mut moved_records: Vec<(String, String, String, String, bool)> = Vec::new();
+            let mut first_err = None;
+            for (entry, new_path) in moves {
+                match backend
+                    .move_item(&remote, &entry.path, &remote, &new_path, entry.is_dir)
+                    .await
+                {
+                    Ok(()) => {
+                        moved_records.push((
+                            remote.clone(),
+                            entry.path.clone(),
+                            remote.clone(),
+                            new_path,
+                            entry.is_dir,
+                        ));
+                    }
+                    Err(err) => {
+                        if first_err.is_none() {
+                            first_err = Some(err.to_string());
+                        }
+                    }
+                }
+            }
+            if !moved_records.is_empty() {
+                let count = moved_records.len();
+                Self::emit_from(
+                    &tx,
+                    &notify,
+                    AppMessage::PushUndo(UndoAction::Moved {
+                        items: moved_records,
+                    }),
+                );
+                if first_err.is_none() {
+                    Self::emit_from(
+                        &tx,
+                        &notify,
+                        AppMessage::Status(format!(
+                            "Moved {} item(s) into {} (Ctrl+Z to undo)",
+                            count, dst_label
+                        )),
+                    );
+                }
+            }
+            if let Some(err) = first_err {
+                Self::emit_from(&tx, &notify, AppMessage::Error(err));
+            }
+            Self::emit_from(&tx, &notify, AppMessage::RefreshDirectory);
+        });
+    }
+
+    /// Reverses the most recent reversible explorer operation (`Ctrl+Z`).
+    pub fn undo_last_action(&mut self) {
+        let Some(action) = self.undo_stack.pop() else {
+            self.status_message = Some("Nothing to undo".to_string());
+            return;
+        };
+        let backend = Arc::clone(&self.backend);
+        let tx = self.tx.clone();
+        let notify = self.on_notify.clone();
+
+        self.rt.spawn(async move {
+            let res: Result<String, String> = match action {
+                UndoAction::Moved { items } => {
+                    let mut restored = 0usize;
+                    let mut first_err = None;
+                    for (src_remote, src_path, dst_remote, dst_path, is_dir) in items.into_iter().rev() {
+                        match backend
+                            .move_item(&dst_remote, &dst_path, &src_remote, &src_path, is_dir)
+                            .await
+                        {
+                            Ok(()) => restored += 1,
+                            Err(err) => {
+                                if first_err.is_none() {
+                                    first_err = Some(err.to_string());
+                                }
+                            }
+                        }
+                    }
+                    if let Some(err) = first_err {
+                        Err(format!("Undo move failed: {}", err))
+                    } else {
+                        Ok(format!("Undid move of {} item(s)", restored))
+                    }
+                }
+                UndoAction::Copied { items } => {
+                    let mut removed = 0usize;
+                    let mut first_err = None;
+                    for (dst_remote, dst_path, is_dir) in items.into_iter().rev() {
+                        match backend.delete(&dst_remote, &dst_path, is_dir).await {
+                            Ok(()) => removed += 1,
+                            Err(err) => {
+                                if first_err.is_none() {
+                                    first_err = Some(err.to_string());
+                                }
+                            }
+                        }
+                    }
+                    if let Some(err) = first_err {
+                        Err(format!("Undo copy failed: {}", err))
+                    } else {
+                        Ok(format!("Undid copy ({} item(s) removed)", removed))
+                    }
+                }
+                UndoAction::Renamed {
+                    remote,
+                    old_path,
+                    new_path,
+                    is_dir,
+                } => match backend.rename(&remote, &new_path, &old_path, is_dir).await {
+                    Ok(()) => {
+                        let restored_name = old_path.rsplit('/').next().unwrap_or(&old_path);
+                        Ok(format!("Undid rename -> {}", restored_name))
+                    }
+                    Err(err) => Err(format!("Undo rename failed: {}", err)),
+                },
+                UndoAction::CreatedFolder { remote, path } => {
+                    match backend.delete(&remote, &path, true).await {
+                        Ok(()) => Ok(format!("Undid new folder {}", path)),
+                        Err(err) => Err(format!("Undo new folder failed: {}", err)),
+                    }
+                }
+            };
+
+            match res {
+                Ok(msg) => Self::emit_from(&tx, &notify, AppMessage::Status(msg)),
+                Err(err) => Self::emit_from(&tx, &notify, AppMessage::Error(err)),
+            }
+            Self::emit_from(&tx, &notify, AppMessage::RefreshDirectory);
+        });
+    }
+
+    pub fn paste_clipboard_here(&mut self) {
+        let Some(cb) = self.clipboard.clone() else {
+            return;
+        };
+        let is_cut = cb.mode == ClipboardMode::Cut;
+        let op = if is_cut { "move" } else { "copy" };
+        let dst_remote = self.current_remote.clone();
+        let dst_dir = self.current_path.clone();
+        let backend = Arc::clone(&self.backend);
+        let tx = self.tx.clone();
+        let notify = self.on_notify.clone();
+        if is_cut {
+            self.clipboard = None;
+        }
+
+        self.rt.spawn(async move {
+            let mut started = 0usize;
+            let mut first_err = None;
+            let mut moved_undo: Vec<(String, String, String, String, bool)> = Vec::new();
+            let mut copied_undo: Vec<(String, String, bool)> = Vec::new();
+            for item in cb.items {
+                let mut dst_path = join_path(&dst_dir, &item.entry.name);
+                if item.remote == dst_remote && item.entry.path == dst_path {
+                    if is_cut {
+                        continue;
+                    }
+                    // Copying into the same folder creates a "Copy of <name>" just like File Explorer.
+                    let copy_name = match item.entry.name.rsplit_once('.') {
+                        Some((stem, ext)) if !item.entry.is_dir && !stem.is_empty() => {
+                            format!("{} - Copy.{}", stem, ext)
+                        }
+                        _ => format!("{} - Copy", item.entry.name),
+                    };
+                    dst_path = join_path(&dst_dir, &copy_name);
+                }
+                match backend
+                    .start_transfer(
+                        op,
+                        &item.remote,
+                        &item.entry.path,
+                        &dst_remote,
+                        &dst_path,
+                        item.entry.is_dir,
+                    )
+                    .await
+                {
+                    Ok(_) => {
+                        started += 1;
+                        if is_cut {
+                            moved_undo.push((
+                                item.remote.clone(),
+                                item.entry.path.clone(),
+                                dst_remote.clone(),
+                                dst_path,
+                                item.entry.is_dir,
+                            ));
+                        } else {
+                            copied_undo.push((dst_remote.clone(), dst_path, item.entry.is_dir));
+                        }
+                    }
+                    Err(err) => {
+                        if first_err.is_none() {
+                            first_err = Some(err.to_string());
+                        }
+                    }
+                }
+            }
+            if !moved_undo.is_empty() {
+                Self::emit_from(
+                    &tx,
+                    &notify,
+                    AppMessage::PushUndo(UndoAction::Moved { items: moved_undo }),
+                );
+            } else if !copied_undo.is_empty() {
+                Self::emit_from(
+                    &tx,
+                    &notify,
+                    AppMessage::PushUndo(UndoAction::Copied { items: copied_undo }),
+                );
+            }
+            if let Some(err) = first_err {
+                Self::emit_from(&tx, &notify, AppMessage::Error(err));
+            } else if started > 0 {
+                Self::emit_from(
+                    &tx,
+                    &notify,
+                    AppMessage::Status(format!("Started {} background {} job(s)", started, op)),
+                );
+            }
+            if let Ok(jobs) = backend.list_transfers().await {
+                Self::emit_from(&tx, &notify, AppMessage::TransfersLoaded(jobs));
+            }
+            Self::emit_from(&tx, &notify, AppMessage::RefreshDirectory);
+        });
+    }
+
+    pub fn create_folder(&mut self, name: &str) {
+        let trimmed = name.trim();
+        if trimmed.is_empty() || trimmed.contains('/') {
+            self.error_message = Some("Invalid folder name".to_string());
+            return;
+        }
+        let remote = self.current_remote.clone();
+        let full_path = join_path(&self.current_path, trimmed);
+        let label = trimmed.to_string();
+        let backend = Arc::clone(&self.backend);
+        let tx = self.tx.clone();
+        let notify = self.on_notify.clone();
+
+        self.rt.spawn(async move {
+            match backend.mkdir(&remote, &full_path).await {
+                Ok(()) => {
+                    Self::emit_from(
+                        &tx,
+                        &notify,
+                        AppMessage::PushUndo(UndoAction::CreatedFolder {
+                            remote,
+                            path: full_path,
+                        }),
+                    );
+                    Self::emit_from(
+                        &tx,
+                        &notify,
+                        AppMessage::Status(format!("Created folder {}", label)),
+                    );
+                    Self::emit_from(&tx, &notify, AppMessage::RefreshDirectory);
+                }
+                Err(err) => Self::emit_from(&tx, &notify, AppMessage::Error(err.to_string())),
+            }
+        });
+    }
+
+    pub fn create_new_text_file(&mut self, file_name: &str) {
+        let trimmed = file_name.trim();
+        if trimmed.is_empty() || trimmed.contains('/') {
+            self.error_message = Some("Invalid file name".to_string());
+            return;
+        }
+        let full_path = join_path(&self.current_path, trimmed);
+        self.editor_doc = Some(EditorDocument {
+            remote: self.current_remote.clone(),
+            path: full_path,
+            file_name: trimmed.to_string(),
+            content: String::new(),
+            original_content: String::new(),
+            is_new: true,
+        });
+    }
+
+    pub fn open_text_editor(&mut self, entry: FileEntry) {
+        self.is_loading_files = true;
+        let remote = self.current_remote.clone();
+        let backend = Arc::clone(&self.backend);
+        let tx = self.tx.clone();
+        let notify = self.on_notify.clone();
+
+        self.rt.spawn(async move {
+            match backend.read_text(&remote, &entry.path, 4 * 1024 * 1024).await {
+                Ok(content) => Self::emit_from(
+                    &tx,
+                    &notify,
+                    AppMessage::TextLoaded {
+                        remote,
+                        entry,
+                        content,
+                    },
+                ),
+                Err(err) => Self::emit_from(&tx, &notify, AppMessage::Error(err.to_string())),
+            }
+        });
+    }
+
+    pub fn save_editor_document(&mut self, close_after: bool) {
+        let Some(doc) = self.editor_doc.clone() else {
+            return;
+        };
+        self.is_saving_editor = true;
+        let backend = Arc::clone(&self.backend);
+        let tx = self.tx.clone();
+        let notify = self.on_notify.clone();
+
+        self.rt.spawn(async move {
+            match backend.write_text(&doc.remote, &doc.path, &doc.content).await {
+                Ok(()) => Self::emit_from(
+                    &tx,
+                    &notify,
+                    AppMessage::EditorSaved {
+                        file_name: doc.file_name,
+                        close_after,
+                    },
+                ),
+                Err(err) => Self::emit_from(&tx, &notify, AppMessage::Error(err.to_string())),
+            }
+        });
+    }
+
+    pub fn close_editor(&mut self) {
+        self.editor_doc = None;
+    }
+
+    pub fn rename_entry(&mut self, entry: FileEntry, new_name: &str) {
+        let trimmed = new_name.trim();
+        if trimmed.is_empty() || trimmed.contains('/') {
+            self.error_message = Some("Invalid name".to_string());
+            return;
+        }
+        let remote = self.current_remote.clone();
+        let old_path = entry.path.clone();
+        let new_path = join_path(&parent_path(&entry.path), trimmed);
+        if new_path == old_path {
+            return;
+        }
+        let label = trimmed.to_string();
+        let backend = Arc::clone(&self.backend);
+        let tx = self.tx.clone();
+        let notify = self.on_notify.clone();
+
+        self.rt.spawn(async move {
+            match backend
+                .rename(&remote, &old_path, &new_path, entry.is_dir)
+                .await
+            {
+                Ok(()) => {
+                    Self::emit_from(
+                        &tx,
+                        &notify,
+                        AppMessage::PushUndo(UndoAction::Renamed {
+                            remote,
+                            old_path,
+                            new_path,
+                            is_dir: entry.is_dir,
+                        }),
+                    );
+                    Self::emit_from(
+                        &tx,
+                        &notify,
+                        AppMessage::Status(format!("Renamed to {} (Ctrl+Z to undo)", label)),
+                    );
+                    Self::emit_from(&tx, &notify, AppMessage::RefreshDirectory);
+                }
+                Err(err) => Self::emit_from(&tx, &notify, AppMessage::Error(err.to_string())),
+            }
+        });
+    }
+
+    pub fn delete_entries(&mut self, targets: Vec<FileEntry>) {
+        if targets.is_empty() {
+            return;
+        }
+        self.selected_paths.clear();
+        self.selection_anchor = None;
+        let remote = self.current_remote.clone();
+        let backend = Arc::clone(&self.backend);
+        let tx = self.tx.clone();
+        let notify = self.on_notify.clone();
+
+        self.rt.spawn(async move {
+            let mut deleted = 0usize;
+            let mut first_err = None;
+            for entry in targets {
+                match backend.delete(&remote, &entry.path, entry.is_dir).await {
+                    Ok(()) => deleted += 1,
+                    Err(err) => {
+                        if first_err.is_none() {
+                            first_err = Some(err.to_string());
+                        }
+                    }
+                }
+            }
+            if let Some(err) = first_err {
+                Self::emit_from(&tx, &notify, AppMessage::Error(err));
+            } else if deleted > 0 {
+                Self::emit_from(
+                    &tx,
+                    &notify,
+                    AppMessage::Status(format!("Deleted {} item(s)", deleted)),
+                );
+            }
+            Self::emit_from(&tx, &notify, AppMessage::RefreshDirectory);
+        });
+    }
+
+    pub fn upload_host_paths(&mut self, paths: Vec<PathBuf>) {
+        if paths.is_empty() {
+            return;
+        }
+        let dst_remote = self.current_remote.clone();
+        let dst_dir = self.current_path.clone();
+        let backend = Arc::clone(&self.backend);
+        let tx = self.tx.clone();
+        let notify = self.on_notify.clone();
+
+        self.status_message = Some(format!("Uploading {} item(s)…", paths.len()));
+        self.rt.spawn(async move {
+            let mut uploaded = 0usize;
+            let mut first_err = None;
+            for root_path in paths {
+                let Some(root_name) = root_path.file_name().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                if root_path.is_dir() {
+                    let remote_root = join_path(&dst_dir, root_name);
+                    let _ = backend.mkdir(&dst_remote, &remote_root).await;
+                    for entry in walkdir::WalkDir::new(&root_path).into_iter().flatten() {
+                        let p = entry.path();
+                        let Ok(rel) = p.strip_prefix(&root_path) else {
+                            continue;
+                        };
+                        if rel.as_os_str().is_empty() {
+                            continue;
+                        }
+                        let rel_str = rel
+                            .components()
+                            .filter_map(|c| c.as_os_str().to_str())
+                            .collect::<Vec<_>>()
+                            .join("/");
+                        let target = join_path(&remote_root, &rel_str);
+                        if p.is_dir() {
+                            let _ = backend.mkdir(&dst_remote, &target).await;
+                        } else {
+                            match backend
+                                .upload_local_tracked(&p.to_string_lossy(), &dst_remote, &target)
+                                .await
+                            {
+                                Ok(()) => uploaded += 1,
+                                Err(err) => {
+                                    if first_err.is_none() {
+                                        first_err = Some(err.to_string());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    let target = join_path(&dst_dir, root_name);
+                    match backend
+                        .upload_local_tracked(&root_path.to_string_lossy(), &dst_remote, &target)
+                        .await
+                    {
+                        Ok(()) => uploaded += 1,
+                        Err(err) => {
+                            if first_err.is_none() {
+                                first_err = Some(err.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+            if let Ok(jobs) = backend.list_transfers().await {
+                Self::emit_from(&tx, &notify, AppMessage::TransfersLoaded(jobs));
+            }
+            if let Some(err) = first_err {
+                Self::emit_from(
+                    &tx,
+                    &notify,
+                    AppMessage::Error(format!("Uploaded {} file(s): {}", uploaded, err)),
+                );
+            } else {
+                Self::emit_from(
+                    &tx,
+                    &notify,
+                    AppMessage::Status(format!("Uploaded {} file(s) to {}", uploaded, dst_remote)),
+                );
+            }
+            Self::emit_from(&tx, &notify, AppMessage::RefreshDirectory);
+        });
+    }
+
+    pub fn load_local_picker_dir(&mut self, path: &str) {
+        self.local_picker_path = path.trim().trim_matches('/').to_string();
+        self.local_picker_loading = true;
+        self.local_picker_error = None;
+        let path_s = self.local_picker_path.clone();
+        let backend = Arc::clone(&self.backend);
+        let tx = self.tx.clone();
+        let notify = self.on_notify.clone();
+
+        self.rt.spawn(async move {
+            let res = backend.list("local", &path_s).await.map_err(|e| e.to_string());
+            Self::emit_from(
+                &tx,
+                &notify,
+                AppMessage::LocalPickerLoaded {
+                    path: path_s,
+                    entries: res,
+                },
+            );
+        });
+    }
+
+    pub fn upload_local_remote_entries(&mut self, entries: Vec<FileEntry>) {
+        if entries.is_empty() {
+            return;
+        }
+        let dst_remote = self.current_remote.clone();
+        let dst_dir = self.current_path.clone();
+        let backend = Arc::clone(&self.backend);
+        let tx = self.tx.clone();
+        let notify = self.on_notify.clone();
+        let op = if dst_remote != "local" { "upload" } else { "copy" };
+
+        self.rt.spawn(async move {
+            let mut started = 0usize;
+            let mut first_err = None;
+            for entry in entries {
+                let dst_path = join_path(&dst_dir, &entry.name);
+                if dst_remote == "local" && entry.path == dst_path {
+                    continue;
+                }
+                match backend
+                    .start_transfer(
+                        op,
+                        "local",
+                        &entry.path,
+                        &dst_remote,
+                        &dst_path,
+                        entry.is_dir,
+                    )
+                    .await
+                {
+                    Ok(_) => started += 1,
+                    Err(err) => {
+                        if first_err.is_none() {
+                            first_err = Some(err.to_string());
+                        }
+                    }
+                }
+            }
+            if let Some(err) = first_err {
+                Self::emit_from(&tx, &notify, AppMessage::Error(err));
+            } else if started > 0 {
+                Self::emit_from(
+                    &tx,
+                    &notify,
+                    AppMessage::Status(format!(
+                        "Uploading {} item(s) to {}",
+                        started, dst_remote
+                    )),
+                );
+            }
+            if let Ok(jobs) = backend.list_transfers().await {
+                Self::emit_from(&tx, &notify, AppMessage::TransfersLoaded(jobs));
+            }
+            Self::emit_from(&tx, &notify, AppMessage::RefreshDirectory);
+        });
+    }
+
+    pub fn download_entry_to_host_file(&mut self, entry: FileEntry, dest_path: PathBuf) {
+        let remote = self.current_remote.clone();
+        let backend = Arc::clone(&self.backend);
+        let tx = self.tx.clone();
+        let notify = self.on_notify.clone();
+        self.status_message = Some(format!("Downloading {}…", entry.name));
+
+        self.rt.spawn(async move {
+            let res = backend
+                .download_local_tracked(&remote, &entry.path, &dest_path.to_string_lossy())
+                .await;
+            if let Ok(jobs) = backend.list_transfers().await {
+                Self::emit_from(&tx, &notify, AppMessage::TransfersLoaded(jobs));
+            }
+            match res {
+                Ok(bytes) => Self::emit_from(
+                    &tx,
+                    &notify,
+                    AppMessage::Status(format!(
+                        "Saved {} ({}) to {}",
+                        entry.name,
+                        crate::helpers::format_bytes(bytes),
+                        dest_path.display()
+                    )),
+                ),
+                Err(err) => Self::emit_from(&tx, &notify, AppMessage::Error(err.to_string())),
+            }
+        });
+    }
+
+    pub fn open_file(
+        &mut self,
+        entry: FileEntry,
+        forced_strategy: Option<OpenStrategy>,
+        always_choose: bool,
+        force_original: bool,
+    ) {
+        if entry.is_dir {
+            self.navigate_to(&entry.path);
+            return;
+        }
+        let target_entry = if !force_original
+            && self.media_cache_config.enabled
+            && self.media_cache_config.prefer_cached_when_opening
+        {
+            if let Some(rec) = self.current_folder_cache_manifest.entries.get(&entry.name) {
+                if !rec.cached_file_name.is_empty() {
+                    let cached_path = join_path(
+                        &media_cache_dir_path(&self.current_path),
+                        &rec.cached_file_name,
+                    );
+                    FileEntry {
+                        name: rec.cached_file_name.clone(),
+                        path: cached_path,
+                        size: if rec.cached_size > 0 {
+                            rec.cached_size
+                        } else {
+                            entry.size
+                        },
+                        mime_type: if rec.cached_mime_type.is_empty() {
+                            entry.mime_type.clone()
+                        } else {
+                            rec.cached_mime_type.clone()
+                        },
+                        mod_time_millis: if rec.updated_at_millis > 0 {
+                            rec.updated_at_millis
+                        } else {
+                            entry.mod_time_millis
+                        },
+                        is_dir: false,
+                    }
+                } else {
+                    entry
+                }
+            } else {
+                entry
+            }
+        } else {
+            entry
+        };
+
+        let strategy = forced_strategy.unwrap_or_else(|| choose_open_strategy(&target_entry));
+        let remote = self.current_remote.clone();
+        match strategy {
+            OpenStrategy::InAppTextEditor => self.open_text_editor(target_entry),
+            OpenStrategy::HttpStream => {
+                let backend = Arc::clone(&self.backend);
+                let tx = self.tx.clone();
+                let notify = self.on_notify.clone();
+                self.rt.spawn(async move {
+                    match backend.register_stream(&remote, &target_entry.path).await {
+                        Ok(registration) => Self::emit_from(
+                            &tx,
+                            &notify,
+                            AppMessage::StreamRegistered {
+                                registration,
+                                always_choose,
+                            },
+                        ),
+                        Err(err) => {
+                            Self::emit_from(&tx, &notify, AppMessage::Error(err.to_string()))
+                        }
+                    }
+                });
+            }
+            OpenStrategy::DownloadCache => {
+                let open_cache_dir = self.paths.open_cache_dir();
+                let dest = open_cache_dir.join(cache_key_file_name(&remote, &target_entry));
+                let backend = Arc::clone(&self.backend);
+                let tx = self.tx.clone();
+                let notify = self.on_notify.clone();
+                self.status_message = Some(format!("Loading {}…", target_entry.name));
+
+                self.rt.spawn(async move {
+                    let already_cached = std::fs::metadata(&dest)
+                        .map(|m| m.len() > 0 && (target_entry.size <= 0 || m.len() as i64 == target_entry.size))
+                        .unwrap_or(false);
+                    if !already_cached {
+                        trim_open_cache(&open_cache_dir, 250 * 1024 * 1024);
+                        if let Err(err) = backend
+                            .download_local(&remote, &target_entry.path, &dest.to_string_lossy())
+                            .await
+                        {
+                            let _ = std::fs::remove_file(&dest);
+                            Self::emit_from(&tx, &notify, AppMessage::Error(err.to_string()));
+                            return;
+                        }
+                    }
+                    Self::emit_from(
+                        &tx,
+                        &notify,
+                        AppMessage::DownloadedForOpen {
+                            remote,
+                            entry: target_entry,
+                            local_path: dest,
+                            always_choose,
+                        },
+                    );
+                });
+            }
+        }
+    }
+
+    pub fn confirm_open_with(&mut self, custom_app: Option<String>, always_use: bool) {
+        let Some(pending) = self.pending_open_with.take() else {
+            return;
+        };
+        let app_clean = custom_app
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        if always_use && !pending.extension.is_empty() {
+            if let Some(cmd) = &app_clean {
+                self.default_apps_by_ext
+                    .insert(pending.extension.clone(), cmd.clone());
+            } else {
+                self.default_apps_by_ext.remove(&pending.extension);
+            }
+            self.persist_settings();
+        }
+        match open_target(&pending.target, app_clean.as_deref()) {
+            Ok(()) => {
+                self.status_message = Some(format!("Opened {}", pending.display_name));
+            }
+            Err(err) => {
+                self.error_message = Some(err);
+            }
+        }
+    }
+
+    pub fn stop_active_stream(&mut self) {
+        let Some(active) = self.active_stream.take() else {
+            return;
+        };
+        let backend = Arc::clone(&self.backend);
+        self.rt.spawn(async move {
+            let _ = backend.revoke_stream(&active.token).await;
+        });
+        self.status_message = Some("Stream stopped".to_string());
+    }
+
+    // --- Remotes & Vault ---
+
+    pub fn refresh_remotes(&mut self) {
+        let backend = Arc::clone(&self.backend);
+        let tx = self.tx.clone();
+        let notify = self.on_notify.clone();
+        self.rt.spawn(async move {
+            match backend.list_remotes().await {
+                Ok(list) => Self::emit_from(&tx, &notify, AppMessage::RemotesLoaded(list)),
+                Err(err) => Self::emit_from(&tx, &notify, AppMessage::Error(err.to_string())),
+            }
+        });
+    }
+
+    pub fn load_backend_schema(&mut self, r#type: &str, provider: &str) {
+        let backend = Arc::clone(&self.backend);
+        let t = r#type.to_string();
+        let p = provider.to_string();
+        let tx = self.tx.clone();
+        let notify = self.on_notify.clone();
+        self.rt.spawn(async move {
+            if let Ok(schema) = backend.backend_options(&t, &p).await {
+                Self::emit_from(&tx, &notify, AppMessage::BackendSchemaLoaded(schema));
+            }
+        });
+    }
+
+    pub fn validate_remote_live(&mut self, r#type: &str, params: BTreeMap<String, String>) {
+        let backend = Arc::clone(&self.backend);
+        let t = r#type.to_string();
+        let tx = self.tx.clone();
+        let notify = self.on_notify.clone();
+        self.rt.spawn(async move {
+            if let Ok(res) = backend.validate_remote(&t, &params).await {
+                Self::emit_from(&tx, &notify, AppMessage::ValidationLoaded(res));
+            }
+        });
+    }
+
+    pub fn load_remote_config_for_edit(&mut self, name: &str) {
+        let backend = Arc::clone(&self.backend);
+        let n = name.to_string();
+        let tx = self.tx.clone();
+        let notify = self.on_notify.clone();
+        self.rt.spawn(async move {
+            match backend.get_remote_config(&n, true).await {
+                Ok(params) => Self::emit_from(
+                    &tx,
+                    &notify,
+                    AppMessage::RemoteConfigLoaded { name: n, params },
+                ),
+                Err(err) => Self::emit_from(&tx, &notify, AppMessage::Error(err.to_string())),
+            }
+        });
+    }
+
+    pub fn save_remote(
+        &mut self,
+        name: &str,
+        r#type: &str,
+        params: BTreeMap<String, String>,
+        obscure_keys: Vec<String>,
+    ) {
+        if !is_valid_remote_name(name) {
+            self.error_message =
+                Some("Invalid remote name. Use letters, digits, '.', '_', '-'".to_string());
+            return;
+        }
+        if let Some(ep) = params.get("endpoint").or_else(|| params.get("url")) {
+            if let Some(err) = validate_endpoint_url(ep) {
+                self.error_message = Some(err.to_string());
+                return;
+            }
+        }
+        let backend = Arc::clone(&self.backend);
+        let n = name.trim().to_string();
+        let t = r#type.trim().to_string();
+        let tx = self.tx.clone();
+        let notify = self.on_notify.clone();
+
+        self.rt.spawn(async move {
+            let mut merged_obscure = obscure_keys;
+            if let Ok(val) = backend.validate_remote(&t, &params).await {
+                if !val.valid && !val.field_errors.is_empty() {
+                    let msg = val
+                        .field_errors
+                        .iter()
+                        .map(|(k, v)| format!("{}: {}", k, v))
+                        .collect::<Vec<_>>()
+                        .join("; ");
+                    Self::emit_from(
+                        &tx,
+                        &notify,
+                        AppMessage::Error(format!("Invalid config — {}", msg)),
+                    );
+                    return;
+                }
+                for k in val.obscure_keys {
+                    if !merged_obscure.contains(&k) {
+                        merged_obscure.push(k);
+                    }
+                }
+            }
+            match backend.save_remote(&n, &t, &params, &merged_obscure).await {
+                Ok(()) => {
+                    if let Ok(list) = backend.list_remotes().await {
+                        Self::emit_from(&tx, &notify, AppMessage::RemotesLoaded(list));
+                    }
+                    Self::emit_from(&tx, &notify, AppMessage::Status(format!("Saved remote {}", n)));
+                }
+                Err(err) => Self::emit_from(&tx, &notify, AppMessage::Error(err.to_string())),
+            }
+        });
+    }
+
+    pub fn setup_crypt(&mut self, request: CryptSetupRequest) {
+        if !is_valid_remote_name(&request.name) {
+            self.error_message = Some("Invalid crypt remote name".to_string());
+            return;
+        }
+        let backend = Arc::clone(&self.backend);
+        let name = request.name.clone();
+        let tx = self.tx.clone();
+        let notify = self.on_notify.clone();
+        self.rt.spawn(async move {
+            match backend.setup_crypt(&request).await {
+                Ok(()) => {
+                    if let Ok(list) = backend.list_remotes().await {
+                        Self::emit_from(&tx, &notify, AppMessage::RemotesLoaded(list));
+                    }
+                    Self::emit_from(
+                        &tx,
+                        &notify,
+                        AppMessage::Status(format!("Created encrypted remote {}", name)),
+                    );
+                }
+                Err(err) => Self::emit_from(&tx, &notify, AppMessage::Error(err.to_string())),
+            }
+        });
+    }
+
+    pub fn delete_remote(&mut self, name: &str) {
+        let backend = Arc::clone(&self.backend);
+        let n = name.to_string();
+        let tx = self.tx.clone();
+        let notify = self.on_notify.clone();
+        self.rt.spawn(async move {
+            match backend.delete_remote(&n).await {
+                Ok(()) => {
+                    if let Ok(list) = backend.list_remotes().await {
+                        Self::emit_from(&tx, &notify, AppMessage::RemotesLoaded(list));
+                    }
+                    Self::emit_from(
+                        &tx,
+                        &notify,
+                        AppMessage::Status(format!("Removed remote {}", n)),
+                    );
+                }
+                Err(err) => Self::emit_from(&tx, &notify, AppMessage::Error(err.to_string())),
+            }
+        });
+    }
+
+    pub fn test_remote(&mut self, name: &str) {
+        let backend = Arc::clone(&self.backend);
+        let n = name.to_string();
+        let tx = self.tx.clone();
+        let notify = self.on_notify.clone();
+        self.status_message = Some(format!("Testing connection to {}…", n));
+        self.rt.spawn(async move {
+            match backend.test_remote(&n).await {
+                Ok(()) => Self::emit_from(
+                    &tx,
+                    &notify,
+                    AppMessage::Status(format!("Connection to {} succeeded", n)),
+                ),
+                Err(err) => Self::emit_from(
+                    &tx,
+                    &notify,
+                    AppMessage::Error(format!("Connection to {} failed: {}", n, err)),
+                ),
+            }
+        });
+    }
+
+    pub fn generate_crypt_secret(&mut self, bits: i32, for_salt: bool) {
+        let backend = Arc::clone(&self.backend);
+        let tx = self.tx.clone();
+        let notify = self.on_notify.clone();
+        self.rt.spawn(async move {
+            if let Ok(secret) = backend.generate_secret(bits).await {
+                Self::emit_from(
+                    &tx,
+                    &notify,
+                    AppMessage::GeneratedSecretLoaded { for_salt, secret },
+                );
+            }
+        });
+    }
+
+    pub fn estimate_password_entropy(&mut self, password: &str) {
+        let backend = Arc::clone(&self.backend);
+        let pw = password.to_string();
+        let tx = self.tx.clone();
+        let notify = self.on_notify.clone();
+        self.rt.spawn(async move {
+            if let Ok(est) = backend.estimate_entropy(&pw).await {
+                Self::emit_from(&tx, &notify, AppMessage::EntropyLoaded(est));
+            }
+        });
+    }
+
+    pub fn import_rclone_conf(&mut self, content: String, merge: bool) {
+        let backend = Arc::clone(&self.backend);
+        let tx = self.tx.clone();
+        let notify = self.on_notify.clone();
+        self.rt.spawn(async move {
+            match backend.import_conf(&content, merge).await {
+                Ok(count) => {
+                    if let Ok(list) = backend.list_remotes().await {
+                        Self::emit_from(&tx, &notify, AppMessage::RemotesLoaded(list));
+                    }
+                    Self::emit_from(
+                        &tx,
+                        &notify,
+                        AppMessage::Status(format!(
+                            "Imported {} remote(s) into PQ-encrypted vault",
+                            count
+                        )),
+                    );
+                }
+                Err(err) => Self::emit_from(&tx, &notify, AppMessage::Error(err.to_string())),
+            }
+        });
+    }
+
+    pub fn export_rclone_conf(&mut self) {
+        let backend = Arc::clone(&self.backend);
+        let tx = self.tx.clone();
+        let notify = self.on_notify.clone();
+        self.rt.spawn(async move {
+            match backend.export_conf().await {
+                Ok(content) => Self::emit_from(
+                    &tx,
+                    &notify,
+                    AppMessage::ExportedText {
+                        title: "rclone.conf".to_string(),
+                        content,
+                    },
+                ),
+                Err(err) => Self::emit_from(&tx, &notify, AppMessage::Error(err.to_string())),
+            }
+        });
+    }
+
+    pub fn export_pq_vault(&mut self, passphrase: String) {
+        let backend = Arc::clone(&self.backend);
+        let tx = self.tx.clone();
+        let notify = self.on_notify.clone();
+        self.rt.spawn(async move {
+            match backend.export_pq_vault(&passphrase).await {
+                Ok(content) => Self::emit_from(
+                    &tx,
+                    &notify,
+                    AppMessage::ExportedText {
+                        title: "backup.pqrclone (Argon2id + XChaCha20-Poly1305)".to_string(),
+                        content,
+                    },
+                ),
+                Err(err) => Self::emit_from(&tx, &notify, AppMessage::Error(err.to_string())),
+            }
+        });
+    }
+
+    pub fn import_pq_vault(&mut self, passphrase: String, vault_b64: String, merge: bool) {
+        let backend = Arc::clone(&self.backend);
+        let tx = self.tx.clone();
+        let notify = self.on_notify.clone();
+        self.rt.spawn(async move {
+            match backend.import_pq_vault(&passphrase, &vault_b64, merge).await {
+                Ok(count) => {
+                    if let Ok(list) = backend.list_remotes().await {
+                        Self::emit_from(&tx, &notify, AppMessage::RemotesLoaded(list));
+                    }
+                    Self::emit_from(
+                        &tx,
+                        &notify,
+                        AppMessage::Status(format!(
+                            "Decrypted & imported {} remote(s) from PQ vault",
+                            count
+                        )),
+                    );
+                }
+                Err(err) => Self::emit_from(&tx, &notify, AppMessage::Error(err.to_string())),
+            }
+        });
+    }
+
+    pub fn start_oauth_flow(
+        &mut self,
+        provider: String,
+        auth_endpoint: String,
+        client_id: String,
+        scope: String,
+        extra_params: BTreeMap<String, String>,
+    ) {
+        let backend = Arc::clone(&self.backend);
+        let tx = self.tx.clone();
+        let notify = self.on_notify.clone();
+        self.status_message = Some(format!("Opening browser for {} OAuth2…", provider));
+
+        self.rt.spawn(async move {
+            match backend
+                .oauth_start(53682, &auth_endpoint, &client_id, &scope, &extra_params)
+                .await
+            {
+                Ok(started) => {
+                    let _ = open::that_detached(&started.auth_url);
+                    match backend.oauth_wait(180).await {
+                        Ok(res) => {
+                            if !res.error.is_empty() {
+                                Self::emit_from(
+                                    &tx,
+                                    &notify,
+                                    AppMessage::Error(format!(
+                                        "OAuth error: {} {}",
+                                        res.error, res.error_description
+                                    )),
+                                );
+                            } else if !res.code.is_empty() {
+                                Self::emit_from(
+                                    &tx,
+                                    &notify,
+                                    AppMessage::OAuthCodeCaptured {
+                                        provider,
+                                        code: res.code,
+                                    },
+                                );
+                            }
+                        }
+                        Err(err) => {
+                            Self::emit_from(&tx, &notify, AppMessage::Error(err.to_string()))
+                        }
+                    }
+                }
+                Err(err) => Self::emit_from(&tx, &notify, AppMessage::Error(err.to_string())),
+            }
+        });
+    }
+
+    // --- Transfers ---
+
+    pub fn refresh_transfers(&mut self) {
+        let backend = Arc::clone(&self.backend);
+        let tx = self.tx.clone();
+        let notify = self.on_notify.clone();
+        self.rt.spawn(async move {
+            if let Ok(jobs) = backend.list_transfers().await {
+                Self::emit_from(&tx, &notify, AppMessage::TransfersLoaded(jobs));
+            }
+        });
+    }
+
+    pub fn cancel_transfer(&mut self, id: &str) {
+        let backend = Arc::clone(&self.backend);
+        let id_s = id.to_string();
+        let tx = self.tx.clone();
+        let notify = self.on_notify.clone();
+        self.rt.spawn(async move {
+            let _ = backend.cancel_transfer(&id_s).await;
+            if let Ok(jobs) = backend.list_transfers().await {
+                Self::emit_from(&tx, &notify, AppMessage::TransfersLoaded(jobs));
+            }
+        });
+    }
+
+    pub fn clear_finished_transfers(&mut self) {
+        let backend = Arc::clone(&self.backend);
+        let tx = self.tx.clone();
+        let notify = self.on_notify.clone();
+        self.rt.spawn(async move {
+            let _ = backend.clear_finished_transfers().await;
+            if let Ok(jobs) = backend.list_transfers().await {
+                Self::emit_from(&tx, &notify, AppMessage::TransfersLoaded(jobs));
+            }
+        });
+    }
+}

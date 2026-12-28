@@ -1,0 +1,717 @@
+use async_trait::async_trait;
+use egui::{
+    Context, Event, FullOutput, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, Shape,
+};
+use mobile_rclone_desktop::backend::{BackendError, BackendResult, RcloneBackend};
+use mobile_rclone_desktop::media_cache::{FolderMediaCacheManager, RustMediaCompressor};
+use mobile_rclone_desktop::models::{
+    BackendSchema, BackendTemplate, CryptSetupRequest, EntropyEstimate, ExplorerViewMode,
+    FileEntry, GeneratedSecret, HandleInfo, InitResult, OAuthStartResult, OAuthWaitResult,
+    RemoteInfo, SecuritySummary, StreamRegistration, TransferJob, ValidationResult,
+};
+use mobile_rclone_desktop::state::DesktopAppState;
+use mobile_rclone_desktop::thumbnail_cache::ThumbnailCache;
+use mobile_rclone_desktop::ui::dialogs::ExplorerDialogState;
+use mobile_rclone_desktop::ui::explorer::render_explorer_screen;
+use mobile_rclone_desktop::vault_seed::DesktopPaths;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::{Arc, Mutex};
+use tempfile::TempDir;
+
+#[derive(Default)]
+struct FsMem {
+    files: HashMap<String, Vec<u8>>,
+    dirs: HashSet<String>,
+}
+
+impl FsMem {
+    fn put_dir(&mut self, path: &str) {
+        let clean = path.trim().trim_matches('/');
+        if !clean.is_empty() {
+            self.dirs.insert(clean.to_string());
+        }
+    }
+
+    fn put_file(&mut self, path: &str, data: &[u8]) {
+        let clean = path.trim().trim_matches('/');
+        if let Some((p, _)) = clean.rsplit_once('/') {
+            self.put_dir(p);
+        }
+        self.files.insert(clean.to_string(), data.to_vec());
+    }
+
+    fn list(&self, folder: &str) -> Vec<FileEntry> {
+        let clean = folder.trim().trim_matches('/');
+        let prefix = if clean.is_empty() {
+            String::new()
+        } else {
+            format!("{}/", clean)
+        };
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        for d in &self.dirs {
+            if let Some(rest) = d.strip_prefix(&prefix) {
+                if !rest.is_empty() && !rest.contains('/') && seen.insert(rest.to_string()) {
+                    out.push(FileEntry {
+                        name: rest.to_string(),
+                        path: d.clone(),
+                        size: 0,
+                        mime_type: "inode/directory".to_string(),
+                        mod_time_millis: 1_700_000_000_000,
+                        is_dir: true,
+                    });
+                }
+            }
+        }
+        for (p, bytes) in &self.files {
+            if let Some(rest) = p.strip_prefix(&prefix) {
+                if !rest.is_empty() && !rest.contains('/') && seen.insert(rest.to_string()) {
+                    out.push(FileEntry {
+                        name: rest.to_string(),
+                        path: p.clone(),
+                        size: bytes.len() as i64,
+                        mime_type: "text/markdown".to_string(),
+                        mod_time_millis: 1_700_000_000_000,
+                        is_dir: false,
+                    });
+                }
+            }
+        }
+        out
+    }
+}
+
+struct InteractiveMockBackend {
+    fs: Mutex<FsMem>,
+}
+
+impl InteractiveMockBackend {
+    fn new_seeded() -> Self {
+        let mut mem = FsMem::default();
+        mem.put_dir("Backups");
+        mem.put_dir("Projects");
+        mem.put_file("Projects/spec.md", b"# Spec");
+        mem.put_file("README.md", b"# Hello World");
+        mem.put_file("notes.txt", b"Some notes");
+        Self { fs: Mutex::new(mem) }
+    }
+
+    fn has_file(&self, path: &str) -> bool {
+        self.fs.lock().unwrap().files.contains_key(path)
+    }
+}
+
+#[async_trait]
+impl RcloneBackend for InteractiveMockBackend {
+    async fn init(&self, _: &str, _: &str, _: &str) -> BackendResult<InitResult> {
+        Ok(InitResult::default())
+    }
+    async fn security_info(&self) -> BackendResult<SecuritySummary> {
+        Ok(SecuritySummary::default())
+    }
+    async fn supported_backends(&self) -> BackendResult<Vec<BackendTemplate>> {
+        Ok(vec![])
+    }
+    async fn backend_options(&self, _: &str, _: &str) -> BackendResult<BackendSchema> {
+        Ok(BackendSchema::default())
+    }
+    async fn validate_remote(&self, _: &str, _: &BTreeMap<String, String>) -> BackendResult<ValidationResult> {
+        Ok(ValidationResult::default())
+    }
+    async fn list_remotes(&self) -> BackendResult<Vec<RemoteInfo>> {
+        Ok(vec![RemoteInfo {
+            name: "local".to_string(),
+            r#type: "alias".to_string(),
+            is_default_local: true,
+            ..Default::default()
+        }])
+    }
+    async fn get_remote_config(&self, _: &str, _: bool) -> BackendResult<BTreeMap<String, String>> {
+        Ok(BTreeMap::new())
+    }
+    async fn save_remote(&self, _: &str, _: &str, _: &BTreeMap<String, String>, _: &[String]) -> BackendResult<()> {
+        Ok(())
+    }
+    async fn setup_crypt(&self, _: &CryptSetupRequest) -> BackendResult<()> {
+        Ok(())
+    }
+    async fn delete_remote(&self, _: &str) -> BackendResult<()> {
+        Ok(())
+    }
+    async fn test_remote(&self, _: &str) -> BackendResult<()> {
+        Ok(())
+    }
+    async fn import_conf(&self, _: &str, _: bool) -> BackendResult<usize> {
+        Ok(0)
+    }
+    async fn export_conf(&self) -> BackendResult<String> {
+        Ok(String::new())
+    }
+    async fn export_pq_vault(&self, _: &str) -> BackendResult<String> {
+        Ok(String::new())
+    }
+    async fn import_pq_vault(&self, _: &str, _: &str, _: bool) -> BackendResult<usize> {
+        Ok(0)
+    }
+    async fn list(&self, _: &str, path: &str) -> BackendResult<Vec<FileEntry>> {
+        Ok(self.fs.lock().unwrap().list(path))
+    }
+    async fn stat(&self, _: &str, path: &str) -> BackendResult<FileEntry> {
+        let fs = self.fs.lock().unwrap();
+        if let Some(b) = fs.files.get(path) {
+            return Ok(FileEntry {
+                name: path.rsplit('/').next().unwrap_or(path).to_string(),
+                path: path.to_string(),
+                size: b.len() as i64,
+                mime_type: "text/plain".to_string(),
+                mod_time_millis: 0,
+                is_dir: false,
+            });
+        }
+        Err(BackendError::Remote("not found".into()))
+    }
+    async fn read_text(&self, _: &str, path: &str, _: i64) -> BackendResult<String> {
+        let fs = self.fs.lock().unwrap();
+        let bytes = fs
+            .files
+            .get(path)
+            .ok_or_else(|| BackendError::Remote("not found".into()))?;
+        Ok(String::from_utf8_lossy(bytes).into_owned())
+    }
+    async fn write_text(&self, _: &str, path: &str, content: &str) -> BackendResult<()> {
+        self.fs.lock().unwrap().put_file(path, content.as_bytes());
+        Ok(())
+    }
+    async fn mkdir(&self, _: &str, path: &str) -> BackendResult<()> {
+        self.fs.lock().unwrap().put_dir(path);
+        Ok(())
+    }
+    async fn delete(&self, _: &str, path: &str, is_dir: bool) -> BackendResult<()> {
+        let mut fs = self.fs.lock().unwrap();
+        if is_dir {
+            let prefix = format!("{}/", path);
+            fs.dirs.retain(|d| d != path && !d.starts_with(&prefix));
+            fs.files.retain(|k, _| !k.starts_with(&prefix));
+        } else {
+            fs.files.remove(path);
+        }
+        Ok(())
+    }
+    async fn rename(&self, _: &str, old_path: &str, new_path: &str, is_dir: bool) -> BackendResult<()> {
+        let mut fs = self.fs.lock().unwrap();
+        if is_dir {
+            if fs.dirs.remove(old_path) {
+                fs.dirs.insert(new_path.to_string());
+            }
+        } else if let Some(b) = fs.files.remove(old_path) {
+            fs.files.insert(new_path.to_string(), b);
+        } else {
+            return Err(BackendError::Remote(format!("rename src missing: {}", old_path)));
+        }
+        Ok(())
+    }
+    async fn copy(&self, _: &str, src_path: &str, _: &str, dst_path: &str, is_dir: bool) -> BackendResult<()> {
+        let mut fs = self.fs.lock().unwrap();
+        if is_dir {
+            fs.put_dir(dst_path);
+        } else if let Some(b) = fs.files.get(src_path).cloned() {
+            fs.put_file(dst_path, &b);
+        } else {
+            return Err(BackendError::Remote(format!("copy src missing: {}", src_path)));
+        }
+        Ok(())
+    }
+    async fn move_item(&self, _: &str, src_path: &str, _: &str, dst_path: &str, is_dir: bool) -> BackendResult<()> {
+        self.rename("local", src_path, dst_path, is_dir).await
+    }
+    async fn download_local(&self, _: &str, _: &str, _: &str) -> BackendResult<i64> {
+        Ok(0)
+    }
+    async fn upload_local(&self, _: &str, _: &str, _: &str) -> BackendResult<()> {
+        Ok(())
+    }
+    async fn register_stream(&self, _: &str, _: &str) -> BackendResult<StreamRegistration> {
+        Ok(StreamRegistration::default())
+    }
+    async fn revoke_stream(&self, _: &str) -> BackendResult<()> {
+        Ok(())
+    }
+    async fn open_handle(&self, _: &str, _: &str) -> BackendResult<HandleInfo> {
+        Ok(HandleInfo::default())
+    }
+    fn read_handle_bytes_sync(&self, _: i64, _: i64, _: i32) -> BackendResult<Vec<u8>> {
+        Ok(vec![])
+    }
+    async fn close_handle(&self, _: i64) -> BackendResult<()> {
+        Ok(())
+    }
+    async fn start_transfer(
+        &self,
+        op: &str,
+        src_remote: &str,
+        src_path: &str,
+        dst_remote: &str,
+        dst_path: &str,
+        is_dir: bool,
+    ) -> BackendResult<TransferJob> {
+        if op == "move" {
+            self.move_item(src_remote, src_path, dst_remote, dst_path, is_dir).await?;
+        } else {
+            self.copy(src_remote, src_path, dst_remote, dst_path, is_dir).await?;
+        }
+        Ok(TransferJob {
+            id: "tx-1".to_string(),
+            operation: op.to_string(),
+            src_remote: src_remote.to_string(),
+            src_path: src_path.to_string(),
+            dst_remote: dst_remote.to_string(),
+            dst_path: dst_path.to_string(),
+            is_dir,
+            status: "completed".to_string(),
+            ..Default::default()
+        })
+    }
+    async fn get_transfer(&self, _: &str) -> BackendResult<TransferJob> {
+        Ok(TransferJob::default())
+    }
+    async fn list_transfers(&self) -> BackendResult<Vec<TransferJob>> {
+        Ok(vec![])
+    }
+    async fn cancel_transfer(&self, _: &str) -> BackendResult<bool> {
+        Ok(true)
+    }
+    async fn clear_finished_transfers(&self) -> BackendResult<()> {
+        Ok(())
+    }
+    async fn generate_secret(&self, _: i32) -> BackendResult<GeneratedSecret> {
+        Ok(GeneratedSecret::default())
+    }
+    async fn estimate_entropy(&self, _: &str) -> BackendResult<EntropyEstimate> {
+        Ok(EntropyEstimate::default())
+    }
+    async fn oauth_start(&self, _: i32, _: &str, _: &str, _: &str, _: &BTreeMap<String, String>) -> BackendResult<OAuthStartResult> {
+        Ok(OAuthStartResult::default())
+    }
+    async fn oauth_wait(&self, _: i32) -> BackendResult<OAuthWaitResult> {
+        Ok(OAuthWaitResult::default())
+    }
+    async fn oauth_close(&self) -> BackendResult<()> {
+        Ok(())
+    }
+}
+
+struct Harness {
+    ctx: Context,
+    rt: tokio::runtime::Runtime,
+    backend: Arc<InteractiveMockBackend>,
+    state: DesktopAppState,
+    dialogs: ExplorerDialogState,
+    time: f64,
+    _tmp_data: TempDir,
+    _tmp_local: TempDir,
+}
+
+impl Harness {
+    fn new() -> Self {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let backend = Arc::new(InteractiveMockBackend::new_seeded());
+        let tmp_data = TempDir::new().unwrap();
+        let tmp_local = TempDir::new().unwrap();
+        let paths = DesktopPaths::resolve(Some(tmp_data.path()), Some(tmp_local.path()));
+        let thumb_cache = Arc::new(ThumbnailCache::new(
+            Arc::clone(&backend) as Arc<dyn RcloneBackend>,
+            &paths.cache_dir,
+            None,
+            2,
+            16,
+            4 * 1024 * 1024,
+        ));
+        let media_mgr = Arc::new(FolderMediaCacheManager::new(
+            Arc::clone(&backend) as Arc<dyn RcloneBackend>,
+            Arc::new(RustMediaCompressor),
+            &paths.cache_dir,
+            None,
+        ));
+        let mut state = DesktopAppState::new(
+            Arc::clone(&backend) as Arc<dyn RcloneBackend>,
+            paths,
+            rt.handle().clone(),
+            thumb_cache,
+            media_mgr,
+        );
+        state.is_initializing = false;
+        state.remotes = vec![RemoteInfo {
+            name: "local".to_string(),
+            r#type: "alias".to_string(),
+            is_default_local: true,
+            ..Default::default()
+        }];
+        state.entries = backend.fs.lock().unwrap().list("");
+
+        Self {
+            ctx: Context::default(),
+            rt,
+            backend,
+            state,
+            dialogs: ExplorerDialogState::default(),
+            time: 1.0,
+            _tmp_data: tmp_data,
+            _tmp_local: tmp_local,
+        }
+    }
+
+    fn drain_async(&mut self) {
+        for _ in 0..20 {
+            self.rt.block_on(async {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            });
+            self.state.poll_messages();
+        }
+    }
+
+    fn step(&mut self, events: Vec<Event>, modifiers: Modifiers, dt: f64) -> FullOutput {
+        self.time += dt;
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1100.0, 760.0))),
+            time: Some(self.time),
+            modifiers,
+            events,
+            ..Default::default()
+        };
+        let textures = HashMap::new();
+        let state = &mut self.state;
+        let dialogs = &mut self.dialogs;
+        let out = self.ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_explorer_screen(ctx, ui, state, dialogs, &textures);
+            });
+        });
+        self.drain_async();
+        out
+    }
+
+    fn click_at(&mut self, pos: Pos2, modifiers: Modifiers) -> FullOutput {
+        self.step(vec![Event::PointerMoved(pos)], modifiers, 0.05);
+        self.step(
+            vec![
+                Event::PointerMoved(pos),
+                Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers,
+                },
+            ],
+            modifiers,
+            0.02,
+        );
+        self.step(
+            vec![
+                Event::PointerMoved(pos),
+                Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed: false,
+                    modifiers,
+                },
+            ],
+            modifiers,
+            0.02,
+        )
+    }
+
+    fn double_click_at(&mut self, pos: Pos2) -> FullOutput {
+        self.click_at(pos, Modifiers::NONE);
+        self.click_at(pos, Modifiers::NONE)
+    }
+
+    fn drag_and_drop(&mut self, from: Pos2, to: Pos2) -> FullOutput {
+        self.step(vec![Event::PointerMoved(from)], Modifiers::NONE, 0.05);
+        self.step(
+            vec![
+                Event::PointerMoved(from),
+                Event::PointerButton {
+                    pos: from,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+            Modifiers::NONE,
+            0.03,
+        );
+        // Move past drag threshold in steps so drag_started fires cleanly
+        let mid = Pos2::new((from.x + to.x) * 0.5, (from.y + to.y) * 0.5);
+        self.step(vec![Event::PointerMoved(mid)], Modifiers::NONE, 0.03);
+        self.step(vec![Event::PointerMoved(to)], Modifiers::NONE, 0.03);
+        self.step(
+            vec![
+                Event::PointerMoved(to),
+                Event::PointerButton {
+                    pos: to,
+                    button: PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+            Modifiers::NONE,
+            0.03,
+        )
+    }
+
+    fn press_key(&mut self, key: Key, modifiers: Modifiers) -> FullOutput {
+        self.step(
+            vec![Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers,
+            }],
+            modifiers,
+            0.03,
+        )
+    }
+}
+
+fn collect_text_rects(out: &FullOutput) -> Vec<(String, Rect)> {
+    fn walk(shape: &Shape, acc: &mut Vec<(String, Rect)>) {
+        match shape {
+            Shape::Text(ts) => {
+                let text = ts.galley.text().to_string();
+                let rect = Rect::from_min_size(ts.pos, ts.galley.size());
+                acc.push((text, rect));
+            }
+            Shape::Vec(v) => {
+                for s in v {
+                    walk(s, acc);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut acc = Vec::new();
+    for cs in &out.shapes {
+        walk(&cs.shape, &mut acc);
+    }
+    acc
+}
+
+fn find_text_center(out: &FullOutput, needle: &str) -> Option<Pos2> {
+    collect_text_rects(out)
+        .into_iter()
+        .find(|(t, _)| t == needle)
+        .map(|(_, r)| r.center())
+}
+
+fn find_all_text_centers(out: &FullOutput, needle: &str) -> Vec<Pos2> {
+    collect_text_rects(out)
+        .into_iter()
+        .filter(|(t, _)| t == needle)
+        .map(|(_, r)| r.center())
+        .collect()
+}
+
+#[test]
+fn single_click_selects_double_click_navigates_and_three_dots_menu_works_on_every_row() {
+    let mut h = Harness::new();
+    let out = h.step(vec![], Modifiers::NONE, 0.1);
+
+    let projects_pos = find_text_center(&out, "Projects").expect("Projects folder must render");
+    let backups_pos = find_text_center(&out, "Backups").expect("Backups folder must render");
+    let dots = find_all_text_centers(&out, "•••");
+    assert!(
+        dots.len() >= 4,
+        "every row must render its own ••• button, found {}",
+        dots.len()
+    );
+
+    // 1. Clicking ••• on row 0 AND row 1 MUST BOTH open the action menu (regression test for duplicate ID collision!)
+    h.click_at(dots[0], Modifiers::NONE);
+    let menu_out_0 = h.step(vec![], Modifiers::NONE, 0.05);
+    assert!(
+        find_text_center(&menu_out_0, "Open Folder").is_some(),
+        "clicking ••• on row 0 must open folder menu with 'Open Folder'"
+    );
+    assert!(
+        find_text_center(&menu_out_0, "Rename (F2)").is_some(),
+        "clicking ••• on row 0 must render 'Rename (F2)'"
+    );
+
+    // Close menu by clicking empty space, then click ••• on row 1
+    h.click_at(Pos2::new(500.0, 650.0), Modifiers::NONE);
+    let out2 = h.step(vec![], Modifiers::NONE, 0.05);
+    let dots2 = find_all_text_centers(&out2, "•••");
+    h.click_at(dots2[1], Modifiers::NONE);
+    let menu_out_1 = h.step(vec![], Modifiers::NONE, 0.05);
+    assert!(
+        find_text_center(&menu_out_1, "Open Folder").is_some(),
+        "clicking ••• on row 1 must ALSO open folder menu"
+    );
+    h.click_at(Pos2::new(500.0, 650.0), Modifiers::NONE);
+
+    // 2. Single-click anywhere on row (e.g. 200px to the right of folder text) selects it without opening
+    let row_whitespace = Pos2::new(projects_pos.x + 220.0, projects_pos.y);
+    h.click_at(row_whitespace, Modifiers::NONE);
+    assert!(
+        h.state.selected_paths.contains("Projects"),
+        "single-click on row whitespace must select Projects"
+    );
+    assert_eq!(
+        h.state.current_path, "",
+        "single-click must select, NOT immediately navigate"
+    );
+
+    // 3. Ctrl+Click adds Backups to multi-selection
+    let out_sel = h.step(vec![], Modifiers::NONE, 0.05);
+    let backups_pos2 = find_text_center(&out_sel, "Backups").unwrap();
+    h.click_at(backups_pos2, Modifiers::COMMAND);
+    assert_eq!(h.state.selected_paths.len(), 2);
+    assert!(h.state.selected_paths.contains("Backups"));
+    assert!(h.state.selected_paths.contains("Projects"));
+    let _ = backups_pos;
+
+    // 4. Double-click on Projects navigates into Projects!
+    let out_before_dbl = h.step(vec![], Modifiers::NONE, 0.5);
+    let projects_pos2 = find_text_center(&out_before_dbl, "Projects").unwrap();
+    h.double_click_at(projects_pos2);
+    assert_eq!(
+        h.state.current_path, "Projects",
+        "double-click on Projects folder must navigate into it"
+    );
+    assert!(
+        h.state.entries.iter().any(|e| e.name == "spec.md"),
+        "Projects contents must be loaded"
+    );
+
+    // 5. Backspace navigates back up to root!
+    h.press_key(Key::Backspace, Modifiers::NONE);
+    assert_eq!(h.state.current_path, "", "Backspace must navigate up to parent");
+}
+
+#[test]
+fn ctrl_c_x_v_z_a_f2_delete_and_drag_drop_move_with_undo() {
+    let mut h = Harness::new();
+    let out = h.step(vec![], Modifiers::NONE, 0.1);
+
+    // 1. Single-click README.md, press Ctrl+C then Ctrl+V -> creates "README - Copy.md"
+    let readme_pos = find_text_center(&out, "README.md").expect("README.md must render");
+    h.click_at(readme_pos, Modifiers::NONE);
+    assert!(h.state.selected_paths.contains("README.md"));
+
+    h.press_key(Key::C, Modifiers::COMMAND);
+    assert!(h.state.clipboard.is_some(), "Ctrl+C must populate clipboard");
+
+    h.press_key(Key::V, Modifiers::COMMAND);
+    assert!(
+        h.backend.has_file("README - Copy.md"),
+        "Ctrl+V in same folder must create 'README - Copy.md'"
+    );
+
+    // 2. Press Ctrl+Z -> UNDIES the copy by deleting "README - Copy.md"!
+    h.press_key(Key::Z, Modifiers::COMMAND);
+    assert!(
+        !h.backend.has_file("README - Copy.md"),
+        "Ctrl+Z must undo the copy and remove 'README - Copy.md'"
+    );
+
+    // 3. Drag-and-Drop "README.md" onto "Projects" folder -> moves it into "Projects/README.md"!
+    let out2 = h.step(vec![], Modifiers::NONE, 0.1);
+    let readme_pos2 = find_text_center(&out2, "README.md").unwrap();
+    let projects_pos = find_text_center(&out2, "Projects").unwrap();
+    h.drag_and_drop(readme_pos2, projects_pos);
+    assert!(
+        h.backend.has_file("Projects/README.md"),
+        "drag-and-drop onto Projects must move README.md into Projects/README.md"
+    );
+    assert!(
+        !h.backend.has_file("README.md"),
+        "original README.md must no longer be at root after drag-move"
+    );
+
+    // 4. Press Ctrl+Z -> UNDIES the drag-and-drop move cleanly back to root!
+    h.press_key(Key::Z, Modifiers::COMMAND);
+    assert!(
+        h.backend.has_file("README.md"),
+        "Ctrl+Z must restore README.md back to root after drag-move"
+    );
+    assert!(
+        !h.backend.has_file("Projects/README.md"),
+        "Projects/README.md must be moved back on Undo"
+    );
+
+    // 5. Ctrl+X -> navigate into Backups -> Ctrl+V moves notes.txt into Backups/notes.txt
+    let out3 = h.step(vec![], Modifiers::NONE, 0.1);
+    let notes_pos = find_text_center(&out3, "notes.txt").unwrap();
+    h.click_at(notes_pos, Modifiers::NONE);
+    h.press_key(Key::X, Modifiers::COMMAND);
+    assert!(h.state.is_path_cut("notes.txt"));
+
+    let out4 = h.step(vec![], Modifiers::NONE, 0.5);
+    let backups_pos = find_text_center(&out4, "Backups").unwrap();
+    h.double_click_at(backups_pos);
+    assert_eq!(h.state.current_path, "Backups");
+
+    h.press_key(Key::V, Modifiers::COMMAND);
+    assert!(
+        h.backend.has_file("Backups/notes.txt"),
+        "Ctrl+X then Ctrl+V inside Backups must move notes.txt into Backups/"
+    );
+    assert!(!h.backend.has_file("notes.txt"));
+
+    // 6. Ctrl+Z undoes the Ctrl+X/V move!
+    h.press_key(Key::Z, Modifiers::COMMAND);
+    assert!(h.backend.has_file("notes.txt"));
+    assert!(!h.backend.has_file("Backups/notes.txt"));
+
+    // 7. Navigate back to root, test Ctrl+A, F2 (rename modal), Delete (confirm modal)
+    h.press_key(Key::Backspace, Modifiers::NONE);
+    h.press_key(Key::A, Modifiers::COMMAND);
+    assert_eq!(h.state.selected_paths.len(), 4, "Ctrl+A must select all 4 items");
+
+    h.press_key(Key::Delete, Modifiers::NONE);
+    assert_eq!(
+        h.dialogs.delete_targets.as_ref().map(|v| v.len()),
+        Some(4),
+        "Delete key must open delete confirmation for all selected items"
+    );
+    h.dialogs.delete_targets = None;
+
+    let out5 = h.step(vec![], Modifiers::NONE, 0.1);
+    let readme_pos5 = find_text_center(&out5, "README.md").unwrap();
+    h.click_at(readme_pos5, Modifiers::NONE);
+    h.press_key(Key::F2, Modifiers::NONE);
+    assert_eq!(
+        h.dialogs.rename_target.as_ref().map(|e| e.name.as_str()),
+        Some("README.md"),
+        "F2 must open Rename dialog for single selected item"
+    );
+    h.dialogs.rename_target = None;
+
+    // 8. Verify Grid View: ••• menu works on grid tile AND double-click from EMPTY selection navigates into folder!
+    h.state.clear_selection();
+    h.state.view_mode = ExplorerViewMode::Grid;
+    let grid_out = h.step(vec![], Modifiers::NONE, 0.5);
+    let grid_dots = find_all_text_centers(&grid_out, "•••");
+    assert!(
+        grid_dots.len() >= 2,
+        "Grid View tiles must render ••• menu buttons, found {}",
+        grid_dots.len()
+    );
+    h.click_at(grid_dots[0], Modifiers::NONE);
+    let grid_menu_out = h.step(vec![], Modifiers::NONE, 0.05);
+    assert!(
+        find_text_center(&grid_menu_out, "Open Folder").is_some(),
+        "clicking ••• on Grid View folder tile must open menu with 'Open Folder'"
+    );
+    // Close menu and double-click Projects from empty selection
+    h.click_at(Pos2::new(1050.0, 720.0), Modifiers::NONE);
+    h.state.clear_selection();
+    let grid_out2 = h.step(vec![], Modifiers::NONE, 0.5);
+    let grid_projects = find_text_center(&grid_out2, "Projects").expect("Projects in Grid View");
+    h.double_click_at(grid_projects);
+    assert_eq!(
+        h.state.current_path, "Projects",
+        "double-click on folder in Grid View from empty selection must navigate into it"
+    );
+}

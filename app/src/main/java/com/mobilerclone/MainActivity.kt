@@ -249,7 +249,18 @@ class MainActivity : ComponentActivity() {
                         controller.postStatus("Loading ${entry.name}…")
                     }
                     trimOpenCacheIfNeeded(cacheDir, maxBytes = 250L * 1024 * 1024)
-                    app.backend.downloadLocal(remote, entry.path, destFile.absolutePath)
+                    val pollJob = activityScope.launch {
+                        while (true) {
+                            controller.refreshTransfers()
+                            kotlinx.coroutines.delay(500)
+                        }
+                    }
+                    try {
+                        app.backend.downloadLocalTracked(remote, entry.path, destFile.absolutePath)
+                    } finally {
+                        pollJob.cancel()
+                        controller.refreshTransfers()
+                    }
                 }
                 if (!destFile.exists() || (entry.size > 0 && destFile.length() == 0L)) {
                     throw IllegalStateException("Downloaded file is empty")
@@ -394,23 +405,35 @@ private fun MobileRcloneRoot(
                 var firstErr: String? = null
                 withContext(Dispatchers.Main) {
                     controller.postStatus("Uploading ${uris.size} file(s)…")
+                    onTransfersStarted()
                 }
-                for (uri in uris) {
-                    val displayName = queryDisplayName(context, uri) ?: "upload_${System.currentTimeMillis()}"
-                    val tmp = File(context.cacheDir, "upload_${System.currentTimeMillis()}_${displayName.replace(Regex("[^A-Za-z0-9._-]"), "_")}")
-                    runCatching {
-                        context.contentResolver.openInputStream(uri)?.use { input ->
-                            tmp.outputStream().use { output -> input.copyTo(output) }
-                        } ?: throw IllegalStateException("Could not open selected file")
-                        val targetPath = RcloneConfigHelper.joinPath(dstDir, displayName)
-                        controller.backend.uploadLocal(tmp.absolutePath, dstRemote, targetPath)
-                        uploaded++
-                    }.onFailure { err ->
-                        if (firstErr == null) firstErr = err.message
+                val pollJob = scope.launch {
+                    while (true) {
+                        controller.refreshTransfers()
+                        kotlinx.coroutines.delay(500)
                     }
-                    tmp.delete()
+                }
+                try {
+                    for (uri in uris) {
+                        val displayName = queryDisplayName(context, uri) ?: "upload_${System.currentTimeMillis()}"
+                        val tmp = File(context.cacheDir, "upload_${System.currentTimeMillis()}_${displayName.replace(Regex("[^A-Za-z0-9._-]"), "_")}")
+                        runCatching {
+                            context.contentResolver.openInputStream(uri)?.use { input ->
+                                tmp.outputStream().use { output -> input.copyTo(output) }
+                            } ?: throw IllegalStateException("Could not open selected file")
+                            val targetPath = RcloneConfigHelper.joinPath(dstDir, displayName)
+                            controller.backend.uploadLocalTracked(tmp.absolutePath, dstRemote, targetPath)
+                            uploaded++
+                        }.onFailure { err ->
+                            if (firstErr == null) firstErr = err.message
+                        }
+                        tmp.delete()
+                    }
+                } finally {
+                    pollJob.cancel()
                 }
                 withContext(Dispatchers.Main) {
+                    controller.refreshTransfers()
                     if (firstErr != null) {
                         controller.postError("Uploaded $uploaded/${uris.size} file(s): $firstErr")
                     } else {
@@ -428,42 +451,55 @@ private fun MobileRcloneRoot(
             val dstRemote = state.currentRemote
             val dstDir = state.currentPath
             scope.launch(Dispatchers.IO) {
-                runCatching {
-                    val (folderName, entries) = collectSafTreeEntries(context, treeUri)
-                    val remoteRoot = RcloneConfigHelper.joinPath(dstDir, folderName)
-                    withContext(Dispatchers.Main) {
-                        controller.postStatus("Uploading folder \"$folderName\" (${entries.count { !it.isDir }} files)…")
+                val pollJob = scope.launch {
+                    while (true) {
+                        controller.refreshTransfers()
+                        kotlinx.coroutines.delay(500)
                     }
-                    controller.backend.mkdir(dstRemote, remoteRoot)
-                    var uploadedFiles = 0
-                    for (item in entries) {
-                        val targetPath = RcloneConfigHelper.joinPath(remoteRoot, item.relativePath)
-                        if (item.isDir) {
-                            controller.backend.mkdir(dstRemote, targetPath)
-                        } else {
-                            val safeTmpName = item.relativePath.substringAfterLast('/').replace(Regex("[^A-Za-z0-9._-]"), "_")
-                            val tmp = File(context.cacheDir, "upload_${System.currentTimeMillis()}_$safeTmpName")
-                            try {
-                                context.contentResolver.openInputStream(item.uri)?.use { input ->
-                                    tmp.outputStream().use { output -> input.copyTo(output) }
-                                } ?: continue
-                                controller.backend.uploadLocal(tmp.absolutePath, dstRemote, targetPath)
-                                uploadedFiles++
-                            } finally {
-                                tmp.delete()
+                }
+                try {
+                    runCatching {
+                        val (folderName, entries) = collectSafTreeEntries(context, treeUri)
+                        val remoteRoot = RcloneConfigHelper.joinPath(dstDir, folderName)
+                        withContext(Dispatchers.Main) {
+                            controller.postStatus("Uploading folder \"$folderName\" (${entries.count { !it.isDir }} files)…")
+                            onTransfersStarted()
+                        }
+                        controller.backend.mkdir(dstRemote, remoteRoot)
+                        var uploadedFiles = 0
+                        for (item in entries) {
+                            val targetPath = RcloneConfigHelper.joinPath(remoteRoot, item.relativePath)
+                            if (item.isDir) {
+                                controller.backend.mkdir(dstRemote, targetPath)
+                            } else {
+                                val safeTmpName = item.relativePath.substringAfterLast('/').replace(Regex("[^A-Za-z0-9._-]"), "_")
+                                val tmp = File(context.cacheDir, "upload_${System.currentTimeMillis()}_$safeTmpName")
+                                try {
+                                    context.contentResolver.openInputStream(item.uri)?.use { input ->
+                                        tmp.outputStream().use { output -> input.copyTo(output) }
+                                    } ?: continue
+                                    controller.backend.uploadLocalTracked(tmp.absolutePath, dstRemote, targetPath)
+                                    uploadedFiles++
+                                } finally {
+                                    tmp.delete()
+                                }
                             }
                         }
+                        folderName to uploadedFiles
+                    }.onSuccess { (folderName, count) ->
+                        withContext(Dispatchers.Main) {
+                            controller.refreshTransfers()
+                            controller.postStatus("Uploaded folder \"$folderName\" ($count files)")
+                            controller.refreshCurrentDirectory()
+                        }
+                    }.onFailure { err ->
+                        withContext(Dispatchers.Main) {
+                            controller.refreshTransfers()
+                            controller.postError("Folder upload failed: ${err.message}")
+                        }
                     }
-                    folderName to uploadedFiles
-                }.onSuccess { (folderName, count) ->
-                    withContext(Dispatchers.Main) {
-                        controller.postStatus("Uploaded folder \"$folderName\" ($count files)")
-                        controller.refreshCurrentDirectory()
-                    }
-                }.onFailure { err ->
-                    withContext(Dispatchers.Main) {
-                        controller.postError("Folder upload failed: ${err.message}")
-                    }
+                } finally {
+                    pollJob.cancel()
                 }
             }
         }
@@ -553,6 +589,14 @@ private fun MobileRcloneRoot(
             onClose = { controller.closeEditor() }
         )
         return
+    }
+
+    val hasActiveTransfers = state.transfers.any { it.status == "running" || it.status == "pending" }
+    LaunchedEffect(hasActiveTransfers) {
+        while (hasActiveTransfers) {
+            kotlinx.coroutines.delay(750)
+            controller.refreshTransfers()
+        }
     }
 
     Scaffold(

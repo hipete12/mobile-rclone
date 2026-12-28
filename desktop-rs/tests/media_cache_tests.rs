@@ -1,0 +1,681 @@
+use async_trait::async_trait;
+use image::{ImageBuffer, Rgb};
+use mobile_rclone_desktop::backend::{BackendError, BackendResult, RcloneBackend};
+use mobile_rclone_desktop::helpers::MEDIA_CACHE_MANIFEST_NAME;
+use mobile_rclone_desktop::media_cache::{
+    CompressedOutput, FolderMediaCacheManager, MediaCompressionEngine, RustMediaCompressor,
+};
+use mobile_rclone_desktop::models::{
+    BackendSchema, BackendTemplate, CryptSetupRequest, EntropyEstimate, FileEntry, GeneratedSecret,
+    HandleInfo, ImageCompressionAlgorithm, InitResult, MediaCacheConfig, MediaCacheManifest,
+    OAuthStartResult, OAuthWaitResult, RemoteInfo, SecuritySummary, StreamRegistration,
+    TransferJob, ValidationResult, VideoCompressionAlgorithm,
+};
+use mobile_rclone_desktop::thumbnail_cache::{resolve_safe_local_file, ThumbnailCache};
+use std::collections::{BTreeMap, HashMap};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use tempfile::TempDir;
+
+#[derive(Default)]
+struct InMemoryRemote {
+    files: HashMap<String, (Vec<u8>, i64)>,
+    dirs: std::collections::HashSet<String>,
+    read_only_remotes: std::collections::HashSet<String>,
+    download_calls: AtomicUsize,
+    stream_calls: AtomicUsize,
+}
+
+impl InMemoryRemote {
+    fn key(remote: &str, path: &str) -> String {
+        format!("{}::{}", remote, path.trim().trim_matches('/'))
+    }
+
+    fn put_file(&mut self, remote: &str, path: &str, bytes: Vec<u8>, mod_ms: i64) {
+        let clean = path.trim().trim_matches('/');
+        if let Some((parent, _)) = clean.rsplit_once('/') {
+            let mut acc = String::new();
+            for seg in parent.split('/') {
+                if !acc.is_empty() {
+                    acc.push('/');
+                }
+                acc.push_str(seg);
+                self.dirs.insert(Self::key(remote, &acc));
+            }
+        }
+        self.files.insert(Self::key(remote, clean), (bytes, mod_ms));
+    }
+
+    fn list_entries(&self, remote: &str, folder: &str) -> Vec<FileEntry> {
+        let clean_folder = folder.trim().trim_matches('/');
+        let prefix = if clean_folder.is_empty() {
+            format!("{}::", remote)
+        } else {
+            format!("{}::{}/", remote, clean_folder)
+        };
+        let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+
+        for d in &self.dirs {
+            if let Some(rest) = d.strip_prefix(&prefix) {
+                if !rest.is_empty() && !rest.contains('/') && seen.insert(rest.to_string()) {
+                    let full = if clean_folder.is_empty() {
+                        rest.to_string()
+                    } else {
+                        format!("{}/{}", clean_folder, rest)
+                    };
+                    out.push(FileEntry {
+                        name: rest.to_string(),
+                        path: full,
+                        size: 0,
+                        mime_type: "inode/directory".to_string(),
+                        mod_time_millis: 1_700_000_000_000,
+                        is_dir: true,
+                    });
+                }
+            }
+        }
+        for (k, (bytes, mod_ms)) in &self.files {
+            if let Some(rest) = k.strip_prefix(&prefix) {
+                if !rest.is_empty() && !rest.contains('/') && seen.insert(rest.to_string()) {
+                    let full = if clean_folder.is_empty() {
+                        rest.to_string()
+                    } else {
+                        format!("{}/{}", clean_folder, rest)
+                    };
+                    out.push(FileEntry {
+                        name: rest.to_string(),
+                        path: full,
+                        size: bytes.len() as i64,
+                        mime_type: guess_mime(rest).to_string(),
+                        mod_time_millis: *mod_ms,
+                        is_dir: false,
+                    });
+                }
+            }
+        }
+        out
+    }
+}
+
+fn guess_mime(name: &str) -> &'static str {
+    let lower = name.to_ascii_lowercase();
+    if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+        "image/jpeg"
+    } else if lower.ends_with(".png") {
+        "image/png"
+    } else if lower.ends_with(".webp") {
+        "image/webp"
+    } else if lower.ends_with(".mp4") {
+        "video/mp4"
+    } else if lower.ends_with(".json") {
+        "application/json"
+    } else {
+        "application/octet-stream"
+    }
+}
+
+struct FakeBackend {
+    state: Mutex<InMemoryRemote>,
+}
+
+impl FakeBackend {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(InMemoryRemote::default()),
+        }
+    }
+}
+
+#[async_trait]
+impl RcloneBackend for FakeBackend {
+    async fn init(&self, _: &str, _: &str, _: &str) -> BackendResult<InitResult> {
+        Ok(InitResult::default())
+    }
+    async fn security_info(&self) -> BackendResult<SecuritySummary> {
+        Ok(SecuritySummary::default())
+    }
+    async fn supported_backends(&self) -> BackendResult<Vec<BackendTemplate>> {
+        Ok(vec![])
+    }
+    async fn backend_options(&self, _: &str, _: &str) -> BackendResult<BackendSchema> {
+        Ok(BackendSchema::default())
+    }
+    async fn validate_remote(&self, _: &str, _: &BTreeMap<String, String>) -> BackendResult<ValidationResult> {
+        Ok(ValidationResult::default())
+    }
+    async fn list_remotes(&self) -> BackendResult<Vec<RemoteInfo>> {
+        Ok(vec![])
+    }
+    async fn get_remote_config(&self, _: &str, _: bool) -> BackendResult<BTreeMap<String, String>> {
+        Ok(BTreeMap::new())
+    }
+    async fn save_remote(&self, _: &str, _: &str, _: &BTreeMap<String, String>, _: &[String]) -> BackendResult<()> {
+        Ok(())
+    }
+    async fn setup_crypt(&self, _: &CryptSetupRequest) -> BackendResult<()> {
+        Ok(())
+    }
+    async fn delete_remote(&self, _: &str) -> BackendResult<()> {
+        Ok(())
+    }
+    async fn test_remote(&self, _: &str) -> BackendResult<()> {
+        Ok(())
+    }
+    async fn import_conf(&self, _: &str, _: bool) -> BackendResult<usize> {
+        Ok(0)
+    }
+    async fn export_conf(&self) -> BackendResult<String> {
+        Ok(String::new())
+    }
+    async fn export_pq_vault(&self, _: &str) -> BackendResult<String> {
+        Ok(String::new())
+    }
+    async fn import_pq_vault(&self, _: &str, _: &str, _: bool) -> BackendResult<usize> {
+        Ok(0)
+    }
+    async fn list(&self, remote: &str, path: &str) -> BackendResult<Vec<FileEntry>> {
+        Ok(self.state.lock().unwrap().list_entries(remote, path))
+    }
+    async fn stat(&self, remote: &str, path: &str) -> BackendResult<FileEntry> {
+        let st = self.state.lock().unwrap();
+        let key = InMemoryRemote::key(remote, path);
+        if let Some((bytes, mod_ms)) = st.files.get(&key) {
+            let name = path.rsplit('/').next().unwrap_or(path).to_string();
+            return Ok(FileEntry {
+                name: name.clone(),
+                path: path.to_string(),
+                size: bytes.len() as i64,
+                mime_type: guess_mime(&name).to_string(),
+                mod_time_millis: *mod_ms,
+                is_dir: false,
+            });
+        }
+        Err(BackendError::Remote("not found".to_string()))
+    }
+    async fn read_text(&self, remote: &str, path: &str, _: i64) -> BackendResult<String> {
+        let st = self.state.lock().unwrap();
+        let key = InMemoryRemote::key(remote, path);
+        let (bytes, _) = st
+            .files
+            .get(&key)
+            .ok_or_else(|| BackendError::Remote("not found".to_string()))?;
+        Ok(String::from_utf8_lossy(bytes).into_owned())
+    }
+    async fn write_text(&self, remote: &str, path: &str, content: &str) -> BackendResult<()> {
+        let mut st = self.state.lock().unwrap();
+        if st.read_only_remotes.contains(remote) {
+            return Err(BackendError::Remote("403 permission denied: read-only".to_string()));
+        }
+        st.put_file(remote, path, content.as_bytes().to_vec(), 1_700_000_000_000);
+        Ok(())
+    }
+    async fn mkdir(&self, remote: &str, path: &str) -> BackendResult<()> {
+        let mut st = self.state.lock().unwrap();
+        if st.read_only_remotes.contains(remote) {
+            return Err(BackendError::Remote("403 permission denied: read-only".to_string()));
+        }
+        st.dirs.insert(InMemoryRemote::key(remote, path));
+        Ok(())
+    }
+    async fn delete(&self, remote: &str, path: &str, is_dir: bool) -> BackendResult<()> {
+        let mut st = self.state.lock().unwrap();
+        if st.read_only_remotes.contains(remote) {
+            return Err(BackendError::Remote("403 permission denied: read-only".to_string()));
+        }
+        let key = InMemoryRemote::key(remote, path);
+        if is_dir {
+            let prefix = format!("{}/", key);
+            st.dirs.retain(|k| k != &key && !k.starts_with(&prefix));
+            st.files.retain(|k, _| !k.starts_with(&prefix));
+        } else {
+            st.files.remove(&key);
+        }
+        Ok(())
+    }
+    async fn rename(&self, _: &str, _: &str, _: &str, _: bool) -> BackendResult<()> {
+        Ok(())
+    }
+    async fn copy(&self, _: &str, _: &str, _: &str, _: &str, _: bool) -> BackendResult<()> {
+        Ok(())
+    }
+    async fn move_item(&self, _: &str, _: &str, _: &str, _: &str, _: bool) -> BackendResult<()> {
+        Ok(())
+    }
+    async fn download_local(&self, remote: &str, path: &str, dest_local_path: &str) -> BackendResult<i64> {
+        let bytes = {
+            let st = self.state.lock().unwrap();
+            st.download_calls.fetch_add(1, Ordering::SeqCst);
+            let key = InMemoryRemote::key(remote, path);
+            st.files
+                .get(&key)
+                .ok_or_else(|| BackendError::Remote(format!("missing {}", path)))?
+                .0
+                .clone()
+        };
+        if let Some(p) = Path::new(dest_local_path).parent() {
+            let _ = fs::create_dir_all(p);
+        }
+        fs::write(dest_local_path, &bytes).map_err(|e| BackendError::Remote(e.to_string()))?;
+        Ok(bytes.len() as i64)
+    }
+    async fn upload_local(&self, local_path: &str, remote: &str, path: &str) -> BackendResult<()> {
+        let bytes = fs::read(local_path).map_err(|e| BackendError::Remote(e.to_string()))?;
+        let mut st = self.state.lock().unwrap();
+        if st.read_only_remotes.contains(remote) {
+            return Err(BackendError::Remote("403 permission denied: read-only".to_string()));
+        }
+        st.put_file(remote, path, bytes, 1_700_000_000_000);
+        Ok(())
+    }
+    async fn register_stream(&self, remote: &str, path: &str) -> BackendResult<StreamRegistration> {
+        let st = self.state.lock().unwrap();
+        st.stream_calls.fetch_add(1, Ordering::SeqCst);
+        Ok(StreamRegistration {
+            token: "tok-stream-1".to_string(),
+            url: format!("http://127.0.0.1:49999/stream/{}/{}", remote, path),
+            mime_type: "video/mp4".to_string(),
+            size: 100 * 1024 * 1024,
+            file_name: path.rsplit('/').next().unwrap_or(path).to_string(),
+        })
+    }
+    async fn revoke_stream(&self, _: &str) -> BackendResult<()> {
+        Ok(())
+    }
+    async fn open_handle(&self, _: &str, _: &str) -> BackendResult<HandleInfo> {
+        Ok(HandleInfo::default())
+    }
+    fn read_handle_bytes_sync(&self, _: i64, _: i64, _: i32) -> BackendResult<Vec<u8>> {
+        Ok(vec![])
+    }
+    async fn close_handle(&self, _: i64) -> BackendResult<()> {
+        Ok(())
+    }
+    async fn start_transfer(&self, _: &str, _: &str, _: &str, _: &str, _: &str, _: bool) -> BackendResult<TransferJob> {
+        Ok(TransferJob::default())
+    }
+    async fn get_transfer(&self, _: &str) -> BackendResult<TransferJob> {
+        Ok(TransferJob::default())
+    }
+    async fn list_transfers(&self) -> BackendResult<Vec<TransferJob>> {
+        Ok(vec![])
+    }
+    async fn cancel_transfer(&self, _: &str) -> BackendResult<bool> {
+        Ok(true)
+    }
+    async fn clear_finished_transfers(&self) -> BackendResult<()> {
+        Ok(())
+    }
+    async fn generate_secret(&self, _: i32) -> BackendResult<GeneratedSecret> {
+        Ok(GeneratedSecret::default())
+    }
+    async fn estimate_entropy(&self, _: &str) -> BackendResult<EntropyEstimate> {
+        Ok(EntropyEstimate::default())
+    }
+    async fn oauth_start(&self, _: i32, _: &str, _: &str, _: &str, _: &BTreeMap<String, String>) -> BackendResult<OAuthStartResult> {
+        Ok(OAuthStartResult::default())
+    }
+    async fn oauth_wait(&self, _: i32) -> BackendResult<OAuthWaitResult> {
+        Ok(OAuthWaitResult::default())
+    }
+    async fn oauth_close(&self) -> BackendResult<()> {
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct StubCompressor {
+    image_calls: AtomicUsize,
+    poster_calls: AtomicUsize,
+    video_calls: AtomicUsize,
+    last_poster_was_http: Mutex<bool>,
+}
+
+#[async_trait]
+impl MediaCompressionEngine for StubCompressor {
+    async fn compress_image(
+        &self,
+        _source_file: &Path,
+        dest_file: &Path,
+        algorithm: ImageCompressionAlgorithm,
+        quality_percent: u8,
+        _max_dimension_px: u32,
+    ) -> Result<CompressedOutput, String> {
+        self.image_calls.fetch_add(1, Ordering::SeqCst);
+        let payload = format!("stub-img-{:?}-q{}", algorithm, quality_percent).into_bytes();
+        fs::write(dest_file, &payload).map_err(|e| e.to_string())?;
+        Ok(CompressedOutput {
+            output_file: dest_file.to_path_buf(),
+            size_bytes: payload.len() as i64,
+            mime_type: algorithm.mime_type().to_string(),
+        })
+    }
+
+    async fn extract_video_poster(
+        &self,
+        _source_file_or_url: &str,
+        is_http_url: bool,
+        dest_file: &Path,
+        image_algorithm: ImageCompressionAlgorithm,
+        _quality_percent: u8,
+        _max_dimension_px: u32,
+    ) -> Result<Option<CompressedOutput>, String> {
+        self.poster_calls.fetch_add(1, Ordering::SeqCst);
+        *self.last_poster_was_http.lock().unwrap() = is_http_url;
+        let payload = b"stub-video-poster".to_vec();
+        fs::write(dest_file, &payload).map_err(|e| e.to_string())?;
+        Ok(Some(CompressedOutput {
+            output_file: dest_file.to_path_buf(),
+            size_bytes: payload.len() as i64,
+            mime_type: image_algorithm.mime_type().to_string(),
+        }))
+    }
+
+    async fn compress_video(
+        &self,
+        _source_file: &Path,
+        dest_file: &Path,
+        _algorithm: VideoCompressionAlgorithm,
+        _quality_percent: u8,
+        _max_width_px: u32,
+    ) -> Result<CompressedOutput, String> {
+        self.video_calls.fetch_add(1, Ordering::SeqCst);
+        let payload = b"stub-video-mp4".to_vec();
+        fs::write(dest_file, &payload).map_err(|e| e.to_string())?;
+        Ok(CompressedOutput {
+            output_file: dest_file.to_path_buf(),
+            size_bytes: payload.len() as i64,
+            mime_type: "video/mp4".to_string(),
+        })
+    }
+}
+
+fn make_gradient_png_bytes(w: u32, h: u32) -> Vec<u8> {
+    let img: ImageBuffer<Rgb<u8>, Vec<u8>> = ImageBuffer::from_fn(w, h, |x, y| {
+        Rgb([
+            ((x * 255) / w.max(1)) as u8,
+            ((y * 255) / h.max(1)) as u8,
+            (((x ^ y) * 3) % 255) as u8,
+        ])
+    });
+    let mut buf = std::io::Cursor::new(Vec::new());
+    img.write_to(&mut buf, image::ImageFormat::Png).unwrap();
+    buf.into_inner()
+}
+
+#[tokio::test]
+async fn rust_media_compressor_algorithms_and_crf_mapping() {
+    let tmp = TempDir::new().unwrap();
+    let src = tmp.path().join("src_photo.png");
+    fs::write(&src, make_gradient_png_bytes(1200, 800)).unwrap();
+
+    let comp = RustMediaCompressor;
+    let out_webp_low = tmp.path().join("out_q35.webp");
+    let out_webp_high = tmp.path().join("out_q90.webp");
+    let out_webp_lossless = tmp.path().join("out_lossless.webp");
+    let out_jpeg = tmp.path().join("out_q70.jpg");
+    let out_png = tmp.path().join("out.png");
+
+    let r_low = comp
+        .compress_image(&src, &out_webp_low, ImageCompressionAlgorithm::WebpLossy, 35, 600)
+        .await
+        .unwrap();
+    let r_high = comp
+        .compress_image(&src, &out_webp_high, ImageCompressionAlgorithm::WebpLossy, 90, 600)
+        .await
+        .unwrap();
+    let r_ll = comp
+        .compress_image(&src, &out_webp_lossless, ImageCompressionAlgorithm::WebpLossless, 75, 600)
+        .await
+        .unwrap();
+    let r_jpg = comp
+        .compress_image(&src, &out_jpeg, ImageCompressionAlgorithm::Jpeg, 70, 600)
+        .await
+        .unwrap();
+    let r_png = comp
+        .compress_image(&src, &out_png, ImageCompressionAlgorithm::Png, 70, 600)
+        .await
+        .unwrap();
+
+    assert!(r_low.size_bytes > 0 && r_high.size_bytes > 0);
+    assert!(
+        r_low.size_bytes <= r_high.size_bytes,
+        "q35 WebP ({}) should not be larger than q90 WebP ({})",
+        r_low.size_bytes,
+        r_high.size_bytes
+    );
+    assert!(r_ll.size_bytes > 0);
+    assert!(r_jpg.size_bytes > 0);
+    assert!(r_png.size_bytes > 0);
+
+    // Verify aspect ratio preservation after max_dimension_px = 600 resize (1200x800 -> 600x400)
+    let decoded = image::open(&out_jpeg).unwrap();
+    assert_eq!(decoded.width(), 600);
+    assert_eq!(decoded.height(), 400);
+
+    // CRF mapping must decrease (higher quality) as quality_percent increases
+    assert!(RustMediaCompressor::quality_to_crf(20, false) > RustMediaCompressor::quality_to_crf(85, false));
+    assert!(RustMediaCompressor::quality_to_crf(20, true) > RustMediaCompressor::quality_to_crf(85, true));
+}
+
+#[tokio::test]
+async fn folder_media_cache_diff_lifecycle_gc_and_guards() {
+    let backend = Arc::new(FakeBackend::new());
+    let compressor = Arc::new(StubCompressor::default());
+    let work = TempDir::new().unwrap();
+
+    {
+        let mut st = backend.state.lock().unwrap();
+        st.put_file("cloud", "album/a.jpg", vec![1; 5000], 1_700_000_000_000);
+        st.put_file("cloud", "album/b.png", vec![2; 6000], 1_700_000_000_000);
+        st.put_file("cloud", "docs/readme.txt", b"hello".to_vec(), 1_700_000_000_000);
+    }
+
+    let mgr = FolderMediaCacheManager::new(
+        Arc::clone(&backend) as Arc<dyn RcloneBackend>,
+        Arc::clone(&compressor) as Arc<dyn MediaCompressionEngine>,
+        work.path(),
+        None,
+    );
+    let cfg = MediaCacheConfig {
+        enabled: true,
+        image_quality_percent: 65,
+        image_algorithm: ImageCompressionAlgorithm::WebpLossy,
+        ..Default::default()
+    };
+
+    // 1. Docs-only folder must NEVER create `.img`
+    let docs_entries = backend.list("cloud", "docs").await.unwrap();
+    mgr.sync_folder("cloud", "docs", &docs_entries, &cfg, false, Arc::new(AtomicBool::new(false)), |_| {}, |_| {}).await;
+    assert!(!backend.list("cloud", "docs").await.unwrap().iter().any(|e| e.name == ".img"));
+
+    // 2. First sync of `album` compresses both images and writes `.img/.manifest.json`
+    let album_entries = backend.list("cloud", "album").await.unwrap();
+    let s1 = mgr.sync_folder("cloud", "album", &album_entries, &cfg, false, Arc::new(AtomicBool::new(false)), |_| {}, |_| {}).await;
+    assert_eq!(s1.cached_item_count, 2);
+    assert_eq!(compressor.image_calls.load(Ordering::SeqCst), 2);
+    assert!(backend.read_text("cloud", &format!("album/.img/{}", MEDIA_CACHE_MANIFEST_NAME), 1024 * 1024).await.is_ok());
+
+    // 3. Re-opening unchanged folder with 1.5s modTime jitter (<= 2s tolerance) -> ZERO recompressions
+    let mut jitter_entries = backend.list("cloud", "album").await.unwrap();
+    for e in &mut jitter_entries {
+        if !e.is_dir {
+            e.mod_time_millis += 1500;
+        }
+    }
+    mgr.sync_folder("cloud", "album", &jitter_entries, &cfg, false, Arc::new(AtomicBool::new(false)), |_| {}, |_| {}).await;
+    assert_eq!(compressor.image_calls.load(Ordering::SeqCst), 2, "unchanged + <=2s jitter must be a no-op");
+
+    // 4. Modify a.jpg (different size) and delete b.png -> recompress a.jpg & GC b.png's cached artifact
+    {
+        let mut st = backend.state.lock().unwrap();
+        st.put_file("cloud", "album/a.jpg", vec![9; 7777], 1_700_000_010_000);
+        st.files.remove(&InMemoryRemote::key("cloud", "album/b.png"));
+    }
+    let updated_entries = backend.list("cloud", "album").await.unwrap();
+    let s2 = mgr.sync_folder("cloud", "album", &updated_entries, &cfg, false, Arc::new(AtomicBool::new(false)), |_| {}, |_| {}).await;
+    assert_eq!(s2.cached_item_count, 1);
+    assert_eq!(compressor.image_calls.load(Ordering::SeqCst), 3);
+
+    let manifest_raw = backend
+        .read_text("cloud", &format!("album/.img/{}", MEDIA_CACHE_MANIFEST_NAME), 1024 * 1024)
+        .await
+        .unwrap();
+    let manifest: MediaCacheManifest = serde_json::from_str(&manifest_raw).unwrap();
+    assert!(manifest.entries.contains_key("a.jpg"));
+    assert!(!manifest.entries.contains_key("b.png"));
+
+    // 5. Settings change (quality 65 -> 40) recompresses a.jpg
+    let mut cfg_q40 = cfg.clone();
+    cfg_q40.image_quality_percent = 40;
+    let cur_entries = backend.list("cloud", "album").await.unwrap();
+    mgr.sync_folder("cloud", "album", &cur_entries, &cfg_q40, false, Arc::new(AtomicBool::new(false)), |_| {}, |_| {}).await;
+    assert_eq!(compressor.image_calls.load(Ordering::SeqCst), 4);
+
+    // 6. Recursion guard: syncing inside `album/.img` must never create `album/.img/.img`
+    let img_entries = backend.list("cloud", "album/.img").await.unwrap();
+    mgr.sync_folder("cloud", "album/.img", &img_entries, &cfg_q40, false, Arc::new(AtomicBool::new(false)), |_| {}, |_| {}).await;
+    assert!(!backend.list("cloud", "album/.img").await.unwrap().iter().any(|e| e.name == ".img"));
+
+    // 7. Manual clear_folder_cache deletes `.img`
+    assert!(mgr.clear_folder_cache("cloud", "album").await);
+    assert!(!backend.list("cloud", "album").await.unwrap().iter().any(|e| e.name == ".img"));
+}
+
+#[tokio::test]
+async fn oversized_video_uses_http_stream_poster_without_full_download_and_read_only_skips() {
+    let backend = Arc::new(FakeBackend::new());
+    let compressor = Arc::new(StubCompressor::default());
+    let work = TempDir::new().unwrap();
+
+    // Put a 50 MiB logical entry (exceeds max_video_source_size_mb = 10)
+    {
+        let mut st = backend.state.lock().unwrap();
+        st.put_file("cloud", "videos/big_movie.mp4", vec![0; 1024], 1_700_000_000_000);
+        st.read_only_remotes.insert("ro_remote".to_string());
+        st.put_file("ro_remote", "pics/x.jpg", vec![1; 100], 1_700_000_000_000);
+    }
+
+    let mgr = FolderMediaCacheManager::new(
+        Arc::clone(&backend) as Arc<dyn RcloneBackend>,
+        Arc::clone(&compressor) as Arc<dyn MediaCompressionEngine>,
+        work.path(),
+        None,
+    );
+
+    let big_entry = FileEntry {
+        name: "big_movie.mp4".to_string(),
+        path: "videos/big_movie.mp4".to_string(),
+        size: 50 * 1024 * 1024,
+        mime_type: "video/mp4".to_string(),
+        mod_time_millis: 1_700_000_000_000,
+        is_dir: false,
+    };
+    let cfg = MediaCacheConfig {
+        enabled: true,
+        video_algorithm: VideoCompressionAlgorithm::H264Avc,
+        max_video_source_size_mb: 10,
+        ..Default::default()
+    };
+
+    let status = mgr
+        .sync_folder(
+            "cloud",
+            "videos",
+            &[big_entry],
+            &cfg,
+            false,
+            Arc::new(AtomicBool::new(false)),
+            |_| {},
+            |_| {},
+        )
+        .await;
+    assert_eq!(status.cached_item_count, 1);
+    assert_eq!(backend.state.lock().unwrap().download_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(backend.state.lock().unwrap().stream_calls.load(Ordering::SeqCst), 1);
+    assert!(*compressor.last_poster_was_http.lock().unwrap());
+    assert_eq!(compressor.video_calls.load(Ordering::SeqCst), 0);
+
+    // Read-only remote marks itself read_only_skipped
+    let ro_entries = backend.list("ro_remote", "pics").await.unwrap();
+    let ro_status = mgr
+        .sync_folder(
+            "ro_remote",
+            "pics",
+            &ro_entries,
+            &cfg,
+            false,
+            Arc::new(AtomicBool::new(false)),
+            |_| {},
+            |_| {},
+        )
+        .await;
+    assert!(ro_status.read_only_skipped);
+}
+
+#[tokio::test]
+async fn thumbnail_cache_prefers_img_cache_persists_l2_and_blocks_traversal() {
+    let backend = Arc::new(FakeBackend::new());
+    let cache_dir = TempDir::new().unwrap();
+    let local_root = TempDir::new().unwrap();
+
+    let png_bytes = make_gradient_png_bytes(300, 600);
+    {
+        let mut st = backend.state.lock().unwrap();
+        st.put_file("cloud", "album/.img/cached_preview.png", png_bytes.clone(), 1_700_000_000_000);
+        st.put_file("cloud", "album/clip.mp4", vec![0; 500], 1_700_000_000_000);
+    }
+
+    let thumb_cache = ThumbnailCache::new(
+        Arc::clone(&backend) as Arc<dyn RcloneBackend>,
+        cache_dir.path(),
+        Some(local_root.path().to_path_buf()),
+        2,
+        16,
+        8 * 1024 * 1024,
+    );
+
+    // Video entry with `.img/` poster loads poster thumbnail!
+    let clip = FileEntry {
+        name: "clip.mp4".to_string(),
+        path: "album/clip.mp4".to_string(),
+        size: 500,
+        mime_type: "video/mp4".to_string(),
+        mod_time_millis: 1_700_000_000_000,
+        is_dir: false,
+    };
+    let thumb = thumb_cache
+        .load_thumbnail("cloud", &clip, 240, Some("album/.img/cached_preview.png"))
+        .await
+        .expect("load video poster thumbnail");
+    assert!(thumb.height > thumb.width);
+    assert_eq!(backend.state.lock().unwrap().download_calls.load(Ordering::SeqCst), 1);
+
+    // Second instance with empty memory cache hits L2 disk cache with ZERO additional downloads!
+    let thumb_cache_2 = ThumbnailCache::new(
+        Arc::clone(&backend) as Arc<dyn RcloneBackend>,
+        cache_dir.path(),
+        Some(local_root.path().to_path_buf()),
+        2,
+        16,
+        8 * 1024 * 1024,
+    );
+    let thumb2 = thumb_cache_2
+        .load_thumbnail("cloud", &clip, 240, Some("album/.img/cached_preview.png"))
+        .await
+        .expect("L2 disk hit");
+    assert_eq!(thumb2.width, thumb.width);
+    assert_eq!(backend.state.lock().unwrap().download_calls.load(Ordering::SeqCst), 1);
+
+    // Local fast path traversal check must block `../../etc/passwd`
+    let outside = local_root.path().parent().unwrap().join("secret_escape.txt");
+    let _ = fs::write(&outside, b"nope");
+    assert!(resolve_safe_local_file(local_root.path(), "../secret_escape.txt").is_none());
+    let _ = fs::remove_file(&outside);
+    let inside = local_root.path().join("ok.txt");
+    fs::write(&inside, b"ok").unwrap();
+    assert!(resolve_safe_local_file(local_root.path(), "ok.txt").is_some());
+    assert!(PathBuf::from(&inside).exists());
+}
