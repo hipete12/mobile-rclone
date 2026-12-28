@@ -67,7 +67,7 @@ pub fn render_transfers_screen(ui: &mut egui::Ui, state: &mut DesktopAppState) {
                         );
                         ui.label(
                             RichText::new(format!(
-                                "{}:/{}  →  {}:/{}",
+                                "{}:/{}  ->  {}:/{}",
                                 job.src_remote, job.src_path, job.dst_remote, job.dst_path
                             ))
                             .strong(),

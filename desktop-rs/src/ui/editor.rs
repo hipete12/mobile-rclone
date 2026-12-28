@@ -17,7 +17,7 @@ pub fn render_text_editor(ctx: &egui::Context, state: &mut DesktopAppState) {
         .frame(egui::Frame::new().fill(BG_SURFACE).inner_margin(egui::Margin::symmetric(12, 8)))
         .show(ctx, |ui| {
             ui.horizontal(|ui| {
-                if ui.button("← Back").clicked() {
+                if ui.button("< Back").clicked() {
                     state.close_editor();
                 }
                 ui.separator();
@@ -36,9 +36,10 @@ pub fn render_text_editor(ctx: &egui::Context, state: &mut DesktopAppState) {
                             !state.is_saving_editor,
                             egui::Button::new(
                                 RichText::new("Save & Close")
-                                    .color(ACCENT_PRIMARY)
+                                    .color(egui::Color32::WHITE)
                                     .strong(),
-                            ),
+                            )
+                            .fill(egui::Color32::from_rgb(24, 118, 186)),
                         )
                         .clicked()
                     {

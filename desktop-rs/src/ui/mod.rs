@@ -7,7 +7,7 @@ pub mod transfers;
 use crate::models::{AppTab, ExplorerViewMode, GridViewConfig};
 use crate::state::DesktopAppState;
 use crate::theme::{
-    apply_modern_dark_theme, ACCENT_DANGER, ACCENT_PRIMARY, ACCENT_TEAL, BG_SURFACE, TEXT_MUTED,
+    apply_modern_dark_theme, ACCENT_DANGER, ACCENT_TEAL, BG_SURFACE, TEXT_MUTED,
 };
 use crate::ui::dialogs::ExplorerDialogState;
 use crate::ui::editor::render_text_editor;
@@ -67,6 +67,7 @@ pub struct DesktopApp {
     pub state: DesktopAppState,
     pub explorer_dialogs: ExplorerDialogState,
     pub remotes_dialogs: RemotesDialogState,
+    brand_icon: Option<TextureHandle>,
     textures: HashMap<String, (TextureHandle, f32)>,
     last_fullscreen_sent: bool,
     last_transfer_poll: Instant,
@@ -80,6 +81,16 @@ impl DesktopApp {
         tour_cfg: Option<ScreenshotTourConfig>,
     ) -> Self {
         apply_modern_dark_theme(&cc.egui_ctx);
+        let brand_icon = image::load_from_memory(include_bytes!("../../assets/icon.png"))
+            .ok()
+            .map(|img| {
+                let rgba = img.to_rgba8();
+                let color_img = ColorImage::from_rgba_unmultiplied(
+                    [rgba.width() as usize, rgba.height() as usize],
+                    rgba.as_raw(),
+                );
+                cc.egui_ctx.load_texture("brand_icon", color_img, TextureOptions::LINEAR)
+            });
         let ctx_clone = cc.egui_ctx.clone();
         state.on_notify = Some(Arc::new(move || {
             ctx_clone.request_repaint();
@@ -90,6 +101,7 @@ impl DesktopApp {
             state,
             explorer_dialogs: ExplorerDialogState::default(),
             remotes_dialogs: RemotesDialogState::default(),
+            brand_icon,
             textures: HashMap::new(),
             last_fullscreen_sent: false,
             last_transfer_poll: Instant::now(),
@@ -396,7 +408,9 @@ impl eframe::App for DesktopApp {
                 )
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("◈").size(20.0).color(ACCENT_PRIMARY));
+                        if let Some(icon) = &self.brand_icon {
+                            ui.add(egui::Image::new(icon).fit_to_exact_size(Vec2::splat(24.0)));
+                        }
                         ui.label(RichText::new("mobile-rclone").strong().size(15.0));
                     });
                     ui.label(RichText::new("Desktop • PQ Vault").small().color(ACCENT_TEAL));
@@ -411,12 +425,12 @@ impl eframe::App for DesktopApp {
 
                     let nav_btn = |ui: &mut egui::Ui, active: bool, label: String| {
                         let fill = if active {
-                            Color32::from_rgba_unmultiplied(56, 189, 248, 38)
+                            Color32::from_rgb(24, 118, 186)
                         } else {
                             Color32::TRANSPARENT
                         };
                         let text = if active {
-                            RichText::new(label).strong().color(ACCENT_PRIMARY)
+                            RichText::new(label).strong().color(Color32::WHITE)
                         } else {
                             RichText::new(label)
                         };
@@ -445,9 +459,9 @@ impl eframe::App for DesktopApp {
                         self.state.select_tab(AppTab::Remotes);
                     }
                     let tx_label = if running_tx > 0 {
-                        format!("⇄  Transfers ({})", running_tx)
+                        format!("»  Transfers ({})", running_tx)
                     } else {
-                        "⇄  Transfers".to_string()
+                        "»  Transfers".to_string()
                     };
                     if nav_btn(ui, self.state.active_tab == AppTab::Transfers, tx_label).clicked() {
                         self.state.select_tab(AppTab::Transfers);

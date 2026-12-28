@@ -79,14 +79,14 @@ pub fn render_explorer_screen(
                     .inner_margin(egui::Margin::symmetric(8, 4))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            if !state.current_path.is_empty() && ui.button("← Up").clicked() {
+                            if !state.current_path.is_empty() && ui.button("< Up").clicked() {
                                 state.navigate_up();
                             }
                             if ui.button("⚙ Grid").clicked() {
                                 dialogs.open_grid_config(&state.grid_config, true, false);
                             }
                             if ui
-                                .button(RichText::new("✕ Exit Fullscreen").color(ACCENT_PRIMARY))
+                                .button(RichText::new("× Exit Fullscreen").color(ACCENT_PRIMARY))
                                 .clicked()
                             {
                                 state.set_grid_full_screen(false);
@@ -114,7 +114,7 @@ fn render_selection_bar(
         .inner_margin(egui::Margin::symmetric(10, 6))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
-                if ui.button("✕").on_hover_text("Clear selection").clicked() {
+                if ui.button("×").on_hover_text("Clear selection").clicked() {
                     state.clear_selection();
                 }
                 ui.label(
@@ -160,7 +160,7 @@ fn render_compact_top_bar(
             ui.horizontal(|ui| {
                 if !state.current_path.is_empty()
                     && ui
-                        .button("←")
+                        .button("<")
                         .on_hover_text("Parent folder")
                         .clicked()
                 {
@@ -200,7 +200,7 @@ fn render_compact_top_bar(
                         .hint_text("Filter folder…")
                         .desired_width(150.0),
                 );
-                if !state.search_query.is_empty() && ui.small_button("✕").clicked() {
+                if !state.search_query.is_empty() && ui.small_button("×").clicked() {
                     state.search_query.clear();
                 }
 
@@ -220,19 +220,19 @@ fn render_compact_top_bar(
                                 ui.close_menu();
                             }
                             ui.separator();
-                            if ui.button("☑ Upload from Device (Select All)").clicked() {
+                            if ui.button("✓ Upload from Device (Select All)").clicked() {
                                 state.local_picker_selected.clear();
                                 state.load_local_picker_dir("");
                                 dialogs.show_local_upload_picker = true;
                                 ui.close_menu();
                             }
-                            if ui.button("⬆ Upload Files (System Picker)").clicked() {
+                            if ui.button("+ Upload Files (System Picker)").clicked() {
                                 ui.close_menu();
                                 if let Some(files) = rfd::FileDialog::new().pick_files() {
                                     state.upload_host_paths(files);
                                 }
                             }
-                            if ui.button("📂 Upload Folder (Recursive)").clicked() {
+                            if ui.button("📁 Upload Folder (Recursive)").clicked() {
                                 ui.close_menu();
                                 if let Some(folder) = rfd::FileDialog::new().pick_folder() {
                                     state.upload_host_paths(vec![folder]);
@@ -242,8 +242,8 @@ fn render_compact_top_bar(
                     );
 
                     // Sort + Refresh menu
-                    ui.menu_button("⇅ Sort", |ui| {
-                        if ui.button("↻ Refresh Folder").clicked() {
+                    ui.menu_button("Sort", |ui| {
+                        if ui.button("Refresh Folder").clicked() {
                             state.refresh_current_directory();
                             ui.close_menu();
                         }
@@ -261,7 +261,7 @@ fn render_compact_top_bar(
 
                     // .img Media Cache Settings button
                     let cache_label = if state.media_cache_config.enabled {
-                        RichText::new("● .img Cache").color(ACCENT_TEAL).strong()
+                        RichText::new("• .img Cache").color(ACCENT_TEAL).strong()
                     } else {
                         RichText::new(".img Cache").color(TEXT_MUTED)
                     };
@@ -301,7 +301,7 @@ fn render_compact_top_bar(
                             state.exit_grid_view();
                         }
                     } else if ui
-                        .button("▦ Grid")
+                        .button("Grid")
                         .on_hover_text("Configure and open uncropped masonry grid viewer")
                         .clicked()
                     {
@@ -355,7 +355,7 @@ fn render_explorer_banners(
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new(format!("▶ Streaming: {}", stream.file_name))
+                        RichText::new(format!("🎬 Streaming: {}", stream.file_name))
                             .small()
                             .color(ACCENT_PRIMARY),
                     );
@@ -385,12 +385,12 @@ fn render_explorer_banners(
                         "move"
                     };
                     ui.label(
-                        RichText::new(format!("📋 {} item(s) ready to {}", cb.items.len(), verb))
+                        RichText::new(format!("• {} item(s) ready to {}", cb.items.len(), verb))
                             .small()
                             .color(ACCENT_AMBER),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.small_button("✕").clicked() {
+                        if ui.small_button("×").clicked() {
                             state.clear_clipboard();
                         }
                         if ui
@@ -442,7 +442,7 @@ fn render_explorer_banners(
                         } else {
                             ui.label(
                                 RichText::new(format!(
-                                    "● .img cached {} item(s) • saved {}",
+                                    "• .img cached {} item(s) • saved {}",
                                     status.cached_item_count,
                                     format_bytes(status.saved_bytes())
                                 ))
@@ -543,7 +543,7 @@ fn render_list_view(
                             }
 
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                ui.menu_button("⋮", |ui| {
+                                ui.menu_button("•••", |ui| {
                                     render_entry_action_menu(
                                         ui,
                                         entry,
@@ -650,7 +650,7 @@ fn render_masonry_grid(
             tile_aspects.push(aspect);
         } else {
             tile_keys.push(None);
-            tile_aspects.push(1.0);
+            tile_aspects.push(if entry.is_dir { 2.4 } else { 2.0 });
         }
     }
 
@@ -772,18 +772,18 @@ fn render_masonry_tile(
                 // Video Play badge overlay
                 if is_video {
                     let radius = if cols >= 6 { 13.0 } else { 18.0 };
-                    painter.circle_filled(
-                        media_rect.center(),
-                        radius,
-                        Color32::from_rgba_unmultiplied(0, 0, 0, 155),
-                    );
-                    painter.text(
-                        media_rect.center(),
-                        egui::Align2::CENTER_CENTER,
-                        "▶",
-                        egui::FontId::proportional(if cols >= 6 { 12.0 } else { 16.0 }),
+                    let c = media_rect.center();
+                    painter.circle_filled(c, radius, Color32::from_rgba_unmultiplied(0, 0, 0, 155));
+                    let s = if cols >= 6 { 5.0 } else { 7.5 };
+                    painter.add(egui::Shape::convex_polygon(
+                        vec![
+                            egui::pos2(c.x - s * 0.6, c.y - s),
+                            egui::pos2(c.x - s * 0.6, c.y + s),
+                            egui::pos2(c.x + s * 1.1, c.y),
+                        ],
                         Color32::WHITE,
-                    );
+                        Stroke::NONE,
+                    ));
                 }
             } else {
                 // Styled folder / file icon tile

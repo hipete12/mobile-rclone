@@ -149,7 +149,10 @@ pub fn render_grid_config_modal(
                     "Apply"
                 };
                 if ui
-                    .button(RichText::new(btn_label).color(ACCENT_PRIMARY).strong())
+                    .add(
+                        egui::Button::new(RichText::new(btn_label).color(Color32::WHITE).strong())
+                            .fill(Color32::from_rgb(24, 118, 186)),
+                    )
                     .clicked()
                 {
                     confirmed = true;
@@ -238,7 +241,8 @@ pub fn render_media_cache_modal(
         .collapsible(false)
         .resizable(true)
         .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-        .default_size(Vec2::new(500.0, 560.0))
+        .min_width(530.0)
+        .default_size(Vec2::new(540.0, 560.0))
         .open(&mut open)
         .show(ctx, |ui| {
             egui::ScrollArea::vertical().max_height(490.0).show(ui, |ui| {
@@ -276,7 +280,7 @@ pub fn render_media_cache_modal(
                                 } else {
                                     ui.label(
                                         RichText::new(format!(
-                                            "{} cached • {} → {} (saved {})",
+                                            "{} cached • {} -> {} (saved {})",
                                             status.cached_item_count,
                                             format_bytes(status.total_original_bytes),
                                             format_bytes(status.total_cached_bytes),
@@ -440,7 +444,10 @@ pub fn render_media_cache_modal(
             ui.separator();
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui
-                    .button(RichText::new("Save").color(ACCENT_PRIMARY).strong())
+                    .add(
+                        egui::Button::new(RichText::new("Save").color(Color32::WHITE).strong())
+                            .fill(Color32::from_rgb(24, 118, 186)),
+                    )
                     .clicked()
                 {
                     save_clicked = true;
@@ -590,7 +597,7 @@ pub fn render_local_upload_picker_modal(
             );
 
             ui.horizontal(|ui| {
-                if !state.local_picker_path.is_empty() && ui.button("← Up").clicked() {
+                if !state.local_picker_path.is_empty() && ui.button("< Up").clicked() {
                     navigate_to = Some(parent_path(&state.local_picker_path));
                 }
                 let loc = if state.local_picker_path.is_empty() {

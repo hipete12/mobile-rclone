@@ -262,7 +262,7 @@ pub fn render_remotes_screen(
                                 }
                             });
                             let subtitle = if remote.is_crypt {
-                                format!("Encrypts → {}", remote.target_remote)
+                                format!("Encrypts -> {}", remote.target_remote)
                             } else if !remote.endpoint.is_empty() {
                                 remote.endpoint.clone()
                             } else if !remote.target_remote.is_empty() {
@@ -548,7 +548,7 @@ fn render_add_edit_remote_modal(
                     } else {
                         for (k, err) in &val.field_errors {
                             ui.label(
-                                RichText::new(format!("✗ {}: {}", k, err))
+                                RichText::new(format!("× {}: {}", k, err))
                                     .small()
                                     .color(ACCENT_DANGER),
                             );
@@ -565,7 +565,8 @@ fn render_add_edit_remote_modal(
                 if ui
                     .add_enabled(
                         !dialogs.form_name.trim().is_empty(),
-                        egui::Button::new(RichText::new("Save Remote").color(ACCENT_PRIMARY).strong()),
+                        egui::Button::new(RichText::new("Save Remote").color(Color32::WHITE).strong())
+                            .fill(Color32::from_rgb(24, 118, 186)),
                     )
                     .clicked()
                 {
@@ -659,7 +660,7 @@ fn render_schema_option_field(
             }
             ui.add(te);
             if !opt.examples.is_empty() {
-                ui.menu_button("▾", |ui| {
+                ui.menu_button("Presets", |ui| {
                     for ex in &opt.examples {
                         if ui.button(&ex.value).clicked() {
                             *val = ex.value.clone();
@@ -798,9 +799,10 @@ fn render_crypt_wizard_modal(
                         valid,
                         egui::Button::new(
                             RichText::new("Create Crypt Remote")
-                                .color(ACCENT_TEAL)
+                                .color(Color32::WHITE)
                                 .strong(),
-                        ),
+                        )
+                        .fill(Color32::from_rgb(13, 148, 136)),
                     )
                     .clicked()
                 {
@@ -854,7 +856,7 @@ fn render_import_conf_modal(
         .open(&mut open)
         .show(ctx, |ui| {
             ui.horizontal(|ui| {
-                if ui.button("📂 Load rclone.conf File…").clicked() {
+                if ui.button("📁 Load rclone.conf File…").clicked() {
                     if let Some(path) = rfd::FileDialog::new().pick_file() {
                         if let Ok(text) = std::fs::read_to_string(&path) {
                             dialogs.import_conf_text = text;
@@ -963,7 +965,7 @@ fn render_pq_vault_modal(
             ui.separator();
             ui.label(RichText::new("Or Restore from .pqrclone Backup:").strong());
             ui.horizontal(|ui| {
-                if ui.button("📂 Open .pqrclone File…").clicked() {
+                if ui.button("📁 Open .pqrclone File…").clicked() {
                     if let Some(path) = rfd::FileDialog::new().pick_file() {
                         if let Ok(text) = std::fs::read_to_string(&path) {
                             dialogs.pq_import_b64 = text.trim().to_string();
