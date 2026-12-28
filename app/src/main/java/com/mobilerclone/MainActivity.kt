@@ -1,11 +1,14 @@
 package com.mobilerclone
 
 import android.Manifest
+import android.content.ActivityNotFoundException
+import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
+import android.provider.DocumentsContract
 import android.provider.OpenableColumns
 import android.provider.Settings
 import androidx.activity.ComponentActivity
@@ -55,13 +58,17 @@ import com.mobilerclone.ui.TextEditorScreen
 import com.mobilerclone.ui.TransfersScreen
 import com.mobilerclone.ui.UiEvent
 import com.mobilerclone.ui.theme.MobileRcloneTheme
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 
 class MainActivity : ComponentActivity() {
     private lateinit var controller: MainController
+    private val activityScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -79,16 +86,28 @@ class MainActivity : ComponentActivity() {
                     controller = controller,
                     hasAllFilesPermission = { hasAllFilesAccess() },
                     requestAllFilesPermission = { openAllFilesAccessSettings() },
-                    onOpenExternalStream = { url, mimeType, fileName ->
+                    onOpenExternalStream = { url, mimeType, fileName, alwaysChoose ->
                         TransferAndStreamService.notifyStreamActive(this, fileName)
-                        launchViewIntent(Uri.parse(url), mimeType, "Stream $fileName with…")
+                        launchViewIntent(
+                            uri = Uri.parse(url),
+                            mimeType = mimeType,
+                            chooserTitle = "Stream $fileName with…",
+                            grantRead = false,
+                            forceChooser = alwaysChoose
+                        )
                     },
-                    onOpenProxyContent = { remote, entry ->
+                    onOpenProxyContent = { remote, entry, alwaysChoose ->
                         val uri = RcloneStreamContentProvider.buildUri(this, remote, entry.path, entry.name)
-                        launchViewIntent(uri, entry.mimeType, "Open ${entry.name} with…", grantRead = true)
+                        launchViewIntent(
+                            uri = uri,
+                            mimeType = entry.mimeType,
+                            chooserTitle = "Open ${entry.name} with…",
+                            grantRead = true,
+                            forceChooser = alwaysChoose
+                        )
                     },
-                    onDownloadAndOpen = { remote, entry ->
-                        downloadAndOpenExternal(app, remote, entry)
+                    onDownloadAndOpen = { remote, entry, alwaysChoose ->
+                        downloadAndOpenExternal(app, remote, entry, alwaysChoose)
                     },
                     onLaunchOAuth = { authUrl ->
                         runCatching {
@@ -114,6 +133,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        activityScope.cancel()
         controller.dispose()
         super.onDestroy()
     }
@@ -138,34 +158,141 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun launchViewIntent(uri: Uri, mimeType: String, chooserTitle: String, grantRead: Boolean = false) {
+    /**
+     * Launches an external app for the given URI.
+     * When [forceChooser] is false (default tap), launches the raw ACTION_VIEW intent so Android's
+     * native ResolverActivity displays the "Always / Just once" default-app choice.
+     * When [forceChooser] is true ("Open with…"), wraps in Intent.createChooser to let the user
+     * pick a different app even if a default was previously set.
+     */
+    private fun launchViewIntent(
+        uri: Uri,
+        mimeType: String,
+        chooserTitle: String,
+        grantRead: Boolean = false,
+        forceChooser: Boolean = false
+    ) {
         val intent = Intent(Intent.ACTION_VIEW).apply {
             setDataAndType(uri, mimeType.ifBlank { "*/*" })
-            if (grantRead) addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            if (grantRead) {
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
         }
-        runCatching {
-            startActivity(Intent.createChooser(intent, chooserTitle))
-        }.onFailure { err ->
-            controller.clearMessages()
+        try {
+            if (forceChooser) {
+                startActivity(Intent.createChooser(intent, chooserTitle))
+            } else {
+                startActivity(intent)
+            }
+        } catch (_: ActivityNotFoundException) {
+            controller.postError("No installed app found to open $mimeType")
+        } catch (err: Exception) {
+            controller.postError(err.message ?: "Unable to open file with external app")
         }
     }
 
-    private fun downloadAndOpenExternal(app: MobileRcloneApp, remote: String, entry: FileEntry) {
+    private fun downloadAndOpenExternal(
+        app: MobileRcloneApp,
+        remote: String,
+        entry: FileEntry,
+        alwaysChoose: Boolean
+    ) {
         val cacheDir = File(cacheDir, "open_cache").apply { mkdirs() }
-        val safeName = entry.name.replace(Regex("[^A-Za-z0-9._-]"), "_")
-        val destFile = File(cacheDir, "${System.currentTimeMillis()}_$safeName")
+        val destFile = File(cacheDir, RcloneConfigHelper.cacheKeyFileName(remote, entry))
 
-        kotlinx.coroutines.CoroutineScope(Dispatchers.IO).launch {
+        activityScope.launch {
             runCatching {
-                app.backend.downloadLocal(remote, entry.path, destFile.absolutePath)
+                val alreadyCached = destFile.exists() && destFile.length() > 0 &&
+                    (entry.size <= 0 || destFile.length() == entry.size)
+                if (!alreadyCached) {
+                    withContext(Dispatchers.Main) {
+                        controller.postStatus("Loading ${entry.name}…")
+                    }
+                    trimOpenCacheIfNeeded(cacheDir, maxBytes = 250L * 1024 * 1024)
+                    app.backend.downloadLocal(remote, entry.path, destFile.absolutePath)
+                }
+                if (!destFile.exists() || (entry.size > 0 && destFile.length() == 0L)) {
+                    throw IllegalStateException("Downloaded file is empty")
+                }
                 FileProvider.getUriForFile(this@MainActivity, "$packageName.fileprovider", destFile)
             }.onSuccess { uri ->
                 withContext(Dispatchers.Main) {
-                    launchViewIntent(uri, entry.mimeType, "Open ${entry.name} with…", grantRead = true)
+                    launchViewIntent(
+                        uri = uri,
+                        mimeType = entry.mimeType,
+                        chooserTitle = "Open ${entry.name} with…",
+                        grantRead = true,
+                        forceChooser = alwaysChoose
+                    )
+                }
+            }.onFailure { err ->
+                destFile.delete()
+                withContext(Dispatchers.Main) {
+                    controller.postError("Failed to load ${entry.name}: ${err.message}")
                 }
             }
         }
     }
+
+    private fun trimOpenCacheIfNeeded(dir: File, maxBytes: Long) {
+        val files = dir.listFiles()?.sortedBy { it.lastModified() } ?: return
+        var total = files.sumOf { it.length() }
+        for (f in files) {
+            if (total <= maxBytes) break
+            val len = f.length()
+            if (f.delete()) total -= len
+        }
+    }
+}
+
+private data class SafTreeFile(
+    val uri: Uri,
+    val relativePath: String,
+    val isDir: Boolean
+)
+
+private fun collectSafTreeEntries(context: Context, treeUri: Uri): Pair<String, List<SafTreeFile>> {
+    val rootDocId = DocumentsContract.getTreeDocumentId(treeUri)
+    val rootUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, rootDocId)
+    val rootName = queryDisplayName(context, rootUri) ?: rootDocId.substringAfterLast('/').substringAfterLast(':')
+    val collected = mutableListOf<SafTreeFile>()
+
+    fun walk(parentDocId: String, relPrefix: String) {
+        val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId)
+        val projection = arrayOf(
+            DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+            DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+            DocumentsContract.Document.COLUMN_MIME_TYPE
+        )
+        context.contentResolver.query(childrenUri, projection, null, null, null)?.use { cursor ->
+            val idCol = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+            val nameCol = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+            val mimeCol = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_MIME_TYPE)
+            while (cursor.moveToNext()) {
+                val docId = cursor.getString(idCol) ?: continue
+                val name = cursor.getString(nameCol) ?: continue
+                val mime = cursor.getString(mimeCol).orEmpty()
+                val rel = RcloneConfigHelper.joinPath(relPrefix, name)
+                val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
+                if (mime == DocumentsContract.Document.MIME_TYPE_DIR) {
+                    collected += SafTreeFile(docUri, rel, isDir = true)
+                    walk(docId, rel)
+                } else {
+                    collected += SafTreeFile(docUri, rel, isDir = false)
+                }
+            }
+        }
+    }
+
+    walk(rootDocId, "")
+    return rootName to collected
+}
+
+private fun queryDisplayName(context: Context, uri: Uri): String? {
+    return runCatching {
+        context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
+            ?.use { cursor -> if (cursor.moveToFirst()) cursor.getString(0) else null }
+    }.getOrNull()
 }
 
 @Composable
@@ -173,9 +300,9 @@ private fun MobileRcloneRoot(
     controller: MainController,
     hasAllFilesPermission: () -> Boolean,
     requestAllFilesPermission: () -> Unit,
-    onOpenExternalStream: (url: String, mimeType: String, fileName: String) -> Unit,
-    onOpenProxyContent: (remote: String, entry: FileEntry) -> Unit,
-    onDownloadAndOpen: (remote: String, entry: FileEntry) -> Unit,
+    onOpenExternalStream: (url: String, mimeType: String, fileName: String, alwaysChoose: Boolean) -> Unit,
+    onOpenProxyContent: (remote: String, entry: FileEntry, alwaysChoose: Boolean) -> Unit,
+    onDownloadAndOpen: (remote: String, entry: FileEntry, alwaysChoose: Boolean) -> Unit,
     onLaunchOAuth: (authUrl: String) -> Unit,
     onTransfersStarted: () -> Unit,
     onShareText: (title: String, content: String) -> Unit
@@ -208,24 +335,87 @@ private fun MobileRcloneRoot(
         }
     }
 
-    // File picker for uploading a local file into the current remote folder
-    val uploadPickerLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri != null) {
+    // Multi-file system picker for uploading one or more files into the current remote folder
+    val uploadFilesLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+        if (uris.isNotEmpty()) {
+            val dstRemote = state.currentRemote
+            val dstDir = state.currentPath
             scope.launch(Dispatchers.IO) {
-                val displayName = context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
-                    ?.use { cursor ->
-                        if (cursor.moveToFirst()) cursor.getString(0) else null
-                    } ?: "upload_${System.currentTimeMillis()}"
-                val tmp = File(context.cacheDir, "upload_${System.currentTimeMillis()}_$displayName")
-                runCatching {
-                    context.contentResolver.openInputStream(uri)?.use { input ->
-                        tmp.outputStream().use { output -> input.copyTo(output) }
-                    }
-                    val targetPath = RcloneConfigHelper.joinPath(state.currentPath, displayName)
-                    controller.backend.uploadLocal(tmp.absolutePath, state.currentRemote, targetPath)
+                var uploaded = 0
+                var firstErr: String? = null
+                withContext(Dispatchers.Main) {
+                    controller.postStatus("Uploading ${uris.size} file(s)…")
                 }
-                tmp.delete()
-                withContext(Dispatchers.Main) { controller.refreshCurrentDirectory() }
+                for (uri in uris) {
+                    val displayName = queryDisplayName(context, uri) ?: "upload_${System.currentTimeMillis()}"
+                    val tmp = File(context.cacheDir, "upload_${System.currentTimeMillis()}_${displayName.replace(Regex("[^A-Za-z0-9._-]"), "_")}")
+                    runCatching {
+                        context.contentResolver.openInputStream(uri)?.use { input ->
+                            tmp.outputStream().use { output -> input.copyTo(output) }
+                        } ?: throw IllegalStateException("Could not open selected file")
+                        val targetPath = RcloneConfigHelper.joinPath(dstDir, displayName)
+                        controller.backend.uploadLocal(tmp.absolutePath, dstRemote, targetPath)
+                        uploaded++
+                    }.onFailure { err ->
+                        if (firstErr == null) firstErr = err.message
+                    }
+                    tmp.delete()
+                }
+                withContext(Dispatchers.Main) {
+                    if (firstErr != null) {
+                        controller.postError("Uploaded $uploaded/${uris.size} file(s): $firstErr")
+                    } else {
+                        controller.postStatus("Uploaded $uploaded file(s) to $dstRemote")
+                    }
+                    controller.refreshCurrentDirectory()
+                }
+            }
+        }
+    }
+
+    // System folder picker (OpenDocumentTree) for recursively uploading an entire folder
+    val uploadFolderLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { treeUri ->
+        if (treeUri != null) {
+            val dstRemote = state.currentRemote
+            val dstDir = state.currentPath
+            scope.launch(Dispatchers.IO) {
+                runCatching {
+                    val (folderName, entries) = collectSafTreeEntries(context, treeUri)
+                    val remoteRoot = RcloneConfigHelper.joinPath(dstDir, folderName)
+                    withContext(Dispatchers.Main) {
+                        controller.postStatus("Uploading folder \"$folderName\" (${entries.count { !it.isDir }} files)…")
+                    }
+                    controller.backend.mkdir(dstRemote, remoteRoot)
+                    var uploadedFiles = 0
+                    for (item in entries) {
+                        val targetPath = RcloneConfigHelper.joinPath(remoteRoot, item.relativePath)
+                        if (item.isDir) {
+                            controller.backend.mkdir(dstRemote, targetPath)
+                        } else {
+                            val safeTmpName = item.relativePath.substringAfterLast('/').replace(Regex("[^A-Za-z0-9._-]"), "_")
+                            val tmp = File(context.cacheDir, "upload_${System.currentTimeMillis()}_$safeTmpName")
+                            try {
+                                context.contentResolver.openInputStream(item.uri)?.use { input ->
+                                    tmp.outputStream().use { output -> input.copyTo(output) }
+                                } ?: continue
+                                controller.backend.uploadLocal(tmp.absolutePath, dstRemote, targetPath)
+                                uploadedFiles++
+                            } finally {
+                                tmp.delete()
+                            }
+                        }
+                    }
+                    folderName to uploadedFiles
+                }.onSuccess { (folderName, count) ->
+                    withContext(Dispatchers.Main) {
+                        controller.postStatus("Uploaded folder \"$folderName\" ($count files)")
+                        controller.refreshCurrentDirectory()
+                    }
+                }.onFailure { err ->
+                    withContext(Dispatchers.Main) {
+                        controller.postError("Folder upload failed: ${err.message}")
+                    }
+                }
             }
         }
     }
@@ -234,11 +424,11 @@ private fun MobileRcloneRoot(
         controller.events.collect { event ->
             when (event) {
                 is UiEvent.OpenStreamUrl ->
-                    onOpenExternalStream(event.registration.url, event.registration.mimeType, event.registration.fileName)
+                    onOpenExternalStream(event.registration.url, event.registration.mimeType, event.registration.fileName, event.alwaysChoose)
                 is UiEvent.OpenProxyContent ->
-                    onOpenProxyContent(event.remote, event.entry)
+                    onOpenProxyContent(event.remote, event.entry, event.alwaysChoose)
                 is UiEvent.DownloadAndOpen ->
-                    onDownloadAndOpen(event.remote, event.entry)
+                    onDownloadAndOpen(event.remote, event.entry, event.alwaysChoose)
                 is UiEvent.LaunchOAuthBrowser ->
                     onLaunchOAuth(event.authUrl)
                 is UiEvent.TransfersStarted ->
@@ -320,7 +510,8 @@ private fun MobileRcloneRoot(
                     controller = controller,
                     needsStoragePermission = !hasAllFilesPermission(),
                     onRequestStoragePermission = requestAllFilesPermission,
-                    onPickUploadFile = { uploadPickerLauncher.launch(arrayOf("*/*")) }
+                    onPickUploadFiles = { uploadFilesLauncher.launch(arrayOf("*/*")) },
+                    onPickUploadFolder = { uploadFolderLauncher.launch(null) }
                 )
                 AppTab.REMOTES -> RemotesScreen(
                     state = state,

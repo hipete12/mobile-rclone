@@ -3,6 +3,7 @@ package com.mobilerclone.provider
 import android.content.ContentProvider
 import android.content.ContentValues
 import android.content.Context
+import android.content.res.AssetFileDescriptor
 import android.database.Cursor
 import android.database.MatrixCursor
 import android.net.Uri
@@ -17,12 +18,12 @@ import android.system.OsConstants
 import com.mobilerclone.MobileRcloneApp
 import com.mobilerclone.rclone.RcloneBackend
 import kotlinx.coroutines.runBlocking
+import java.io.FileNotFoundException
 
 /**
  * Seekable ContentProvider backed by StorageManager.openProxyFileDescriptor and
- * rclone's RangeOption handle reader. Allows external PDF, image, and document apps
- * that require content:// URIs to read remote (including crypt) files on demand
- * without downloading the entire file upfront.
+ * rclone's RangeOption handle reader. Uses a dedicated HandlerThread per open handle
+ * so concurrent opens (e.g. EXIF + full decode) never deadlock each other.
  */
 class RcloneStreamContentProvider : ContentProvider() {
     companion object {
@@ -31,20 +32,13 @@ class RcloneStreamContentProvider : ContentProvider() {
                 .scheme("content")
                 .authority("${context.packageName}.streamprovider")
                 .appendPath(remote)
+                .appendPath(fileName)
                 .appendQueryParameter("path", relPath)
-                .appendQueryParameter("name", fileName)
                 .build()
         }
     }
 
-    private lateinit var ioThread: HandlerThread
-    private lateinit var ioHandler: Handler
-
-    override fun onCreate(): Boolean {
-        ioThread = HandlerThread("RcloneProxyStreamIO").apply { start() }
-        ioHandler = Handler(ioThread.looper)
-        return true
-    }
+    override fun onCreate(): Boolean = true
 
     override fun getType(uri: Uri): String {
         val (remote, relPath) = parseUri(uri) ?: return "application/octet-stream"
@@ -79,20 +73,40 @@ class RcloneStreamContentProvider : ContentProvider() {
         return cursor
     }
 
-    override fun openFile(uri: Uri, mode: String): ParcelFileDescriptor? {
-        val (remote, relPath) = parseUri(uri) ?: return null
-        val ctx = context ?: return null
-        val app = ctx.applicationContext as? MobileRcloneApp ?: return null
+    override fun openFile(uri: Uri, mode: String): ParcelFileDescriptor {
+        val (pfd, _) = openProxyHandle(uri)
+        return pfd
+    }
+
+    override fun openAssetFile(uri: Uri, mode: String): AssetFileDescriptor {
+        val (pfd, size) = openProxyHandle(uri)
+        return AssetFileDescriptor(pfd, 0, size)
+    }
+
+    private fun openProxyHandle(uri: Uri): Pair<ParcelFileDescriptor, Long> {
+        val (remote, relPath) = parseUri(uri) ?: throw FileNotFoundException("Invalid URI: $uri")
+        val ctx = context ?: throw FileNotFoundException("Provider context unavailable")
+        val app = ctx.applicationContext as? MobileRcloneApp ?: throw FileNotFoundException("App unavailable")
         app.ensureEngineInitializedBlocking()
 
-        val storageManager = ctx.getSystemService(StorageManager::class.java) ?: return null
-        val handle = runBlocking { app.backend.openHandle(remote, relPath) }
-        val callback = RemoteProxyCallback(app.backend, handle.handleId, handle.size)
-        return storageManager.openProxyFileDescriptor(
+        val storageManager = ctx.getSystemService(StorageManager::class.java)
+            ?: throw FileNotFoundException("StorageManager unavailable")
+        val handle = runCatching { runBlocking { app.backend.openHandle(remote, relPath) } }
+            .getOrElse { err -> throw FileNotFoundException(err.message ?: "Failed to open $remote:$relPath") }
+
+        val thread = HandlerThread("RcloneProxy-${handle.handleId}").apply { start() }
+        val callback = RemoteProxyCallback(
+            backend = app.backend,
+            handleId = handle.handleId,
+            fileSize = handle.size,
+            onReleased = { thread.quitSafely() }
+        )
+        val pfd = storageManager.openProxyFileDescriptor(
             ParcelFileDescriptor.MODE_READ_ONLY,
             callback,
-            ioHandler
+            Handler(thread.looper)
         )
+        return pfd to handle.size
     }
 
     override fun insert(uri: Uri, values: ContentValues?): Uri? = null
@@ -109,7 +123,8 @@ class RcloneStreamContentProvider : ContentProvider() {
 internal class RemoteProxyCallback(
     private val backend: RcloneBackend,
     private val handleId: Long,
-    private val fileSize: Long
+    private val fileSize: Long,
+    private val onReleased: (() -> Unit)? = null
 ) : ProxyFileDescriptorCallback() {
     override fun onGetSize(): Long = fileSize
 
@@ -124,5 +139,6 @@ internal class RemoteProxyCallback(
 
     override fun onRelease() {
         runCatching { runBlocking { backend.closeHandle(handleId) } }
+        onReleased?.invoke()
     }
 }

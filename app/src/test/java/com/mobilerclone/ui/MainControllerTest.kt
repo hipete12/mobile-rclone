@@ -566,4 +566,57 @@ class MainControllerTest {
 
         controller.dispose()
     }
+
+    @Test
+    fun alwaysChooseFlagAndBatchLocalFolderFileUpload() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val collectorDispatcher = kotlinx.coroutines.test.UnconfinedTestDispatcher(testScheduler)
+        val fake = FakeRcloneBackend()
+        fake.files["local"]!!["pic.jpg"] = ByteArray(1024) { 1 }
+        val controller = MainController(fake, dispatcher = dispatcher)
+
+        val receivedEvents = mutableListOf<UiEvent>()
+        val collectJob = launch(collectorDispatcher) {
+            controller.events.collect { receivedEvents += it }
+        }
+
+        controller.start()
+        advanceUntilIdle()
+
+        // Default tap on image uses DOWNLOAD_CACHE with alwaysChoose=false (enables Android Always/Just once)
+        val pic = FileEntry("pic.jpg", "pic.jpg", 1024, "image/jpeg")
+        controller.openFile(pic)
+        advanceUntilIdle()
+        val defaultOpen = receivedEvents.filterIsInstance<UiEvent.DownloadAndOpen>().last()
+        assertFalse(defaultOpen.alwaysChoose)
+
+        // Explicit "Open with…" sets alwaysChoose=true
+        controller.openFile(pic, alwaysChoose = true)
+        advanceUntilIdle()
+        val chooserOpen = receivedEvents.filterIsInstance<UiEvent.DownloadAndOpen>().last()
+        assertTrue(chooserOpen.alwaysChoose)
+
+        // Create target crypt remote and batch-upload both a folder AND a file from local storage
+        controller.setupCryptRemote(
+            CryptSetupRequest(name = "vault", targetRemote = "local:enc", password = "pq-password-256")
+        )
+        advanceUntilIdle()
+        controller.openRemote("vault", "uploads")
+        advanceUntilIdle()
+
+        val toUpload = listOf(
+            FileEntry("Documents", "Documents", 0, "inode/directory", isDir = true),
+            FileEntry("pic.jpg", "pic.jpg", 1024, "image/jpeg", isDir = false)
+        )
+        controller.uploadLocalEntries(toUpload)
+        advanceUntilIdle()
+
+        val txEvent = receivedEvents.filterIsInstance<UiEvent.TransfersStarted>().lastOrNull()
+        assertEquals(2, txEvent?.count)
+        assertTrue(fake.transfers.any { it.srcRemote == "local" && it.srcPath == "Documents" && it.dstRemote == "vault" && it.dstPath == "uploads/Documents" && it.isDir })
+        assertTrue(fake.transfers.any { it.srcRemote == "local" && it.srcPath == "pic.jpg" && it.dstRemote == "vault" && it.dstPath == "uploads/pic.jpg" && !it.isDir })
+
+        collectJob.cancel()
+        controller.dispose()
+    }
 }

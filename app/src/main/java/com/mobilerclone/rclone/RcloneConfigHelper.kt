@@ -22,13 +22,12 @@ object RcloneConfigHelper {
 
     private val streamMediaMimePrefixes = listOf("video/", "audio/")
 
+    private val imageExtensions = setOf(
+        "jpg", "jpeg", "png", "webp", "gif", "bmp", "heic", "heif", "avif", "tif", "tiff"
+    )
+
     private val proxyFriendlyMimeTypes = setOf(
-        "application/pdf",
-        "image/jpeg",
-        "image/png",
-        "image/webp",
-        "image/gif",
-        "image/bmp"
+        "application/pdf"
     )
 
     fun isValidRemoteName(name: String): Boolean = validNameRegex.matches(name.trim())
@@ -112,10 +111,21 @@ object RcloneConfigHelper {
         if (streamMediaMimePrefixes.any { mime.startsWith(it) }) {
             return OpenStrategy.HTTP_STREAM
         }
-        if (mime in proxyFriendlyMimeTypes || mime.startsWith("image/")) {
+        // Images are downloaded to local cache and opened via FileProvider so Gallery apps
+        // (Samsung Gallery, Google Photos, etc.) get reliable mmap/EXIF/multi-FD access even on crypt remotes.
+        if (mime.startsWith("image/") || ext in imageExtensions) {
+            return OpenStrategy.DOWNLOAD_CACHE
+        }
+        if (mime in proxyFriendlyMimeTypes) {
             return OpenStrategy.PROXY_CONTENT_URI
         }
         return OpenStrategy.DOWNLOAD_CACHE
+    }
+
+    fun cacheKeyFileName(remote: String, entry: FileEntry): String {
+        val keyHash = "${remote}:${entry.path}:${entry.modTimeMillis}:${entry.size}".hashCode().toUInt().toString(16)
+        val safeName = entry.name.replace(Regex("[^A-Za-z0-9._-]"), "_")
+        return "${keyHash}_$safeName"
     }
 
     fun joinPath(parent: String, childName: String): String {

@@ -92,9 +92,9 @@ data class MainUiState(
 }
 
 sealed class UiEvent {
-    data class OpenStreamUrl(val registration: StreamRegistration) : UiEvent()
-    data class OpenProxyContent(val remote: String, val entry: FileEntry) : UiEvent()
-    data class DownloadAndOpen(val remote: String, val entry: FileEntry) : UiEvent()
+    data class OpenStreamUrl(val registration: StreamRegistration, val alwaysChoose: Boolean = false) : UiEvent()
+    data class OpenProxyContent(val remote: String, val entry: FileEntry, val alwaysChoose: Boolean = false) : UiEvent()
+    data class DownloadAndOpen(val remote: String, val entry: FileEntry, val alwaysChoose: Boolean = false) : UiEvent()
     data class LaunchOAuthBrowser(val authUrl: String, val provider: String) : UiEvent()
     data class TransfersStarted(val count: Int) : UiEvent()
 }
@@ -460,7 +460,54 @@ class MainController(
         }
     }
 
-    fun openFile(entry: FileEntry, forcedStrategy: OpenStrategy? = null) {
+    fun postStatus(message: String) {
+        _state.update { it.copy(statusMessage = message, errorMessage = null) }
+    }
+
+    fun postError(message: String) {
+        _state.update { it.copy(errorMessage = message) }
+    }
+
+    fun uploadLocalEntries(entries: List<FileEntry>) {
+        if (entries.isEmpty()) return
+        val s = _state.value
+        val dstRemote = s.currentRemote
+        val dstDir = s.currentPath
+        scope.launch {
+            var started = 0
+            var firstError: String? = null
+            for (entry in entries) {
+                val dstPath = RcloneConfigHelper.joinPath(dstDir, entry.name)
+                if (dstRemote == "local" && entry.path == dstPath) continue
+                runCatching {
+                    backend.startTransfer(
+                        operation = "copy",
+                        srcRemote = "local",
+                        srcPath = entry.path,
+                        dstRemote = dstRemote,
+                        dstPath = dstPath,
+                        isDir = entry.isDir
+                    )
+                    started++
+                }.onFailure { err ->
+                    if (firstError == null) firstError = err.message
+                }
+            }
+            _state.update {
+                it.copy(
+                    statusMessage = if (started > 0) "Uploading $started item(s) to $dstRemote" else it.statusMessage,
+                    errorMessage = firstError
+                )
+            }
+            if (started > 0) {
+                _events.tryEmit(UiEvent.TransfersStarted(started))
+                refreshTransfersInternal()
+                loadDirectoryInternal(dstRemote, dstDir)
+            }
+        }
+    }
+
+    fun openFile(entry: FileEntry, forcedStrategy: OpenStrategy? = null, alwaysChoose: Boolean = false) {
         if (entry.isDir) {
             navigateToPath(entry.path)
             return
@@ -474,16 +521,16 @@ class MainController(
                     runCatching { backend.registerStream(remote, entry.path) }
                         .onSuccess { reg ->
                             _state.update { it.copy(activeStream = reg, statusMessage = "Streaming ${reg.fileName}") }
-                            _events.tryEmit(UiEvent.OpenStreamUrl(reg))
+                            _events.tryEmit(UiEvent.OpenStreamUrl(reg, alwaysChoose))
                         }
                         .onFailure { err -> _state.update { it.copy(errorMessage = err.message) } }
                 }
             }
             OpenStrategy.PROXY_CONTENT_URI -> {
-                _events.tryEmit(UiEvent.OpenProxyContent(remote, entry))
+                _events.tryEmit(UiEvent.OpenProxyContent(remote, entry, alwaysChoose))
             }
             OpenStrategy.DOWNLOAD_CACHE -> {
-                _events.tryEmit(UiEvent.DownloadAndOpen(remote, entry))
+                _events.tryEmit(UiEvent.DownloadAndOpen(remote, entry, alwaysChoose))
             }
         }
     }

@@ -1,6 +1,7 @@
 package com.mobilerclone.ui
 
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -12,6 +13,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -23,6 +25,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.InsertDriveFile
 import androidx.compose.material.icons.automirrored.filled.NoteAdd
+import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.automirrored.filled.Sort
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AudioFile
@@ -35,6 +38,7 @@ import androidx.compose.material.icons.filled.CreateNewFolder
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.DriveFileRenameOutline
+import androidx.compose.material.icons.filled.DriveFolderUpload
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Lock
@@ -51,6 +55,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -70,6 +75,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -91,10 +97,12 @@ fun ExplorerScreen(
     controller: MainController,
     needsStoragePermission: Boolean,
     onRequestStoragePermission: () -> Unit,
-    onPickUploadFile: () -> Unit
+    onPickUploadFiles: () -> Unit,
+    onPickUploadFolder: () -> Unit
 ) {
     var showNewFolderDialog by remember { mutableStateOf(false) }
     var showNewFileDialog by remember { mutableStateOf(false) }
+    var showLocalUploadPicker by remember { mutableStateOf(false) }
     var renameTarget by remember { mutableStateOf<FileEntry?>(null) }
     var deleteTargets by remember { mutableStateOf<List<FileEntry>?>(null) }
     var showFabMenu by remember { mutableStateOf(false) }
@@ -218,12 +226,29 @@ fun ExplorerScreen(
                             showNewFolderDialog = true
                         }
                     )
+                    HorizontalDivider()
                     DropdownMenuItem(
-                        leadingIcon = { Icon(Icons.Default.UploadFile, null) },
-                        text = { Text("Upload File Here") },
+                        leadingIcon = { Icon(Icons.Default.SelectAll, null) },
+                        text = { Text("Upload from Device (Select All)") },
                         onClick = {
                             showFabMenu = false
-                            onPickUploadFile()
+                            showLocalUploadPicker = true
+                        }
+                    )
+                    DropdownMenuItem(
+                        leadingIcon = { Icon(Icons.Default.UploadFile, null) },
+                        text = { Text("Upload Files (System Picker)") },
+                        onClick = {
+                            showFabMenu = false
+                            onPickUploadFiles()
+                        }
+                    )
+                    DropdownMenuItem(
+                        leadingIcon = { Icon(Icons.Default.DriveFolderUpload, null) },
+                        text = { Text("Upload Folder (System Picker)") },
+                        onClick = {
+                            showFabMenu = false
+                            onPickUploadFolder()
                         }
                     )
                 }
@@ -468,6 +493,14 @@ fun ExplorerScreen(
                                     DropdownMenu(expanded = showMenu, onDismissRequest = { showMenu = false }) {
                                         if (!entry.isDir) {
                                             DropdownMenuItem(
+                                                leadingIcon = { Icon(Icons.AutoMirrored.Filled.OpenInNew, null) },
+                                                text = { Text("Open with… (choose app)") },
+                                                onClick = {
+                                                    showMenu = false
+                                                    controller.openFile(entry, alwaysChoose = true)
+                                                }
+                                            )
+                                            DropdownMenuItem(
                                                 text = { Text("Stream via HTTP (VLC / Player)") },
                                                 onClick = {
                                                     showMenu = false
@@ -541,6 +574,20 @@ fun ExplorerScreen(
         }
     }
 
+    if (showLocalUploadPicker) {
+        LocalUploadPickerDialog(
+            controller = controller,
+            destinationLabel = "${state.currentRemote}:/${state.currentPath}",
+            needsStoragePermission = needsStoragePermission,
+            onRequestStoragePermission = onRequestStoragePermission,
+            onDismiss = { showLocalUploadPicker = false },
+            onUploadSelected = { selectedEntries ->
+                showLocalUploadPicker = false
+                controller.uploadLocalEntries(selectedEntries)
+            }
+        )
+    }
+
     if (showNewFolderDialog) {
         SimpleTextPromptDialog(
             title = "New Folder",
@@ -605,6 +652,209 @@ fun ExplorerScreen(
             }
         )
     }
+}
+
+/**
+ * In-app local device file & folder upload picker with one-tap "Select All" and
+ * checkbox selection for both individual files and entire folders.
+ */
+@Composable
+private fun LocalUploadPickerDialog(
+    controller: MainController,
+    destinationLabel: String,
+    needsStoragePermission: Boolean,
+    onRequestStoragePermission: () -> Unit,
+    onDismiss: () -> Unit,
+    onUploadSelected: (List<FileEntry>) -> Unit
+) {
+    var localPath by remember { mutableStateOf("") }
+    var entries by remember { mutableStateOf<List<FileEntry>>(emptyList()) }
+    var isLoading by remember { mutableStateOf(true) }
+    var loadError by remember { mutableStateOf<String?>(null) }
+    var selectedMap by remember { mutableStateOf<Map<String, FileEntry>>(emptyMap()) }
+
+    LaunchedEffect(localPath) {
+        isLoading = true
+        loadError = null
+        runCatching { controller.backend.list("local", localPath) }
+            .onSuccess { list ->
+                entries = list
+                isLoading = false
+            }
+            .onFailure { err ->
+                entries = emptyList()
+                loadError = err.message ?: "Unable to read local storage"
+                isLoading = false
+            }
+    }
+
+    val allCurrentSelected = entries.isNotEmpty() && entries.all { it.path in selectedMap }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Column {
+                Text("Upload from Device")
+                Text(
+                    text = "To: $destinationLabel",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        },
+        text = {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                if (needsStoragePermission) {
+                    Card(
+                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(10.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                "All Files Access is needed to list device folders.",
+                                style = MaterialTheme.typography.bodySmall,
+                                modifier = Modifier.weight(1f)
+                            )
+                            TextButton(onClick = onRequestStoragePermission) { Text("Grant") }
+                        }
+                    }
+                }
+
+                // Navigation + Select All toolbar
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    if (localPath.isNotEmpty()) {
+                        IconButton(onClick = { localPath = RcloneConfigHelper.parentPath(localPath) }) {
+                            Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Up")
+                        }
+                    }
+                    Text(
+                        text = if (localPath.isEmpty()) "/local" else "/$localPath",
+                        style = MaterialTheme.typography.labelMedium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                    TextButton(
+                        enabled = entries.isNotEmpty(),
+                        onClick = {
+                            selectedMap = if (allCurrentSelected) {
+                                val next = LinkedHashMap(selectedMap)
+                                entries.forEach { next.remove(it.path) }
+                                next
+                            } else {
+                                val next = LinkedHashMap(selectedMap)
+                                entries.forEach { next[it.path] = it }
+                                next
+                            }
+                        }
+                    ) {
+                        Text(if (allCurrentSelected) "Deselect All" else "Select All")
+                    }
+                }
+
+                if (isLoading) {
+                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                }
+
+                loadError?.let { err ->
+                    Text(err, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+                }
+
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 340.dp)
+                ) {
+                    if (!isLoading && entries.isEmpty() && loadError == null) {
+                        item {
+                            Text(
+                                "Folder is empty",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(vertical = 16.dp)
+                            )
+                        }
+                    } else {
+                        items(entries, key = { it.path }) { entry ->
+                            val checked = entry.path in selectedMap
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable {
+                                        if (entry.isDir) {
+                                            localPath = entry.path
+                                        } else {
+                                            selectedMap = LinkedHashMap(selectedMap).apply {
+                                                if (checked) remove(entry.path) else put(entry.path, entry)
+                                            }
+                                        }
+                                    }
+                                    .padding(vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Checkbox(
+                                    checked = checked,
+                                    onCheckedChange = { isChecked ->
+                                        selectedMap = LinkedHashMap(selectedMap).apply {
+                                            if (isChecked) put(entry.path, entry) else remove(entry.path)
+                                        }
+                                    }
+                                )
+                                Icon(
+                                    imageVector = fileIconFor(entry),
+                                    contentDescription = null,
+                                    tint = if (entry.isDir) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                                Spacer(Modifier.width(8.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = entry.name,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        style = MaterialTheme.typography.bodyMedium
+                                    )
+                                    Text(
+                                        text = if (entry.isDir) "Folder (tap name to open, check to upload)" else RcloneConfigHelper.formatBytes(entry.size),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
+                            HorizontalDivider(thickness = 0.5.dp)
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                enabled = selectedMap.isNotEmpty(),
+                onClick = { onUploadSelected(selectedMap.values.toList()) }
+            ) {
+                Text("Upload (${selectedMap.size})")
+            }
+        },
+        dismissButton = {
+            Row {
+                if (selectedMap.isNotEmpty()) {
+                    TextButton(onClick = { selectedMap = emptyMap() }) { Text("Clear") }
+                }
+                TextButton(onClick = onDismiss) { Text("Cancel") }
+            }
+        }
+    )
 }
 
 @Composable

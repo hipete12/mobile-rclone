@@ -103,13 +103,24 @@ class RcloneConfigHelperTest {
             RcloneConfigHelper.chooseOpenStrategy(FileEntry("manual.pdf", "manual.pdf", 4_000_000, "application/pdf"))
         )
         assertEquals(
-            OpenStrategy.PROXY_CONTENT_URI,
+            OpenStrategy.DOWNLOAD_CACHE,
             RcloneConfigHelper.chooseOpenStrategy(FileEntry("photo.jpg", "photo.jpg", 2_000_000, "image/jpeg"))
+        )
+        assertEquals(
+            OpenStrategy.DOWNLOAD_CACHE,
+            RcloneConfigHelper.chooseOpenStrategy(FileEntry("IMG_001.HEIC", "IMG_001.HEIC", 3_000_000, "application/octet-stream"))
         )
         assertEquals(
             OpenStrategy.DOWNLOAD_CACHE,
             RcloneConfigHelper.chooseOpenStrategy(FileEntry("backup.tar.gz", "backup.tar.gz", 10_000_000, "application/gzip"))
         )
+
+        val key1 = RcloneConfigHelper.cacheKeyFileName("gdrive_crypt", FileEntry("my photo.jpg", "pics/my photo.jpg", 100, "image/jpeg", 5000))
+        val key2 = RcloneConfigHelper.cacheKeyFileName("gdrive_crypt", FileEntry("my photo.jpg", "pics/my photo.jpg", 100, "image/jpeg", 5000))
+        val key3 = RcloneConfigHelper.cacheKeyFileName("gdrive_crypt", FileEntry("my photo.jpg", "pics/my photo.jpg", 200, "image/jpeg", 5000))
+        assertEquals(key1, key2)
+        assertTrue(key1.endsWith("_my_photo.jpg"))
+        assertFalse(key1 == key3)
     }
 
     @Test
