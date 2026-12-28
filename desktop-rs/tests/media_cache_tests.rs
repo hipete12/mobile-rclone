@@ -679,3 +679,179 @@ async fn thumbnail_cache_prefers_img_cache_persists_l2_and_blocks_traversal() {
     assert!(resolve_safe_local_file(local_root.path(), "ok.txt").is_some());
     assert!(PathBuf::from(&inside).exists());
 }
+
+#[derive(Default)]
+struct SlowFirstFolderCompressor {
+    first_item_started: Arc<tokio::sync::Notify>,
+    saw_first: AtomicBool,
+}
+
+#[async_trait]
+impl MediaCompressionEngine for SlowFirstFolderCompressor {
+    async fn compress_image(
+        &self,
+        source_file: &Path,
+        dest_file: &Path,
+        image_algorithm: ImageCompressionAlgorithm,
+        _quality_percent: u8,
+        _max_dimension_px: u32,
+    ) -> Result<CompressedOutput, String> {
+        let len = fs::metadata(source_file).map(|m| m.len()).unwrap_or(0);
+        if len == 4000 {
+            if !self.saw_first.swap(true, Ordering::SeqCst) {
+                self.first_item_started.notify_one();
+                // Yield briefly so caller opens Priority folder cleanly while SlowAlbum is active.
+                tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+            } else {
+                tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+            }
+        }
+        let payload = b"compressed-img".to_vec();
+        fs::write(dest_file, &payload).map_err(|e| e.to_string())?;
+        Ok(CompressedOutput {
+            output_file: dest_file.to_path_buf(),
+            size_bytes: payload.len() as i64,
+            mime_type: image_algorithm.mime_type().to_string(),
+        })
+    }
+
+    async fn compress_video(
+        &self,
+        _source_file: &Path,
+        dest_file: &Path,
+        _algorithm: VideoCompressionAlgorithm,
+        _quality_percent: u8,
+        _max_width_px: u32,
+    ) -> Result<CompressedOutput, String> {
+        let payload = b"stub-video".to_vec();
+        fs::write(dest_file, &payload).map_err(|e| e.to_string())?;
+        Ok(CompressedOutput {
+            output_file: dest_file.to_path_buf(),
+            size_bytes: payload.len() as i64,
+            mime_type: "video/mp4".to_string(),
+        })
+    }
+
+    async fn extract_video_poster(
+        &self,
+        _source_file_or_url: &str,
+        _is_http_url: bool,
+        _dest_file: &Path,
+        _image_algorithm: ImageCompressionAlgorithm,
+        _quality_percent: u8,
+        _max_dimension_px: u32,
+    ) -> Result<Option<CompressedOutput>, String> {
+        Ok(None)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn priority_scheduler_preempts_for_open_folder_resumes_visited_and_crawls_subfolders() {
+    use mobile_rclone_desktop::media_cache::PriorityMediaCacheScheduler;
+
+    let backend = Arc::new(FakeBackend::new());
+    let first_started = Arc::new(tokio::sync::Notify::new());
+    let compressor = Arc::new(SlowFirstFolderCompressor {
+        first_item_started: Arc::clone(&first_started),
+        saw_first: AtomicBool::new(false),
+    });
+    let work = TempDir::new().unwrap();
+
+    {
+        let mut st = backend.state.lock().unwrap();
+        st.put_file("cloud", "album_slow/slow_1.jpg", vec![1; 4000], 1_700_000_000_000);
+        st.put_file("cloud", "album_slow/slow_2.jpg", vec![2; 4000], 1_700_000_000_000);
+        st.put_file("cloud", "album_slow/slow_3.jpg", vec![3; 4000], 1_700_000_000_000);
+        st.put_file("cloud", "album_slow/nested/deep.png", vec![4; 4000], 1_700_000_000_000);
+        st.put_file("cloud", "album_slow/.git/ignore.png", vec![5; 4000], 1_700_000_000_000);
+        st.put_file("cloud", "album_slow/node_modules/skip.png", vec![6; 4000], 1_700_000_000_000);
+
+        st.put_file("cloud", "album_priority/fast_1.jpg", vec![7; 3000], 1_700_000_000_000);
+        st.put_file("cloud", "album_priority/fast_2.jpg", vec![8; 3000], 1_700_000_000_000);
+    }
+
+    let mgr = Arc::new(FolderMediaCacheManager::new(
+        Arc::clone(&backend) as Arc<dyn RcloneBackend>,
+        Arc::clone(&compressor) as Arc<dyn MediaCompressionEngine>,
+        work.path(),
+        None,
+    ));
+
+    let completion_order = Arc::new(Mutex::new(Vec::<String>::new()));
+    let comp_clone = Arc::clone(&completion_order);
+
+    let cfg = MediaCacheConfig {
+        enabled: true,
+        background_crawl_enabled: true,
+        ..Default::default()
+    };
+
+    let scheduler = PriorityMediaCacheScheduler::new(
+        Arc::clone(&mgr),
+        tokio::runtime::Handle::current(),
+        cfg,
+        Arc::new(|_, _, _| {}),
+        Arc::new(move |_, path, status| {
+            let expected = match path.as_str() {
+                "album_priority" => Some(2usize),
+                "album_slow" => Some(3usize),
+                "album_slow/nested" => Some(1usize),
+                _ => None,
+            };
+            if let Some(exp) = expected {
+                if !status.is_syncing && status.cached_item_count == exp {
+                    let mut list = comp_clone.lock().unwrap();
+                    if !list.contains(&path) {
+                        list.push(path);
+                    }
+                }
+            }
+        }),
+        Arc::new(|_| {}),
+    );
+
+    let slow_entries = backend.state.lock().unwrap().list_entries("cloud", "album_slow");
+    let priority_entries = backend.state.lock().unwrap().list_entries("cloud", "album_priority");
+
+    // 1. Open slow album first
+    scheduler.open_folder("cloud", "album_slow", &slow_entries, false);
+    first_started.notified().await;
+
+    // 2. Immediately navigate into album_priority -> must preempt album_slow and finish FIRST!
+    scheduler.open_folder("cloud", "album_priority", &priority_entries, false);
+
+    // 3. Wait until album_priority, resumed album_slow, AND never-visited album_slow/nested all finish!
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let len = completion_order.lock().unwrap().len();
+        if len >= 3 || tokio::time::Instant::now() >= deadline {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+
+    let order = completion_order.lock().unwrap().clone();
+    assert_eq!(
+        order.first().map(String::as_str),
+        Some("album_priority"),
+        "Currently open folder must complete FIRST ahead of preempted folder: {:?}",
+        order
+    );
+    assert!(
+        order.contains(&"album_slow".to_string()),
+        "Preempted visited folder must auto-resume in background: {:?}",
+        order
+    );
+    assert!(
+        order.contains(&"album_slow/nested".to_string()),
+        "Unvisited crawlable subfolder must be auto-cached in background: {:?}",
+        order
+    );
+
+    // Hidden .git and node_modules must NEVER be crawled
+    let st = backend.state.lock().unwrap();
+    assert!(!st.dirs.contains("cloud::album_slow/.git/.img"));
+    assert!(!st.dirs.contains("cloud::album_slow/node_modules/.img"));
+    assert!(st.files.contains_key(&format!("cloud::album_slow/.img/{}", MEDIA_CACHE_MANIFEST_NAME)));
+    assert!(st.files.contains_key(&format!("cloud::album_slow/nested/.img/{}", MEDIA_CACHE_MANIFEST_NAME)));
+}

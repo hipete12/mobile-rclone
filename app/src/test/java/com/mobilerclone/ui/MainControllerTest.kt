@@ -810,6 +810,7 @@ class MainControllerTest {
 
             collectJob.cancel()
             controller.dispose()
+            cacheMgr.backgroundScheduler.shutdown()
         } finally {
             workRoot.deleteRecursively()
         }

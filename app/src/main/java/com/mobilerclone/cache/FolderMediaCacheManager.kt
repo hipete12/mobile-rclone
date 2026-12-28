@@ -7,6 +7,7 @@ import com.mobilerclone.ui.ThumbnailCacheCore
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
@@ -17,6 +18,7 @@ import kotlinx.serialization.json.Json
 import java.io.File
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Manages per-folder `.img` compressed media caches on any rclone remote (local, S3, WebDAV,
@@ -52,6 +54,16 @@ class FolderMediaCacheManager(
     private val folderMutexes = ConcurrentHashMap<String, Mutex>()
     private val manifestsByFolder = ConcurrentHashMap<String, MediaCacheManifest>()
     private val readOnlyRemotes = ConcurrentHashMap.newKeySet<String>()
+
+    val backgroundScheduler: PriorityMediaCacheScheduler by lazy {
+        PriorityMediaCacheScheduler(
+            manager = this,
+            backend = backend,
+            dispatcher = ioDispatcher
+        )
+    }
+
+    fun isRemoteReadOnly(remote: String): Boolean = remote in readOnlyRemotes
 
     private fun folderKey(remote: String, folderPath: String): String =
         "$remote::${folderPath.trim().trim('/')}"
@@ -137,6 +149,7 @@ class FolderMediaCacheManager(
         folderEntries: List<FileEntry>,
         config: MediaCacheConfig,
         forceRetryReadOnly: Boolean = false,
+        preemptFlag: AtomicBoolean? = null,
         onManifestUpdated: (MediaCacheManifest) -> Unit = {},
         onProgress: (FolderCacheStatus) -> Unit = {}
     ): FolderCacheStatus {
@@ -172,6 +185,7 @@ class FolderMediaCacheManager(
                     folderPath = cleanPath,
                     folderEntries = folderEntries,
                     config = normalizedConfig,
+                    preemptFlag = preemptFlag,
                     onManifestUpdated = onManifestUpdated,
                     onProgress = onProgress
                 )
@@ -203,6 +217,7 @@ class FolderMediaCacheManager(
         folderPath: String,
         folderEntries: List<FileEntry>,
         config: MediaCacheConfig,
+        preemptFlag: AtomicBoolean?,
         onManifestUpdated: (MediaCacheManifest) -> Unit,
         onProgress: (FolderCacheStatus) -> Unit
     ): FolderCacheStatus {
@@ -308,6 +323,7 @@ class FolderMediaCacheManager(
         try {
             for (entry in diff.toProcess) {
                 currentCoroutineContext().ensureActive()
+                if (preemptFlag?.get() == true) break
 
                 onProgress(
                     buildStatusFromManifest(
@@ -352,16 +368,16 @@ class FolderMediaCacheManager(
 
                 processed++
 
-                // Save manifest incrementally every 3 files so partial work survives interruption.
+                // Save manifest incrementally every 3 files so partial work survives preemption/interruption.
                 if (dirtyManifest && processed % 3 == 0) {
                     persistManifest(remote, manifestPath, workingEntries)
                     dirtyManifest = false
                 }
 
-                if (remote in readOnlyRemotes) break
+                if (remote in readOnlyRemotes || preemptFlag?.get() == true) break
             }
         } finally {
-            // Always persist any completed entries even if cancelled mid-folder.
+            // Always persist any completed entries even if preempted or cancelled mid-folder.
             if (dirtyManifest) {
                 val finalManifest = MediaCacheManifest(
                     schemaVersion = MediaCacheManifest.CURRENT_SCHEMA_VERSION,
@@ -369,8 +385,10 @@ class FolderMediaCacheManager(
                     entries = workingEntries.toMap()
                 )
                 manifestsByFolder[key] = finalManifest
-                runCatching {
-                    backend.writeText(remote, manifestPath, json.encodeToString(finalManifest))
+                withContext(NonCancellable) {
+                    runCatching {
+                        backend.writeText(remote, manifestPath, json.encodeToString(finalManifest))
+                    }
                 }
             }
         }

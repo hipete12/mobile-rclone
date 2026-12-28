@@ -1,5 +1,6 @@
 package com.mobilerclone.ui
 
+import com.mobilerclone.cache.BackgroundCacheStatus
 import com.mobilerclone.cache.FolderCacheStatus
 import com.mobilerclone.cache.FolderMediaCacheManager
 import com.mobilerclone.cache.MediaCacheConfig
@@ -88,6 +89,7 @@ data class MainUiState(
     val isGridFullScreen: Boolean = false,
     val mediaCacheConfig: MediaCacheConfig = MediaCacheConfig(),
     val folderCacheStatus: FolderCacheStatus? = null,
+    val backgroundCacheStatus: BackgroundCacheStatus = BackgroundCacheStatus(),
     val currentFolderCacheManifest: MediaCacheManifest = MediaCacheManifest(),
     val selectedPaths: Set<String> = emptySet(),
     val clipboard: ClipboardState? = null,
@@ -170,7 +172,38 @@ class MainController(
     private val _events = MutableSharedFlow<UiEvent>(extraBufferCapacity = 16)
     val events: SharedFlow<UiEvent> = _events.asSharedFlow()
 
-    private var folderCacheJob: Job? = null
+    init {
+        mediaCacheManager?.backgroundScheduler?.let { scheduler ->
+            scheduler.updateConfig(initialMediaCacheConfig.normalized())
+            scope.launch {
+                scheduler.manifestUpdates.collect { (remote, path, manifest) ->
+                    _state.update { cur ->
+                        if (cur.currentRemote == remote && cur.currentPath == path) {
+                            cur.copy(currentFolderCacheManifest = manifest)
+                        } else {
+                            cur
+                        }
+                    }
+                }
+            }
+            scope.launch {
+                scheduler.folderStatusUpdates.collect { (remote, path, status) ->
+                    _state.update { cur ->
+                        if (cur.currentRemote == remote && cur.currentPath == path) {
+                            cur.copy(folderCacheStatus = status)
+                        } else {
+                            cur
+                        }
+                    }
+                }
+            }
+            scope.launch {
+                scheduler.backgroundStatus.collect { bgStatus ->
+                    _state.update { cur -> cur.copy(backgroundCacheStatus = bgStatus) }
+                }
+            }
+        }
+    }
 
     fun start() {
         scope.launch {
@@ -268,15 +301,15 @@ class MainController(
         val normalized = config.normalized()
         _state.update { it.copy(mediaCacheConfig = normalized) }
         onMediaCacheConfigChanged(normalized)
+        mediaCacheManager?.backgroundScheduler?.updateConfig(normalized)
         val s = _state.value
         if (normalized.enabled) {
             triggerFolderCacheSync(s.currentRemote, s.currentPath, s.entries, forceRetryReadOnly = true)
         } else {
-            folderCacheJob?.cancel()
-            folderCacheJob = null
             _state.update {
                 it.copy(
                     folderCacheStatus = null,
+                    backgroundCacheStatus = BackgroundCacheStatus(),
                     currentFolderCacheManifest = MediaCacheManifest()
                 )
             }
@@ -293,11 +326,11 @@ class MainController(
     }
 
     fun cancelCurrentFolderCacheSync() {
-        folderCacheJob?.cancel()
-        folderCacheJob = null
+        mediaCacheManager?.backgroundScheduler?.stopAll()
         _state.update { s ->
             s.copy(
                 folderCacheStatus = s.folderCacheStatus?.copy(isSyncing = false, currentFileName = ""),
+                backgroundCacheStatus = s.backgroundCacheStatus.copy(isRunning = false, activeFileName = ""),
                 statusMessage = "Stopped .img cache sync"
             )
         }
@@ -306,8 +339,7 @@ class MainController(
     fun clearCurrentFolderCache() {
         val manager = mediaCacheManager ?: return
         val s = _state.value
-        folderCacheJob?.cancel()
-        folderCacheJob = null
+        manager.backgroundScheduler.clearFolderState(s.currentRemote, s.currentPath)
         scope.launch {
             val removed = manager.clearFolderCache(s.currentRemote, s.currentPath)
             _state.update {
@@ -329,9 +361,6 @@ class MainController(
     ) {
         val manager = mediaCacheManager ?: return
         val cfg = _state.value.mediaCacheConfig
-        folderCacheJob?.cancel()
-        folderCacheJob = null
-
         if (!cfg.enabled || RcloneConfigHelper.isInsideMediaCachePath(path)) {
             _state.update {
                 it.copy(
@@ -341,34 +370,12 @@ class MainController(
             }
             return
         }
-
-        folderCacheJob = scope.launch {
-            manager.syncFolder(
-                remote = remote,
-                folderPath = path,
-                folderEntries = entries,
-                config = cfg,
-                forceRetryReadOnly = forceRetryReadOnly,
-                onManifestUpdated = { manifest ->
-                    _state.update { cur ->
-                        if (cur.currentRemote == remote && cur.currentPath == path) {
-                            cur.copy(currentFolderCacheManifest = manifest)
-                        } else {
-                            cur
-                        }
-                    }
-                },
-                onProgress = { status ->
-                    _state.update { cur ->
-                        if (cur.currentRemote == remote && cur.currentPath == path) {
-                            cur.copy(folderCacheStatus = status)
-                        } else {
-                            cur
-                        }
-                    }
-                }
-            )
-        }
+        manager.backgroundScheduler.openFolder(
+            remote = remote,
+            path = path,
+            entries = entries,
+            forceRetryReadOnly = forceRetryReadOnly
+        )
     }
 
     fun refreshRemotes() {
@@ -419,8 +426,6 @@ class MainController(
         path: String,
         skipAutoCacheSync: Boolean = false
     ) {
-        folderCacheJob?.cancel()
-        folderCacheJob = null
         _state.update {
             it.copy(
                 isLoadingFiles = true,

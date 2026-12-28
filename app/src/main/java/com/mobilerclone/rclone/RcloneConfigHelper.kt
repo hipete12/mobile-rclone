@@ -137,6 +137,24 @@ object RcloneConfigHelper {
         return clean.split('/').any { it == MEDIA_CACHE_DIR_NAME }
     }
 
+    const val MAX_BG_CRAWL_DEPTH = 6
+
+    private val ignoredBgDirs = setOf(
+        "android",
+        "node_modules",
+        "\$recycle.bin",
+        "system volume information",
+        "lost+found",
+        "__pycache__"
+    )
+
+    fun shouldBackgroundCrawlDir(entry: FileEntry, depth: Int): Boolean {
+        if (!entry.isDir || depth > MAX_BG_CRAWL_DEPTH) return false
+        val name = entry.name.trim()
+        if (name.isEmpty() || name.startsWith('.') || isInsideMediaCachePath(entry.path)) return false
+        return name.lowercase() !in ignoredBgDirs
+    }
+
     fun mediaCacheDirPath(folderPath: String): String =
         joinPath(folderPath, MEDIA_CACHE_DIR_NAME)
 

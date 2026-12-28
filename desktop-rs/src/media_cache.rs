@@ -2,21 +2,23 @@ use crate::backend::RcloneBackend;
 use crate::helpers::{
     cache_key_file_name, is_cacheable_media_entry, is_hidden_media_cache_folder, is_image_entry,
     is_inside_media_cache_path, is_video_entry, join_path, media_cache_dir_path,
-    MEDIA_CACHE_MANIFEST_NAME,
+    should_background_crawl_dir, MEDIA_CACHE_MANIFEST_NAME,
 };
 use crate::models::{
-    CachedMediaEntry, FileEntry, FolderCacheStatus, ImageCompressionAlgorithm, MediaCacheConfig,
-    MediaCacheManifest, MediaKind, VideoCompressionAlgorithm,
+    BackgroundCacheStatus, CachedMediaEntry, FileEntry, FolderCacheStatus,
+    ImageCompressionAlgorithm, MediaCacheConfig, MediaCacheManifest, MediaKind,
+    VideoCompressionAlgorithm,
 };
 use crate::thumbnail_cache::resolve_safe_local_file;
 use async_trait::async_trait;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::runtime::Handle;
+use tokio::sync::{Mutex as AsyncMutex, Notify};
 use uuid::Uuid;
 
 #[derive(Debug, Clone)]
@@ -423,6 +425,17 @@ impl FolderMediaCacheManager {
 
     fn folder_key(remote: &str, folder_path: &str) -> String {
         format!("{}::{}", remote, folder_path.trim().trim_matches('/'))
+    }
+
+    pub fn backend(&self) -> Arc<dyn RcloneBackend> {
+        Arc::clone(&self.backend)
+    }
+
+    pub fn is_remote_read_only(&self, remote: &str) -> bool {
+        self.read_only_remotes
+            .lock()
+            .map(|ro| ro.contains(remote))
+            .unwrap_or(false)
     }
 
     pub fn get_cached_entry(
@@ -1186,4 +1199,523 @@ fn build_status(
 
 fn now_millis() -> i64 {
     chrono::Utc::now().timestamp_millis()
+}
+
+#[derive(Debug, Clone)]
+struct ForegroundCacheRequest {
+    remote: String,
+    path: String,
+    entries: Vec<FileEntry>,
+    force_retry_ro: bool,
+}
+
+#[derive(Debug, Clone)]
+struct BgCrawlTask {
+    remote: String,
+    path: String,
+    depth: usize,
+}
+
+struct SchedulerState {
+    config: MediaCacheConfig,
+    fg_pending: Option<ForegroundCacheRequest>,
+    fg_active: Option<(String, String, Arc<AtomicBool>)>,
+    current_open_key: Option<String>,
+    bg_queue: VecDeque<BgCrawlTask>,
+    bg_queued_keys: HashSet<String>,
+    completed_keys: HashSet<String>,
+    bg_preempt: Arc<AtomicBool>,
+    stopped: bool,
+    worker_started: bool,
+    shutdown: bool,
+    completed_folders: usize,
+}
+
+pub type ManifestCallback = Arc<dyn Fn(String, String, MediaCacheManifest) + Send + Sync>;
+pub type FolderStatusCallback = Arc<dyn Fn(String, String, FolderCacheStatus) + Send + Sync>;
+pub type BackgroundStatusCallback = Arc<dyn Fn(BackgroundCacheStatus) + Send + Sync>;
+
+/// Two-tier priority `.img` cache scheduler that stays active while the application is open:
+/// - **High priority:** the currently open folder (`open_folder`), immediately preempting any
+///   background folder sync without losing already-saved `.manifest.json` progress.
+/// - **Low priority:** unfinished visited folders and subdirectories discovered under visited
+///   directories, automatically resuming whenever the open folder is caught up.
+pub struct PriorityMediaCacheScheduler {
+    manager: Arc<FolderMediaCacheManager>,
+    rt: Handle,
+    state: Arc<Mutex<SchedulerState>>,
+    notify: Arc<Notify>,
+    on_manifest: ManifestCallback,
+    on_folder_status: FolderStatusCallback,
+    on_bg_status: BackgroundStatusCallback,
+}
+
+impl PriorityMediaCacheScheduler {
+    pub fn new(
+        manager: Arc<FolderMediaCacheManager>,
+        rt: Handle,
+        initial_config: MediaCacheConfig,
+        on_manifest: ManifestCallback,
+        on_folder_status: FolderStatusCallback,
+        on_bg_status: BackgroundStatusCallback,
+    ) -> Self {
+        Self {
+            manager,
+            rt,
+            state: Arc::new(Mutex::new(SchedulerState {
+                config: initial_config.normalized(),
+                fg_pending: None,
+                fg_active: None,
+                current_open_key: None,
+                bg_queue: VecDeque::new(),
+                bg_queued_keys: HashSet::new(),
+                completed_keys: HashSet::new(),
+                bg_preempt: Arc::new(AtomicBool::new(false)),
+                stopped: false,
+                worker_started: false,
+                shutdown: false,
+                completed_folders: 0,
+            })),
+            notify: Arc::new(Notify::new()),
+            on_manifest,
+            on_folder_status,
+            on_bg_status,
+        }
+    }
+
+    fn key(remote: &str, path: &str) -> String {
+        format!("{}::{}", remote, path.trim().trim_matches('/'))
+    }
+
+    fn emit_idle(&self, completed_folders: usize, queued_folders: usize) {
+        (self.on_bg_status)(BackgroundCacheStatus {
+            is_running: false,
+            active_remote: String::new(),
+            active_path: String::new(),
+            active_file_name: String::new(),
+            queued_folders,
+            completed_folders,
+        });
+    }
+
+    fn ensure_worker_started(&self) {
+        let mut st = self.state.lock().unwrap();
+        if st.worker_started || st.shutdown {
+            return;
+        }
+        st.worker_started = true;
+        drop(st);
+
+        let manager = Arc::clone(&self.manager);
+        let state = Arc::clone(&self.state);
+        let notify = Arc::clone(&self.notify);
+        let on_manifest = Arc::clone(&self.on_manifest);
+        let on_folder_status = Arc::clone(&self.on_folder_status);
+        let on_bg_status = Arc::clone(&self.on_bg_status);
+
+        self.rt.spawn(async move {
+            Self::worker_loop(
+                manager,
+                state,
+                notify,
+                on_manifest,
+                on_folder_status,
+                on_bg_status,
+            )
+            .await;
+        });
+    }
+
+    pub fn update_config(&self, config: MediaCacheConfig) {
+        let cfg = config.normalized();
+        let (should_start, completed, queued) = {
+            let mut st = self.state.lock().unwrap();
+            let prev_fingerprints = (
+                st.config.image_settings_fingerprint(),
+                st.config.video_settings_fingerprint(),
+            );
+            let next_fingerprints = (
+                cfg.image_settings_fingerprint(),
+                cfg.video_settings_fingerprint(),
+            );
+            st.config = cfg.clone();
+
+            if !cfg.enabled {
+                st.stopped = true;
+                st.fg_pending = None;
+                if let Some((_, _, cancel)) = &st.fg_active {
+                    cancel.store(true, Ordering::Relaxed);
+                }
+                st.bg_preempt.store(true, Ordering::Relaxed);
+                st.bg_queue.clear();
+                st.bg_queued_keys.clear();
+                st.completed_keys.clear();
+                (false, st.completed_folders, 0)
+            } else {
+                st.stopped = false;
+                if prev_fingerprints != next_fingerprints {
+                    // Settings changed -> re-evaluate previously completed folders under new compression settings
+                    st.completed_keys.clear();
+                }
+                if !cfg.background_crawl_enabled {
+                    st.bg_preempt.store(true, Ordering::Relaxed);
+                    st.bg_queue.clear();
+                    st.bg_queued_keys.clear();
+                }
+                (true, st.completed_folders, st.bg_queue.len())
+            }
+        };
+
+        if !should_start {
+            self.emit_idle(completed, queued);
+        } else {
+            self.ensure_worker_started();
+            self.notify.notify_one();
+        }
+    }
+
+    pub fn open_folder(
+        &self,
+        remote: &str,
+        path: &str,
+        entries: &[FileEntry],
+        force_retry_ro: bool,
+    ) {
+        let clean_path = path.trim().trim_matches('/').to_string();
+        if is_inside_media_cache_path(&clean_path) {
+            return;
+        }
+        let open_key = Self::key(remote, &clean_path);
+
+        let should_wake = {
+            let mut st = self.state.lock().unwrap();
+            if !st.config.enabled {
+                return;
+            }
+            st.stopped = false;
+            st.current_open_key = Some(open_key.clone());
+            // Revisit/refresh should re-check this folder even if completed earlier in session.
+            st.completed_keys.remove(&open_key);
+
+            // If another folder was actively syncing in foreground, abort it cleanly and push it
+            // to the front of the background queue so the newly opened folder takes priority first.
+            if let Some((prev_r, prev_p, prev_cancel)) = st.fg_active.clone() {
+                let prev_key = Self::key(&prev_r, &prev_p);
+                if prev_key != open_key {
+                    prev_cancel.store(true, Ordering::Relaxed);
+                    if st.config.background_crawl_enabled && st.bg_queued_keys.insert(prev_key.clone()) {
+                        st.bg_queue.push_front(BgCrawlTask {
+                            remote: prev_r,
+                            path: prev_p,
+                            depth: 0,
+                        });
+                    }
+                } else {
+                    // Same folder updated (e.g. Force Retry / new files uploaded): cancel stale pass cleanly
+                    prev_cancel.store(true, Ordering::Relaxed);
+                }
+            }
+
+            // Preempt any active background crawl folder immediately between files.
+            st.bg_preempt.store(true, Ordering::Relaxed);
+
+            // Queue crawlable child directories for background discovery once foreground completes.
+            if st.config.background_crawl_enabled {
+                Self::enqueue_child_dirs_locked(&mut st, remote, entries, 1);
+            }
+
+            st.fg_pending = Some(ForegroundCacheRequest {
+                remote: remote.to_string(),
+                path: clean_path,
+                entries: entries.to_vec(),
+                force_retry_ro,
+            });
+            true
+        };
+
+        if should_wake {
+            self.ensure_worker_started();
+            self.notify.notify_one();
+        }
+    }
+
+    pub fn stop_all(&self) {
+        let completed = {
+            let mut st = self.state.lock().unwrap();
+            st.stopped = true;
+            st.fg_pending = None;
+            if let Some((_, _, cancel)) = &st.fg_active {
+                cancel.store(true, Ordering::Relaxed);
+            }
+            st.bg_preempt.store(true, Ordering::Relaxed);
+            st.bg_queue.clear();
+            st.bg_queued_keys.clear();
+            st.completed_folders
+        };
+        self.emit_idle(completed, 0);
+        self.notify.notify_one();
+    }
+
+    pub fn clear_folder_state(&self, remote: &str, path: &str) {
+        let target_key = Self::key(remote, path);
+        let mut st = self.state.lock().unwrap();
+        if st
+            .fg_pending
+            .as_ref()
+            .is_some_and(|r| Self::key(&r.remote, &r.path) == target_key)
+        {
+            st.fg_pending = None;
+        }
+        if let Some((r, p, cancel)) = &st.fg_active {
+            if Self::key(r, p) == target_key {
+                cancel.store(true, Ordering::Relaxed);
+            }
+        }
+        st.bg_queue.retain(|t| Self::key(&t.remote, &t.path) != target_key);
+        st.bg_queued_keys.remove(&target_key);
+        st.completed_keys.remove(&target_key);
+    }
+
+    fn enqueue_child_dirs_locked(
+        st: &mut SchedulerState,
+        remote: &str,
+        entries: &[FileEntry],
+        depth: usize,
+    ) {
+        let mut dirs: Vec<&FileEntry> = entries
+            .iter()
+            .filter(|e| should_background_crawl_dir(e, depth))
+            .collect();
+        dirs.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
+
+        for dir in dirs {
+            let k = Self::key(remote, &dir.path);
+            if st.current_open_key.as_deref() == Some(k.as_str()) {
+                continue;
+            }
+            if st.completed_keys.contains(&k) || !st.bg_queued_keys.insert(k) {
+                continue;
+            }
+            st.bg_queue.push_back(BgCrawlTask {
+                remote: remote.to_string(),
+                path: dir.path.clone(),
+                depth,
+            });
+        }
+    }
+
+    async fn worker_loop(
+        manager: Arc<FolderMediaCacheManager>,
+        state: Arc<Mutex<SchedulerState>>,
+        notify: Arc<Notify>,
+        on_manifest: ManifestCallback,
+        on_folder_status: FolderStatusCallback,
+        on_bg_status: BackgroundStatusCallback,
+    ) {
+        loop {
+            let next_action = {
+                let notified = notify.notified();
+                let mut st = state.lock().unwrap();
+                if st.shutdown {
+                    return;
+                }
+                if !st.config.enabled || st.stopped {
+                    Err(notified)
+                } else if let Some(fg) = st.fg_pending.take() {
+                    let cancel = Arc::new(AtomicBool::new(false));
+                    st.fg_active = Some((fg.remote.clone(), fg.path.clone(), Arc::clone(&cancel)));
+                    Ok(LoopWork::Foreground(fg, cancel, st.config.clone()))
+                } else if st.config.background_crawl_enabled {
+                    let mut chosen: Option<BgCrawlTask> = None;
+                    while let Some(cand) = st.bg_queue.pop_front() {
+                        let k = Self::key(&cand.remote, &cand.path);
+                        st.bg_queued_keys.remove(&k);
+                        if st.completed_keys.contains(&k) || manager.is_remote_read_only(&cand.remote) {
+                            continue;
+                        }
+                        chosen = Some(cand);
+                        break;
+                    }
+                    if let Some(bg) = chosen {
+                        st.bg_preempt.store(false, Ordering::Relaxed);
+                        Ok(LoopWork::Background(
+                            bg,
+                            Arc::clone(&st.bg_preempt),
+                            st.config.clone(),
+                            st.bg_queue.len(),
+                            st.completed_folders,
+                        ))
+                    } else {
+                        Err(notified)
+                    }
+                } else {
+                    Err(notified)
+                }
+            };
+
+            match next_action {
+                Err(notified) => {
+                    let (completed, queued) = {
+                        let st = state.lock().unwrap();
+                        (st.completed_folders, st.bg_queue.len())
+                    };
+                    (on_bg_status)(BackgroundCacheStatus {
+                        is_running: false,
+                        active_remote: String::new(),
+                        active_path: String::new(),
+                        active_file_name: String::new(),
+                        queued_folders: queued,
+                        completed_folders: completed,
+                    });
+                    notified.await;
+                }
+                Ok(LoopWork::Foreground(fg, cancel, cfg)) => {
+                    let fg_r = fg.remote.clone();
+                    let fg_p = fg.path.clone();
+                    let fg_key = Self::key(&fg_r, &fg_p);
+
+                    let m_cb = Arc::clone(&on_manifest);
+                    let r_m = fg_r.clone();
+                    let p_m = fg_p.clone();
+                    let s_cb = Arc::clone(&on_folder_status);
+                    let r_s = fg_r.clone();
+                    let p_s = fg_p.clone();
+
+                    let status = manager
+                        .sync_folder(
+                            &fg_r,
+                            &fg_p,
+                            &fg.entries,
+                            &cfg,
+                            fg.force_retry_ro,
+                            Arc::clone(&cancel),
+                            move |manifest| (m_cb)(r_m.clone(), p_m.clone(), manifest),
+                            move |folder_status| (s_cb)(r_s.clone(), p_s.clone(), folder_status),
+                        )
+                        .await;
+
+                    let was_canceled = cancel.load(Ordering::Relaxed);
+                    let mut st = state.lock().unwrap();
+                    if st
+                        .fg_active
+                        .as_ref()
+                        .is_some_and(|(_, _, c)| Arc::ptr_eq(c, &cancel))
+                    {
+                        st.fg_active = None;
+                    }
+                    if !was_canceled && !status.read_only_skipped && !st.stopped {
+                        st.completed_keys.insert(fg_key);
+                    }
+                }
+                Ok(LoopWork::Background(bg, preempt, cfg, queued_remaining, completed_so_far)) => {
+                    let bg_r = bg.remote.clone();
+                    let bg_p = bg.path.clone();
+                    let bg_key = Self::key(&bg_r, &bg_p);
+
+                    (on_bg_status)(BackgroundCacheStatus {
+                        is_running: true,
+                        active_remote: bg_r.clone(),
+                        active_path: bg_p.clone(),
+                        active_file_name: String::new(),
+                        queued_folders: queued_remaining,
+                        completed_folders: completed_so_far,
+                    });
+
+                    let entries_res = manager.backend().list(&bg_r, &bg_p).await;
+                    if preempt.load(Ordering::Relaxed) {
+                        let mut st = state.lock().unwrap();
+                        if st.config.enabled && st.config.background_crawl_enabled && !st.stopped {
+                            if st.bg_queued_keys.insert(bg_key) {
+                                st.bg_queue.push_front(bg);
+                            }
+                        }
+                        continue;
+                    }
+
+                    let Ok(entries) = entries_res else {
+                        continue;
+                    };
+
+                    let updated_queue_len = {
+                        let mut st = state.lock().unwrap();
+                        if st.config.background_crawl_enabled && !st.stopped {
+                            Self::enqueue_child_dirs_locked(&mut st, &bg_r, &entries, bg.depth + 1);
+                        }
+                        st.bg_queue.len()
+                    };
+
+                    let m_cb = Arc::clone(&on_manifest);
+                    let r_m = bg_r.clone();
+                    let p_m = bg_p.clone();
+                    let s_cb = Arc::clone(&on_folder_status);
+                    let r_s = bg_r.clone();
+                    let p_s = bg_p.clone();
+                    let b_cb = Arc::clone(&on_bg_status);
+                    let bg_r_prog = bg_r.clone();
+                    let bg_p_prog = bg_p.clone();
+                    let state_for_prog = Arc::clone(&state);
+
+                    let status = manager
+                        .sync_folder(
+                            &bg_r,
+                            &bg_p,
+                            &entries,
+                            &cfg,
+                            false,
+                            Arc::clone(&preempt),
+                            move |manifest| (m_cb)(r_m.clone(), p_m.clone(), manifest),
+                            move |folder_status| {
+                                (s_cb)(r_s.clone(), p_s.clone(), folder_status.clone());
+                                let (q_len, done_cnt) = state_for_prog
+                                    .lock()
+                                    .map(|s| (s.bg_queue.len(), s.completed_folders))
+                                    .unwrap_or((updated_queue_len, completed_so_far));
+                                (b_cb)(BackgroundCacheStatus {
+                                    is_running: folder_status.is_syncing,
+                                    active_remote: bg_r_prog.clone(),
+                                    active_path: bg_p_prog.clone(),
+                                    active_file_name: folder_status.current_file_name,
+                                    queued_folders: q_len,
+                                    completed_folders: done_cnt,
+                                });
+                            },
+                        )
+                        .await;
+
+                    let was_preempted = preempt.load(Ordering::Relaxed);
+                    let mut st = state.lock().unwrap();
+                    if was_preempted {
+                        // Interrupted because user opened a directory: re-queue at front so it resumes right after!
+                        if st.config.enabled && st.config.background_crawl_enabled && !st.stopped {
+                            if st.bg_queued_keys.insert(bg_key) {
+                                st.bg_queue.push_front(bg);
+                            }
+                        }
+                    } else if !status.read_only_skipped && !st.stopped {
+                        st.completed_keys.insert(bg_key);
+                        st.completed_folders += 1;
+                    }
+                }
+            }
+        }
+    }
+}
+
+enum LoopWork {
+    Foreground(ForegroundCacheRequest, Arc<AtomicBool>, MediaCacheConfig),
+    Background(BgCrawlTask, Arc<AtomicBool>, MediaCacheConfig, usize, usize),
+}
+
+impl Drop for PriorityMediaCacheScheduler {
+    fn drop(&mut self) {
+        if let Ok(mut st) = self.state.lock() {
+            st.shutdown = true;
+            st.fg_pending = None;
+            if let Some((_, _, cancel)) = &st.fg_active {
+                cancel.store(true, Ordering::Relaxed);
+            }
+            st.bg_preempt.store(true, Ordering::Relaxed);
+        }
+        self.notify.notify_one();
+    }
 }

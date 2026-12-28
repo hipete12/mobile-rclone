@@ -517,6 +517,8 @@ pub struct MediaCacheConfig {
     pub max_video_source_size_mb: u32,
     pub prefer_cached_when_opening: bool,
     pub show_hidden_cache_folders: bool,
+    #[serde(default = "default_true")]
+    pub background_crawl_enabled: bool,
 }
 
 impl Default for MediaCacheConfig {
@@ -532,6 +534,7 @@ impl Default for MediaCacheConfig {
             max_video_source_size_mb: Self::DEFAULT_MAX_VIDEO_SOURCE_MB,
             prefer_cached_when_opening: false,
             show_hidden_cache_folders: false,
+            background_crawl_enabled: true,
         }
     }
 }
@@ -561,6 +564,7 @@ impl MediaCacheConfig {
             max_video_source_size_mb: self.max_video_source_size_mb.min(2048),
             prefer_cached_when_opening: self.prefer_cached_when_opening,
             show_hidden_cache_folders: self.show_hidden_cache_folders,
+            background_crawl_enabled: self.background_crawl_enabled,
         }
     }
 
@@ -725,6 +729,16 @@ impl FolderCacheStatus {
     pub fn saved_bytes(&self) -> i64 {
         (self.total_original_bytes - self.total_cached_bytes).max(0)
     }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BackgroundCacheStatus {
+    pub is_running: bool,
+    pub active_remote: String,
+    pub active_path: String,
+    pub active_file_name: String,
+    pub queued_folders: usize,
+    pub completed_folders: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
