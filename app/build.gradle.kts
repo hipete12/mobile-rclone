@@ -13,15 +13,43 @@ android {
         applicationId = "com.mobilerclone"
         minSdk = 26
         targetSdk = 35
-        versionCode = 11
-        versionName = "0.2.2"
+        versionCode = 12
+        versionName = "0.2.3"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+    }
+
+    val keystoreFilePath = System.getenv("ANDROID_KEYSTORE_FILE")
+        ?: findProperty("android.signing.keystoreFile")?.toString()
+    val keystorePassword = System.getenv("ANDROID_KEYSTORE_PASSWORD")
+        ?: findProperty("android.signing.keystorePassword")?.toString()
+    val releaseKeyAlias = System.getenv("ANDROID_KEY_ALIAS")
+        ?: findProperty("android.signing.keyAlias")?.toString()
+    val releaseKeyPassword = System.getenv("ANDROID_KEY_PASSWORD")
+        ?: findProperty("android.signing.keyPassword")?.toString()
+    val hasReleaseSigning = !keystoreFilePath.isNullOrBlank() &&
+        !keystorePassword.isNullOrBlank() &&
+        !releaseKeyAlias.isNullOrBlank() &&
+        !releaseKeyPassword.isNullOrBlank() &&
+        file(keystoreFilePath).exists()
+
+    signingConfigs {
+        if (hasReleaseSigning) {
+            create("release") {
+                storeFile = file(keystoreFilePath!!)
+                storePassword = keystorePassword
+                keyAlias = releaseKeyAlias
+                keyPassword = releaseKeyPassword
+            }
+        }
     }
 
     buildTypes {
         release {
             isMinifyEnabled = false
+            if (hasReleaseSigning) {
+                signingConfig = signingConfigs.getByName("release")
+            }
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"

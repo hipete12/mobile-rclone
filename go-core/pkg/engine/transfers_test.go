@@ -96,4 +96,20 @@ func TestTrackedUploadDownloadAndCopyReportProgressAndSpeed(t *testing.T) {
 	if dlJob.Status != TransferCompleted || dlJob.Transferred != int64(len(payload)) || dlJob.SpeedBytesPerSec <= 0 {
 		t.Fatalf("invalid download job metrics: %+v", dlJob)
 	}
+
+	// 5. Hidden child tracked upload -> GetTransfer(customID) works, ListTransfers() stays clean.
+	hiddenID := "batch-test-item-1"
+	if err := eng.UploadFromLocalFileTrackedWithOptions(ctx, srcFile, "local", "uploaded_hidden.bin", true, hiddenID, true); err != nil {
+		t.Fatalf("UploadFromLocalFileTrackedWithOptions: %v", err)
+	}
+	hiddenJob, ok := eng.GetTransfer(hiddenID)
+	if !ok {
+		t.Fatalf("expected hidden job %q via GetTransfer", hiddenID)
+	}
+	if hiddenJob.Status != TransferCompleted || hiddenJob.Transferred != int64(len(payload)) {
+		t.Fatalf("unexpected hidden job state: %+v", hiddenJob)
+	}
+	if got := len(eng.ListTransfers()); got != 3 {
+		t.Fatalf("expected ListTransfers to remain 3 (excluding hidden child), got %d", got)
+	}
 }

@@ -838,6 +838,18 @@ func (e *Engine) UploadFromLocalFile(ctx context.Context, localPath, remote, rel
 // UploadFromLocalFileTracked uploads a local file to a remote path and optionally registers a live
 // "upload" job in TransferManager reporting real-time bytes, speed, and cancellation.
 func (e *Engine) UploadFromLocalFileTracked(ctx context.Context, localPath, remote, relPath string, trackTransfer bool) error {
+	return e.UploadFromLocalFileTrackedWithOptions(ctx, localPath, remote, relPath, trackTransfer, "", false)
+}
+
+// UploadFromLocalFileTrackedWithOptions uploads a local file with optional caller-supplied transferID
+// and optional hidden-from-list flag (for batch upload items polled by GetTransfer without flooding ListTransfers).
+func (e *Engine) UploadFromLocalFileTrackedWithOptions(
+	ctx context.Context,
+	localPath, remote, relPath string,
+	trackTransfer bool,
+	transferID string,
+	hiddenFromList bool,
+) error {
 	f, err := e.getFs(ctx, remote)
 	if err != nil {
 		return err
@@ -861,7 +873,7 @@ func (e *Engine) UploadFromLocalFileTracked(ctx context.Context, localPath, remo
 	workCtx := ctx
 	totalBytes := st.Size()
 	if trackTransfer {
-		workCtx, mj = e.transfers.registerTrackedJob(
+		workCtx, mj = e.transfers.registerTrackedJobWithOptions(
 			ctx,
 			"upload",
 			"local",
@@ -870,6 +882,8 @@ func (e *Engine) UploadFromLocalFileTracked(ctx context.Context, localPath, remo
 			clean,
 			totalBytes,
 			false,
+			transferID,
+			hiddenFromList,
 		)
 	}
 

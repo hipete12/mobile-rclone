@@ -34,6 +34,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import com.mobilerclone.upload.UploadBatchStatus
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.InsertDriveFile
 import androidx.compose.material.icons.automirrored.filled.NoteAdd
@@ -758,6 +759,83 @@ fun ExplorerScreen(
                                 ) {
                                     Icon(Icons.Default.Stop, contentDescription = "Stop background caching", modifier = Modifier.size(14.dp))
                                 }
+                            }
+                        }
+                    }
+
+                    val activeOrResumableBatch = state.uploadBatches.firstOrNull { it.isActive || it.canResume }
+                    if (activeOrResumableBatch != null) {
+                        Surface(
+                            color = if (activeOrResumableBatch.canResume) {
+                                MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.75f)
+                            } else {
+                                MaterialTheme.colorScheme.surfaceContainerHigh
+                            },
+                            shape = RoundedCornerShape(8.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 10.dp, vertical = 2.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 8.dp, vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                if (activeOrResumableBatch.isActive) {
+                                    CircularProgressIndicator(
+                                        strokeWidth = 2.dp,
+                                        modifier = Modifier.size(14.dp)
+                                    )
+                                    Spacer(Modifier.width(6.dp))
+                                }
+                                val msg = when (activeOrResumableBatch.status) {
+                                    UploadBatchStatus.PREPARING ->
+                                        if (activeOrResumableBatch.totalFiles > 0) {
+                                            "Preparing ${activeOrResumableBatch.title} (${activeOrResumableBatch.stagedFiles}/${activeOrResumableBatch.totalFiles})…"
+                                        } else {
+                                            "Preparing ${activeOrResumableBatch.title}…"
+                                        }
+                                    UploadBatchStatus.PAUSED,
+                                    UploadBatchStatus.INTERRUPTED,
+                                    UploadBatchStatus.FAILED ->
+                                        "Upload paused: ${activeOrResumableBatch.completedFiles}/${activeOrResumableBatch.totalFiles} files"
+                                    else -> {
+                                        val suffix = if (activeOrResumableBatch.activeFileName.isNotBlank()) {
+                                            " • ${activeOrResumableBatch.activeFileName}"
+                                        } else ""
+                                        "Uploading ${activeOrResumableBatch.title} (${activeOrResumableBatch.completedFiles}/${activeOrResumableBatch.totalFiles})$suffix"
+                                    }
+                                }
+                                Text(
+                                    text = msg,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                if (activeOrResumableBatch.canResume) {
+                                    Text(
+                                        text = "Resume",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.primary,
+                                        fontWeight = FontWeight.Medium,
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(4.dp))
+                                            .clickable { controller.resumeUploadBatch(activeOrResumableBatch.id) }
+                                            .padding(horizontal = 6.dp, vertical = 2.dp)
+                                    )
+                                }
+                                Text(
+                                    text = "Transfers",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.primary,
+                                    fontWeight = FontWeight.Medium,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(4.dp))
+                                        .clickable { controller.selectTab(AppTab.TRANSFERS) }
+                                        .padding(horizontal = 6.dp, vertical = 2.dp)
+                                )
                             }
                         }
                     }

@@ -48,20 +48,31 @@ jobs:
       - name: Run Android Kotlin unit tests
         run: ./gradlew testDebugUnitTest
 
-      - name: Build Debug APK
-        run: ./gradlew assembleDebug
-
-      - name: Stage APK artifact
+      - name: Build & Stage APK
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           mkdir -p dist-apk
           TAG="${GITHUB_REF_NAME:-dev}"
           TAG="${TAG//\//-}"
-          cp app/build/outputs/apk/debug/app-debug.apk "dist-apk/mobile-rclone-${TAG}-universal-debug.apk"
+          if [ -n "${ANDROID_KEYSTORE_BASE64}" ] && [ -n "${ANDROID_KEYSTORE_PASSWORD}" ] && [ -n "${ANDROID_KEY_ALIAS}" ] && [ -n "${ANDROID_KEY_PASSWORD}" ]; then
+            echo "${ANDROID_KEYSTORE_BASE64}" | base64 -d > /tmp/mobile-rclone-release.jks
+            trap 'rm -f /tmp/mobile-rclone-release.jks' EXIT
+            export ANDROID_KEYSTORE_FILE=/tmp/mobile-rclone-release.jks
+            ./gradlew assembleRelease
+            cp app/build/outputs/apk/release/app-release.apk "dist-apk/mobile-rclone-${TAG}-universal.apk"
+          else
+            ./gradlew assembleDebug
+            cp app/build/outputs/apk/debug/app-debug.apk "dist-apk/mobile-rclone-${TAG}-universal-debug.apk"
+          fi
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: mobile-rclone-debug-apk
+          name: mobile-rclone-apk
           path: dist-apk/*.apk
           if-no-files-found: error
 
@@ -175,7 +186,7 @@ jobs:
       - name: Download Android APK
         uses: actions/download-artifact@v4
         with:
-          name: mobile-rclone-debug-apk
+          name: mobile-rclone-apk
           path: release-assets
 
       - name: Download Linux AppImage
@@ -196,7 +207,7 @@ jobs:
         run: |
           TAG="${GITHUB_REF_NAME}"
           mkdir -p upload-assets
-          cp release-assets/*.apk "upload-assets/mobile-rclone-${TAG}-universal-debug.apk"
+          cp release-assets/*.apk upload-assets/
           cp release-assets/mobile-rclone-x86_64.AppImage "upload-assets/mobile-rclone-${TAG}-x86_64.AppImage"
           cp release-assets/mobile-rclone-desktop-setup-x64.exe "upload-assets/mobile-rclone-${TAG}-windows-x64-setup.exe"
           (cd upload-assets && sha256sum * > SHA256SUMS.txt)
