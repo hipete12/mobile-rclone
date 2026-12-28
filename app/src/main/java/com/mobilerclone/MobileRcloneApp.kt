@@ -2,6 +2,8 @@ package com.mobilerclone
 
 import android.app.Application
 import android.os.Environment
+import com.mobilerclone.cache.AndroidMediaCompressor
+import com.mobilerclone.cache.FolderMediaCacheManager
 import com.mobilerclone.rclone.NativeRcloneBackend
 import com.mobilerclone.rclone.RcloneBackend
 import com.mobilerclone.rclone.SecuritySummary
@@ -18,6 +20,14 @@ class MobileRcloneApp : Application() {
         ImageThumbnailCache(
             backend = backend,
             cacheRootDir = cacheDir,
+            localStorageRoot = runCatching { Environment.getExternalStorageDirectory() }.getOrNull()
+        )
+    }
+    val mediaCacheManager: FolderMediaCacheManager by lazy {
+        FolderMediaCacheManager(
+            backend = backend,
+            compressor = AndroidMediaCompressor(this),
+            workRootDir = cacheDir,
             localStorageRoot = runCatching { Environment.getExternalStorageDirectory() }.getOrNull()
         )
     }

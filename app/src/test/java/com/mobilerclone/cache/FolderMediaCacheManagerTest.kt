@@ -1,0 +1,377 @@
+package com.mobilerclone.cache
+
+import com.mobilerclone.rclone.FileEntry
+import com.mobilerclone.rclone.RcloneBackend
+import com.mobilerclone.rclone.RcloneConfigHelper
+import com.mobilerclone.rclone.RcloneException
+import com.mobilerclone.rclone.StreamRegistration
+import com.mobilerclone.ui.FakeRcloneBackend
+import com.mobilerclone.ui.ThumbnailCacheCore
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.runBlocking
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.File
+import java.nio.file.Files
+import java.util.concurrent.atomic.AtomicInteger
+
+class FolderMediaCacheManagerTest {
+
+    private class MockMediaBackend(
+        private val delegate: FakeRcloneBackend = FakeRcloneBackend(),
+        var readOnlyRemote: String? = null
+    ) : RcloneBackend by delegate {
+        val files get() = delegate.files
+        val modTimes = linkedMapOf<String, Long>()
+        val downloadCalls = mutableListOf<String>()
+        val uploadCalls = mutableListOf<String>()
+        val streamRegistered = mutableListOf<String>()
+        val streamRevoked = mutableListOf<String>()
+
+        fun putFile(remote: String, path: String, bytes: ByteArray, modTimeMillis: Long = 1_700_000_000_000L) {
+            delegate.files.getOrPut(remote) { linkedMapOf() }[path.trim('/')] = bytes
+            modTimes["$remote::${path.trim('/')}"] = modTimeMillis
+        }
+
+        fun putDir(remote: String, path: String) {
+            delegate.files.getOrPut(remote) { linkedMapOf() }[path.trim('/')] = null
+        }
+
+        override suspend fun list(remote: String, path: String): List<FileEntry> {
+            val map = delegate.files[remote] ?: throw RcloneException("remote $remote not found")
+            val clean = path.trim('/')
+            return map.entries.mapNotNull { (p, data) ->
+                val parent = RcloneConfigHelper.parentPath(p)
+                if (parent != clean) return@mapNotNull null
+                val name = p.substringAfterLast('/')
+                val isDir = data == null
+                FileEntry(
+                    name = name,
+                    path = p,
+                    size = data?.size?.toLong() ?: 0L,
+                    mimeType = when {
+                        isDir -> "inode/directory"
+                        name.endsWith(".mp4") -> "video/mp4"
+                        name.endsWith(".jpg") || name.endsWith(".jpeg") -> "image/jpeg"
+                        name.endsWith(".png") -> "image/png"
+                        name.endsWith(".webp") -> "image/webp"
+                        name.endsWith(".txt") -> "text/plain"
+                        else -> "application/octet-stream"
+                    },
+                    modTimeMillis = modTimes["$remote::$p"] ?: 1_700_000_000_000L,
+                    isDir = isDir
+                )
+            }
+        }
+
+        override suspend fun mkdir(remote: String, path: String) {
+            if (remote == readOnlyRemote) throw RcloneException("403 Permission denied: read-only remote")
+            delegate.mkdir(remote, path)
+        }
+
+        override suspend fun downloadLocal(remote: String, path: String, destLocalPath: String): Long {
+            downloadCalls += "$remote:$path"
+            val data = delegate.files[remote]?.get(path.trim('/'))
+                ?: throw RcloneException("not found $remote:$path")
+            val out = File(destLocalPath)
+            out.parentFile?.mkdirs()
+            out.writeBytes(data)
+            return data.size.toLong()
+        }
+
+        override suspend fun uploadLocal(localPath: String, remote: String, path: String) {
+            if (remote == readOnlyRemote) throw RcloneException("403 Permission denied: read-only remote")
+            uploadCalls += "$remote:$path"
+            val bytes = File(localPath).readBytes()
+            putFile(remote, path, bytes)
+        }
+
+        override suspend fun registerStream(remote: String, path: String): StreamRegistration {
+            streamRegistered += "$remote:$path"
+            return delegate.registerStream(remote, path)
+        }
+
+        override suspend fun revokeStream(token: String) {
+            streamRevoked += token
+            delegate.revokeStream(token)
+        }
+    }
+
+    private class FakeCompressionEngine : MediaCompressionEngine {
+        val imageCompressCount = AtomicInteger(0)
+        val videoCompressCount = AtomicInteger(0)
+        val posterExtractCount = AtomicInteger(0)
+        val lastPosterUsedHttp = mutableListOf<Boolean>()
+
+        override suspend fun compressImage(
+            sourceFile: File,
+            destFile: File,
+            algorithm: ImageCompressionAlgorithm,
+            qualityPercent: Int,
+            maxDimensionPx: Int
+        ): CompressedOutput {
+            imageCompressCount.incrementAndGet()
+            val srcSize = sourceFile.length().coerceAtLeast(100L)
+            val compressedSize = (srcSize * qualityPercent / 200L).coerceAtLeast(32L).toInt()
+            val payload = ByteArray(compressedSize) { (algorithm.ordinal + qualityPercent).toByte() }
+            destFile.parentFile?.mkdirs()
+            destFile.writeBytes(payload)
+            return CompressedOutput(destFile, destFile.length(), algorithm.mimeType)
+        }
+
+        override suspend fun extractVideoPoster(
+            sourceFileOrUrl: String,
+            isHttpUrl: Boolean,
+            destFile: File,
+            imageAlgorithm: ImageCompressionAlgorithm,
+            qualityPercent: Int,
+            maxDimensionPx: Int
+        ): CompressedOutput {
+            posterExtractCount.incrementAndGet()
+            lastPosterUsedHttp += isHttpUrl
+            val payload = "POSTER:$qualityPercent:$isHttpUrl".toByteArray()
+            destFile.parentFile?.mkdirs()
+            destFile.writeBytes(payload)
+            return CompressedOutput(destFile, destFile.length(), imageAlgorithm.mimeType)
+        }
+
+        override suspend fun compressVideo(
+            sourceFile: File,
+            destFile: File,
+            algorithm: VideoCompressionAlgorithm,
+            qualityPercent: Int,
+            maxWidthPx: Int
+        ): CompressedOutput {
+            videoCompressCount.incrementAndGet()
+            val srcSize = sourceFile.length().coerceAtLeast(200L)
+            val compressedSize = (srcSize * qualityPercent / 200L).coerceAtLeast(64L).toInt()
+            val payload = ByteArray(compressedSize) { (algorithm.ordinal + 10).toByte() }
+            destFile.parentFile?.mkdirs()
+            destFile.writeBytes(payload)
+            return CompressedOutput(destFile, destFile.length(), algorithm.mimeType)
+        }
+    }
+
+    @Test
+    fun createsImgCacheCompressesMediaAndDetectsAddedModifiedDeletedAndSettingsChanges() = runBlocking {
+        val workRoot = Files.createTempDirectory("folder_cache_test").toFile()
+        try {
+            val backend = MockMediaBackend()
+            val compressor = FakeCompressionEngine()
+            val manager = FolderMediaCacheManager(
+                backend = backend,
+                compressor = compressor,
+                workRootDir = workRoot,
+                ioDispatcher = Dispatchers.IO
+            )
+
+            // Seed crypt remote folder with colliding stems (photo.jpg & photo.png), a video, and a non-media doc
+            backend.putDir("gdrive_crypt", "Vacation")
+            backend.putFile("gdrive_crypt", "Vacation/photo.jpg", ByteArray(10_000) { 1 }, modTimeMillis = 5_000L)
+            backend.putFile("gdrive_crypt", "Vacation/photo.png", ByteArray(8_000) { 2 }, modTimeMillis = 5_000L)
+            backend.putFile("gdrive_crypt", "Vacation/clip.mp4", ByteArray(20_000) { 3 }, modTimeMillis = 5_000L)
+            backend.putFile("gdrive_crypt", "Vacation/notes.txt", "ignore me".toByteArray(), modTimeMillis = 5_000L)
+
+            val cfg = MediaCacheConfig(
+                enabled = true,
+                imageAlgorithm = ImageCompressionAlgorithm.WEBP_LOSSY,
+                imageQualityPercent = 60,
+                videoAlgorithm = VideoCompressionAlgorithm.H264_AVC,
+                videoQualityPercent = 50,
+                maxVideoSourceSizeMb = 100
+            )
+
+            // 1. Initial sync creates .img/, compresses both images (no collision!) + video + poster + manifest
+            val initialEntries = backend.list("gdrive_crypt", "Vacation")
+            val status1 = manager.syncFolder("gdrive_crypt", "Vacation", initialEntries, cfg)
+            assertEquals(3, status1.cachedItemCount)
+            assertTrue(status1.savedBytes > 0L)
+            assertEquals(2, compressor.imageCompressCount.get())
+            assertEquals(1, compressor.videoCompressCount.get())
+            assertEquals(1, compressor.posterExtractCount.get())
+
+            val imgFiles1 = backend.list("gdrive_crypt", "Vacation/.img").map { it.name }.toSet()
+            assertTrue(".manifest.json" in imgFiles1)
+            assertTrue("photo.jpg.webp" in imgFiles1)
+            assertTrue("photo.png.webp" in imgFiles1)
+            assertTrue("clip.mp4.mp4" in imgFiles1)
+            assertTrue("clip.mp4.poster.webp" in imgFiles1)
+
+            // 2. Re-opening with <= 2s modTime jitter triggers ZERO re-compressions
+            backend.modTimes["gdrive_crypt::Vacation/photo.jpg"] = 6_500L // +1.5s within 2s tolerance
+            val status2 = manager.syncFolder("gdrive_crypt", "Vacation", backend.list("gdrive_crypt", "Vacation"), cfg)
+            assertEquals(3, status2.cachedItemCount)
+            assertEquals(2, compressor.imageCompressCount.get())
+            assertEquals(1, compressor.videoCompressCount.get())
+
+            // 3. Modify photo.jpg (size change), add new.jpg, delete photo.png -> incremental diff + orphan GC
+            backend.putFile("gdrive_crypt", "Vacation/photo.jpg", ByteArray(12_000) { 9 }, modTimeMillis = 15_000L)
+            backend.putFile("gdrive_crypt", "Vacation/new.jpg", ByteArray(6_000) { 4 }, modTimeMillis = 15_000L)
+            backend.delete("gdrive_crypt", "Vacation/photo.png", isDir = false)
+
+            val status3 = manager.syncFolder("gdrive_crypt", "Vacation", backend.list("gdrive_crypt", "Vacation"), cfg)
+            assertEquals(3, status3.cachedItemCount)
+            // Only photo.jpg (modified) + new.jpg (added) compressed -> total 2 + 2 = 4; clip.mp4 untouched!
+            assertEquals(4, compressor.imageCompressCount.get())
+            assertEquals(1, compressor.videoCompressCount.get())
+            val imgFiles3 = backend.list("gdrive_crypt", "Vacation/.img").map { it.name }.toSet()
+            assertFalse("Deleted photo.png orphan should be removed", "photo.png.webp" in imgFiles3)
+            assertTrue("new.jpg.webp" in imgFiles3)
+
+            // 4. Settings drift: switch image algorithm to JPEG at 40% -> re-compresses images & deletes old .webp orphans
+            val jpegCfg = cfg.copy(
+                imageAlgorithm = ImageCompressionAlgorithm.JPEG,
+                imageQualityPercent = 40
+            )
+            manager.syncFolder("gdrive_crypt", "Vacation", backend.list("gdrive_crypt", "Vacation"), jpegCfg)
+            assertEquals(6, compressor.imageCompressCount.get())
+            val imgFiles4 = backend.list("gdrive_crypt", "Vacation/.img").map { it.name }.toSet()
+            assertTrue("photo.jpg.jpg" in imgFiles4)
+            assertTrue("new.jpg.jpg" in imgFiles4)
+            assertFalse("Old photo.jpg.webp orphan should be cleaned up", "photo.jpg.webp" in imgFiles4)
+            assertFalse("Old new.jpg.webp orphan should be cleaned up", "new.jpg.webp" in imgFiles4)
+
+            // 5. Removing all remaining images & videos automatically cleans up the empty .img folder
+            backend.delete("gdrive_crypt", "Vacation/photo.jpg", false)
+            backend.delete("gdrive_crypt", "Vacation/new.jpg", false)
+            backend.delete("gdrive_crypt", "Vacation/clip.mp4", false)
+            val status5 = manager.syncFolder("gdrive_crypt", "Vacation", backend.list("gdrive_crypt", "Vacation"), jpegCfg)
+            assertEquals(0, status5.cachedItemCount)
+            assertFalse(backend.list("gdrive_crypt", "Vacation").any { it.name == ".img" })
+        } finally {
+            workRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun nonMediaFoldersAndInsideImgPathNeverCreateCacheFolder() = runBlocking {
+        val workRoot = Files.createTempDirectory("folder_cache_guards").toFile()
+        try {
+            val backend = MockMediaBackend()
+            val compressor = FakeCompressionEngine()
+            val manager = FolderMediaCacheManager(backend, compressor, workRoot, ioDispatcher = Dispatchers.IO)
+
+            backend.putDir("local", "Docs")
+            backend.putFile("local", "Docs/readme.txt", "hello".toByteArray())
+            backend.putDir("local", "Photos/.img")
+            backend.putFile("local", "Photos/.img/nested.jpg", ByteArray(1024))
+
+            val cfg = MediaCacheConfig(enabled = true)
+            manager.syncFolder("local", "Docs", backend.list("local", "Docs"), cfg)
+            assertFalse(backend.list("local", "Docs").any { it.name == ".img" })
+
+            // Opening .img itself must NEVER create .img/.img
+            manager.syncFolder("local", "Photos/.img", backend.list("local", "Photos/.img"), cfg)
+            assertFalse(backend.list("local", "Photos/.img").any { it.name == ".img" })
+            assertEquals(0, compressor.imageCompressCount.get())
+        } finally {
+            workRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun oversizedVideoUsesHttpRangeStreamPosterWithoutFullDownloadAndGridLoadsPoster() = runBlocking {
+        val workRoot = Files.createTempDirectory("folder_cache_video_stream").toFile()
+        try {
+            val backend = MockMediaBackend()
+            val compressor = FakeCompressionEngine()
+            val manager = FolderMediaCacheManager(backend, compressor, workRoot, ioDispatcher = Dispatchers.IO)
+
+            // 50 KB simulated movie with maxVideoSourceSizeMb = 0? No, set cap = 1 MB and fake entry size = 500 MB!
+            backend.putDir("s3-custom", "Movies")
+            backend.putFile("s3-custom", "Movies/feature.mp4", ByteArray(1024))
+            val hugeVideoEntry = FileEntry(
+                name = "feature.mp4",
+                path = "Movies/feature.mp4",
+                size = 500L * 1024L * 1024L, // 500 MB > 100 MB cap
+                mimeType = "video/mp4",
+                modTimeMillis = 9_000L
+            )
+
+            val cfg = MediaCacheConfig(
+                enabled = true,
+                videoAlgorithm = VideoCompressionAlgorithm.H265_HEVC,
+                maxVideoSourceSizeMb = 100
+            )
+
+            val status = manager.syncFolder("s3-custom", "Movies", listOf(hugeVideoEntry), cfg)
+            assertEquals(1, status.cachedItemCount)
+            // Must NOT download full 500 MB video or transcode it; must use HTTP stream for poster only!
+            assertEquals(0, compressor.videoCompressCount.get())
+            assertEquals(1, compressor.posterExtractCount.get())
+            assertEquals(listOf(true), compressor.lastPosterUsedHttp)
+            assertTrue(backend.downloadCalls.isEmpty())
+            assertEquals(listOf("s3-custom:Movies/feature.mp4"), backend.streamRegistered)
+            assertEquals(1, backend.streamRevoked.size)
+
+            // Verify Grid View ThumbnailCacheCore loads the cached video poster directly from .img/
+            val posterRelPath = manager.getCachedThumbnailPath("s3-custom", "Movies", "feature.mp4")
+            assertEquals("Movies/.img/feature.mp4.poster.webp", posterRelPath)
+
+            val thumbCache = ThumbnailCacheCore(
+                backend = backend,
+                cacheRootDir = workRoot,
+                ioDispatcher = Dispatchers.IO,
+                decoder = { f, _ -> f.readText() },
+                encoder = { s, f -> f.writeText(s); true },
+                sizeOfKb = { 8 }
+            )
+            val thumb = thumbCache.loadThumbnail("s3-custom", hugeVideoEntry, 400, cachedRemotePath = posterRelPath)
+            assertNotNull(thumb)
+            assertTrue(thumb!!.startsWith("POSTER:"))
+            assertEquals(listOf("s3-custom:Movies/.img/feature.mp4.poster.webp"), backend.downloadCalls)
+        } finally {
+            workRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun readOnlyRemoteIsSkippedGracefullyAndClearFolderCacheRemovesImgDir() = runBlocking {
+        val workRoot = Files.createTempDirectory("folder_cache_readonly").toFile()
+        try {
+            val backend = MockMediaBackend(readOnlyRemote = "public-http")
+            val compressor = FakeCompressionEngine()
+            val manager = FolderMediaCacheManager(backend, compressor, workRoot, ioDispatcher = Dispatchers.IO)
+
+            backend.putFile("public-http", "pic.jpg", ByteArray(2048))
+            val cfg = MediaCacheConfig(enabled = true)
+            val status1 = manager.syncFolder("public-http", "", backend.list("public-http", ""), cfg)
+            assertTrue(status1.readOnlySkipped)
+            assertEquals(0, compressor.imageCompressCount.get())
+
+            // Second sync skips immediately without hammering remote
+            val status2 = manager.syncFolder("public-http", "", backend.list("public-http", ""), cfg)
+            assertTrue(status2.readOnlySkipped)
+
+            // Clear folder cache on a writable remote removes .img cleanly
+            backend.putDir("local", "Gallery")
+            backend.putFile("local", "Gallery/a.jpg", ByteArray(4096))
+            manager.syncFolder("local", "Gallery", backend.list("local", "Gallery"), cfg)
+            assertNotNull(manager.getCachedEntry("local", "Gallery", "a.jpg"))
+
+            assertTrue(manager.clearFolderCache("local", "Gallery"))
+            assertNull(manager.getCachedEntry("local", "Gallery", "a.jpg"))
+            assertFalse(backend.list("local", "Gallery").any { it.name == ".img" })
+        } finally {
+            workRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun videoBitrateAndResolutionScalingHelpers() {
+        val h264Bitrate = AndroidMediaCompressor.computeTargetVideoBitrate(8_000_000, 50, isHevc = false)
+        val hevcBitrate = AndroidMediaCompressor.computeTargetVideoBitrate(8_000_000, 50, isHevc = true)
+        assertEquals(4_000_000, h264Bitrate)
+        assertTrue(hevcBitrate < h264Bitrate)
+
+        // Never upscales videos already smaller than maxShortSide
+        assertNull(AndroidMediaCompressor.computeTargetHeight(1280, 720, 720))
+        // Caps 1080p landscape (1920x1080 -> height 720) & portrait (1080x1920 -> 720x1280 -> height 1280)
+        assertEquals(720, AndroidMediaCompressor.computeTargetHeight(1920, 1080, 720))
+        assertEquals(1280, AndroidMediaCompressor.computeTargetHeight(1080, 1920, 720))
+    }
+}

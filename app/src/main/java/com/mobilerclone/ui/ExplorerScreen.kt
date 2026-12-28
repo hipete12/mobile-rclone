@@ -41,6 +41,7 @@ import androidx.compose.material.icons.automirrored.filled.Sort
 import androidx.compose.material.icons.automirrored.filled.ViewList
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AudioFile
+import androidx.compose.material.icons.filled.Cached
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
@@ -108,6 +109,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.mobilerclone.cache.MediaCacheManifest
 import com.mobilerclone.rclone.ClipboardMode
 import com.mobilerclone.rclone.FileEntry
 import com.mobilerclone.rclone.OpenStrategy
@@ -130,6 +132,7 @@ fun ExplorerScreen(
     var showLocalUploadPicker by remember { mutableStateOf(false) }
     var showGridConfigDialog by remember { mutableStateOf(false) }
     var isEnteringGridDialog by remember { mutableStateOf(true) }
+    var showMediaCacheDialog by remember { mutableStateOf(false) }
     var renameTarget by remember { mutableStateOf<FileEntry?>(null) }
     var deleteTargets by remember { mutableStateOf<List<FileEntry>?>(null) }
     var showFabMenu by remember { mutableStateOf(false) }
@@ -207,6 +210,17 @@ fun ExplorerScreen(
                                 Icon(Icons.Default.GridView, contentDescription = "Open grid view")
                             }
                         }
+                        IconButton(onClick = { showMediaCacheDialog = true }) {
+                            Icon(
+                                imageVector = Icons.Default.Cached,
+                                contentDescription = "Folder media cache (.img) settings",
+                                tint = if (state.mediaCacheConfig.enabled) {
+                                    MaterialTheme.colorScheme.primary
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                }
+                            )
+                        }
                         IconButton(onClick = {
                             showSearch = !showSearch
                             if (!showSearch) controller.setSearchQuery("")
@@ -215,9 +229,34 @@ fun ExplorerScreen(
                         }
                         Box {
                             IconButton(onClick = { showSortMenu = true }) {
-                                Icon(Icons.AutoMirrored.Filled.Sort, contentDescription = "Sort")
+                                Icon(Icons.AutoMirrored.Filled.Sort, contentDescription = "Sort & Refresh")
                             }
                             DropdownMenu(expanded = showSortMenu, onDismissRequest = { showSortMenu = false }) {
+                                DropdownMenuItem(
+                                    leadingIcon = { Icon(Icons.Default.Refresh, null) },
+                                    text = { Text("Refresh Folder") },
+                                    onClick = {
+                                        showSortMenu = false
+                                        controller.refreshCurrentDirectory()
+                                    }
+                                )
+                                DropdownMenuItem(
+                                    leadingIcon = { Icon(Icons.Default.Cached, null) },
+                                    text = {
+                                        Text(
+                                            if (state.mediaCacheConfig.enabled) {
+                                                "Media Cache (.img): ON"
+                                            } else {
+                                                "Media Cache (.img): OFF"
+                                            }
+                                        )
+                                    },
+                                    onClick = {
+                                        showSortMenu = false
+                                        showMediaCacheDialog = true
+                                    }
+                                )
+                                HorizontalDivider()
                                 SortOrder.entries.forEach { order ->
                                     DropdownMenuItem(
                                         text = {
@@ -237,9 +276,6 @@ fun ExplorerScreen(
                                     )
                                 }
                             }
-                        }
-                        IconButton(onClick = { controller.refreshCurrentDirectory() }) {
-                            Icon(Icons.Default.Refresh, contentDescription = "Refresh")
                         }
                     }
                 )
@@ -464,6 +500,74 @@ fun ExplorerScreen(
                 }
             }
 
+            // Live .img media cache status / progress banner
+            state.folderCacheStatus?.let { cacheStatus ->
+                if (state.mediaCacheConfig.enabled && (cacheStatus.isSyncing || cacheStatus.cachedItemCount > 0 || cacheStatus.readOnlySkipped)) {
+                    Surface(
+                        color = if (cacheStatus.readOnlySkipped) {
+                            MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.7f)
+                        } else {
+                            MaterialTheme.colorScheme.surfaceContainerHigh
+                        },
+                        shape = MaterialTheme.shapes.medium,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 3.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 10.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            if (cacheStatus.isSyncing) {
+                                CircularProgressIndicator(
+                                    strokeWidth = 2.dp,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            } else {
+                                Icon(
+                                    imageVector = Icons.Default.Cached,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                text = when {
+                                    cacheStatus.isSyncing -> {
+                                        val suffix = if (cacheStatus.currentFileName.isNotBlank()) " • ${cacheStatus.currentFileName}" else ""
+                                        "Caching .img (${cacheStatus.processedCount}/${cacheStatus.totalToProcess})$suffix"
+                                    }
+                                    cacheStatus.readOnlySkipped -> ".img cache skipped (read-only remote)"
+                                    else -> ".img cached ${cacheStatus.cachedItemCount} item(s) • saved ${RcloneConfigHelper.formatBytes(cacheStatus.savedBytes)}"
+                                },
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                style = MaterialTheme.typography.labelMedium,
+                                modifier = Modifier.weight(1f)
+                            )
+                            if (cacheStatus.isSyncing) {
+                                IconButton(
+                                    onClick = { controller.cancelCurrentFolderCacheSync() },
+                                    modifier = Modifier.size(28.dp)
+                                ) {
+                                    Icon(Icons.Default.Stop, contentDescription = "Stop caching", modifier = Modifier.size(16.dp))
+                                }
+                            } else {
+                                TextButton(
+                                    onClick = { showMediaCacheDialog = true },
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
+                                ) {
+                                    Text("Settings", style = MaterialTheme.typography.labelMedium)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             if (state.viewMode == ExplorerViewMode.GRID) {
                 Row(
                     modifier = Modifier
@@ -503,8 +607,11 @@ fun ExplorerScreen(
             } else if (state.viewMode == ExplorerViewMode.GRID) {
                 ExplorerGridView(
                     remote = state.currentRemote,
+                    currentPath = state.currentPath,
                     entries = visible,
                     gridConfig = state.gridConfig,
+                    mediaCacheEnabled = state.mediaCacheConfig.enabled,
+                    cacheManifest = state.currentFolderCacheManifest,
                     selectedPaths = state.selectedPaths,
                     inSelectionMode = inSelectionMode,
                     thumbnailCache = thumbnailCache,
@@ -516,6 +623,8 @@ fun ExplorerScreen(
                 LazyColumn(modifier = Modifier.fillMaxSize()) {
                     items(visible, key = { "${state.currentRemote}:${it.path}" }) { entry ->
                         val isSelected = entry.path in state.selectedPaths
+                        val hasCachedVersion = state.mediaCacheConfig.enabled &&
+                            state.currentFolderCacheManifest.entries[entry.name]?.cachedFileName?.isNotBlank() == true
                         var showMenu by remember { mutableStateOf(false) }
 
                         ListItem(
@@ -556,7 +665,12 @@ fun ExplorerScreen(
                             },
                             supportingContent = {
                                 Text(
-                                    text = if (entry.isDir) "Folder" else "${RcloneConfigHelper.formatBytes(entry.size)} • ${entry.mimeType}",
+                                    text = if (entry.isDir) {
+                                        "Folder"
+                                    } else {
+                                        val cachedTag = if (hasCachedVersion) " • .img cached" else ""
+                                        "${RcloneConfigHelper.formatBytes(entry.size)} • ${entry.mimeType}$cachedTag"
+                                    },
                                     style = MaterialTheme.typography.bodySmall,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
@@ -570,6 +684,7 @@ fun ExplorerScreen(
                                     FileEntryActionsDropdown(
                                         expanded = showMenu,
                                         entry = entry,
+                                        hasCachedVersion = hasCachedVersion,
                                         controller = controller,
                                         onDismiss = { showMenu = false },
                                         onRename = { renameTarget = entry },
@@ -584,6 +699,26 @@ fun ExplorerScreen(
                 }
             }
         }
+    }
+
+    if (showMediaCacheDialog) {
+        MediaCacheSettingsDialog(
+            initialConfig = state.mediaCacheConfig,
+            currentFolderStatus = state.folderCacheStatus,
+            currentFolderLabel = "${state.currentRemote}:/${state.currentPath}",
+            onDismiss = { showMediaCacheDialog = false },
+            onSave = { newCfg ->
+                showMediaCacheDialog = false
+                controller.updateMediaCacheConfig(newCfg)
+            },
+            onSyncNow = {
+                showMediaCacheDialog = false
+                controller.syncCurrentFolderCacheNow()
+            },
+            onClearCurrentFolder = {
+                controller.clearCurrentFolderCache()
+            }
+        )
     }
 
     if (showGridConfigDialog) {
@@ -922,6 +1057,7 @@ private fun SimpleTextPromptDialog(
 private fun FileEntryActionsDropdown(
     expanded: Boolean,
     entry: FileEntry,
+    hasCachedVersion: Boolean,
     controller: MainController,
     onDismiss: () -> Unit,
     onRename: () -> Unit,
@@ -929,6 +1065,16 @@ private fun FileEntryActionsDropdown(
 ) {
     DropdownMenu(expanded = expanded, onDismissRequest = onDismiss) {
         if (!entry.isDir) {
+            if (hasCachedVersion) {
+                DropdownMenuItem(
+                    leadingIcon = { Icon(Icons.AutoMirrored.Filled.OpenInNew, null) },
+                    text = { Text("Open Original (Full Quality)") },
+                    onClick = {
+                        onDismiss()
+                        controller.openFile(entry, forceOriginal = true)
+                    }
+                )
+            }
             DropdownMenuItem(
                 leadingIcon = { Icon(Icons.AutoMirrored.Filled.OpenInNew, null) },
                 text = { Text("Open with… (choose app)") },
@@ -1012,8 +1158,11 @@ private sealed class ThumbnailLoadState {
 @Composable
 private fun ExplorerGridView(
     remote: String,
+    currentPath: String,
     entries: List<FileEntry>,
     gridConfig: GridViewConfig,
+    mediaCacheEnabled: Boolean,
+    cacheManifest: MediaCacheManifest,
     selectedPaths: Set<String>,
     inSelectionMode: Boolean,
     thumbnailCache: ImageThumbnailCache,
@@ -1048,9 +1197,19 @@ private fun ExplorerGridView(
             items = entries,
             key = { "$remote:${it.path}" }
         ) { entry ->
+            val cachedRecord = if (mediaCacheEnabled) cacheManifest.entries[entry.name] else null
+            val cachedThumbPath = cachedRecord?.preferredThumbnailFileName()
+                ?.takeIf { it.isNotBlank() }
+                ?.let { thumbFile ->
+                    RcloneConfigHelper.joinPath(RcloneConfigHelper.mediaCacheDirPath(currentPath), thumbFile)
+                }
+            val hasCachedVersion = cachedRecord?.cachedFileName?.isNotBlank() == true
+
             ExplorerGridTile(
                 remote = remote,
                 entry = entry,
+                cachedThumbPath = cachedThumbPath,
+                hasCachedVersion = hasCachedVersion,
                 gridConfig = gridConfig,
                 targetThumbPx = targetThumbPx,
                 isSelected = entry.path in selectedPaths,
@@ -1072,6 +1231,8 @@ private fun ExplorerGridView(
 private fun ExplorerGridTile(
     remote: String,
     entry: FileEntry,
+    cachedThumbPath: String?,
+    hasCachedVersion: Boolean,
     gridConfig: GridViewConfig,
     targetThumbPx: Int,
     isSelected: Boolean,
@@ -1084,44 +1245,48 @@ private fun ExplorerGridTile(
     val isImage = remember(entry.name, entry.mimeType, entry.isDir) {
         RcloneConfigHelper.isImageEntry(entry)
     }
+    val isVideo = remember(entry.name, entry.mimeType, entry.isDir) {
+        RcloneConfigHelper.isVideoEntry(entry)
+    }
+    val canLoadThumb = isImage || (isVideo && !cachedThumbPath.isNullOrBlank())
     var showMenu by remember { mutableStateOf(false) }
 
     val thumbState by produceState<ThumbnailLoadState>(
-        initialValue = if (isImage) {
-            thumbnailCache.peekMemory(remote, entry, targetThumbPx)
+        initialValue = if (canLoadThumb) {
+            thumbnailCache.peekMemory(remote, entry, targetThumbPx, cachedThumbPath)
                 ?.let { ThumbnailLoadState.Loaded(it) }
                 ?: ThumbnailLoadState.Loading
         } else {
             ThumbnailLoadState.Fallback
         },
         key1 = remote,
-        key2 = "${entry.path}|${entry.modTimeMillis}|${entry.size}",
+        key2 = "${entry.path}|${entry.modTimeMillis}|${entry.size}|${cachedThumbPath.orEmpty()}",
         key3 = targetThumbPx
     ) {
-        if (!isImage) {
+        if (!canLoadThumb) {
             value = ThumbnailLoadState.Fallback
             return@produceState
         }
-        val memHit = thumbnailCache.peekMemory(remote, entry, targetThumbPx)
+        val memHit = thumbnailCache.peekMemory(remote, entry, targetThumbPx, cachedThumbPath)
         if (memHit != null) {
             value = ThumbnailLoadState.Loaded(memHit)
             return@produceState
         }
         value = ThumbnailLoadState.Loading
-        val loaded = thumbnailCache.loadThumbnail(remote, entry, targetThumbPx)
+        val loaded = thumbnailCache.loadThumbnail(remote, entry, targetThumbPx, cachedThumbPath)
         value = if (loaded != null) ThumbnailLoadState.Loaded(loaded) else ThumbnailLoadState.Fallback
     }
 
     val tileShape = if (gridConfig.spacingDp == 0) RoundedCornerShape(0.dp) else RoundedCornerShape(10.dp)
     val tileContainerColor = when {
         entry.isDir -> MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
-        entry.mimeType.startsWith("video/") -> MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.65f)
+        isVideo -> MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.65f)
         entry.mimeType.startsWith("audio/") -> MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.65f)
         else -> MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f)
     }
     val iconTint = when {
         entry.isDir -> MaterialTheme.colorScheme.primary
-        entry.mimeType.startsWith("video/") -> MaterialTheme.colorScheme.onSecondaryContainer
+        isVideo -> MaterialTheme.colorScheme.onSecondaryContainer
         entry.mimeType.startsWith("audio/") -> MaterialTheme.colorScheme.onTertiaryContainer
         else -> MaterialTheme.colorScheme.onSurfaceVariant
     }
@@ -1171,10 +1336,26 @@ private fun ExplorerGridTile(
                             contentScale = ContentScale.Crop,
                             modifier = Modifier.fillMaxSize()
                         )
+                        if (isVideo) {
+                            Surface(
+                                shape = CircleShape,
+                                color = Color.Black.copy(alpha = 0.55f),
+                                modifier = Modifier.size(if (gridConfig.columns >= 5) 26.dp else 36.dp)
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(
+                                        imageVector = Icons.Default.PlayArrow,
+                                        contentDescription = "Video",
+                                        tint = Color.White,
+                                        modifier = Modifier.size(if (gridConfig.columns >= 5) 16.dp else 22.dp)
+                                    )
+                                }
+                            }
+                        }
                     }
                     ThumbnailLoadState.Loading -> {
                         Icon(
-                            imageVector = Icons.Default.Image,
+                            imageVector = if (isVideo) Icons.Default.VideoFile else Icons.Default.Image,
                             contentDescription = null,
                             tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.35f),
                             modifier = Modifier.size(iconSize)
@@ -1271,6 +1452,7 @@ private fun ExplorerGridTile(
                         FileEntryActionsDropdown(
                             expanded = showMenu,
                             entry = entry,
+                            hasCachedVersion = hasCachedVersion,
                             controller = controller,
                             onDismiss = { showMenu = false },
                             onRename = onRename,

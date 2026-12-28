@@ -46,6 +46,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
+import com.mobilerclone.cache.MediaCacheConfig
 import com.mobilerclone.provider.RcloneStreamContentProvider
 import com.mobilerclone.rclone.FileEntry
 import com.mobilerclone.rclone.RcloneConfigHelper
@@ -66,11 +67,14 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 import java.io.File
 
 class MainActivity : ComponentActivity() {
     private lateinit var controller: MainController
     private val activityScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val prefsJson = Json { ignoreUnknownKeys = true; encodeDefaults = true }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -82,6 +86,10 @@ class MainActivity : ComponentActivity() {
             spacingDp = prefs.getInt(KEY_GRID_SPACING_DP, GridViewConfig.DEFAULT_SPACING_DP),
             showLabels = prefs.getBoolean(KEY_GRID_SHOW_LABELS, true)
         ).normalized()
+        val savedMediaCacheConfig = prefs.getString(KEY_MEDIA_CACHE_CONFIG_JSON, null)
+            ?.let { raw -> runCatching { prefsJson.decodeFromString<MediaCacheConfig>(raw) }.getOrNull() }
+            ?.normalized()
+            ?: MediaCacheConfig()
 
         controller = MainController(
             backend = app.backend,
@@ -92,6 +100,13 @@ class MainActivity : ComponentActivity() {
                     .putInt(KEY_GRID_COLUMNS, cfg.columns)
                     .putInt(KEY_GRID_SPACING_DP, cfg.spacingDp)
                     .putBoolean(KEY_GRID_SHOW_LABELS, cfg.showLabels)
+                    .apply()
+            },
+            mediaCacheManager = app.mediaCacheManager,
+            initialMediaCacheConfig = savedMediaCacheConfig,
+            onMediaCacheConfigChanged = { cfg ->
+                prefs.edit()
+                    .putString(KEY_MEDIA_CACHE_CONFIG_JSON, prefsJson.encodeToString(cfg))
                     .apply()
             }
         )
@@ -267,6 +282,7 @@ class MainActivity : ComponentActivity() {
         private const val KEY_GRID_COLUMNS = "grid_columns"
         private const val KEY_GRID_SPACING_DP = "grid_spacing_dp"
         private const val KEY_GRID_SHOW_LABELS = "grid_show_labels"
+        private const val KEY_MEDIA_CACHE_CONFIG_JSON = "media_cache_config_json"
     }
 }
 

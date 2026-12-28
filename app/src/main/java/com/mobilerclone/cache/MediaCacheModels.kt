@@ -1,0 +1,189 @@
+package com.mobilerclone.cache
+
+import com.mobilerclone.rclone.FileEntry
+import kotlinx.serialization.SerialName
+import kotlinx.serialization.Serializable
+
+@Serializable
+enum class ImageCompressionAlgorithm(
+    val displayName: String,
+    val fileExtension: String,
+    val mimeType: String,
+    val isLossless: Boolean
+) {
+    WEBP_LOSSY("WebP (Lossy)", "webp", "image/webp", false),
+    JPEG("JPEG", "jpg", "image/jpeg", false),
+    WEBP_LOSSLESS("WebP (Lossless)", "webp", "image/webp", true),
+    PNG("PNG (Lossless)", "png", "image/png", true)
+}
+
+@Serializable
+enum class VideoCompressionAlgorithm(
+    val displayName: String,
+    val fileExtension: String,
+    val mimeType: String,
+    val transcodesFullVideo: Boolean
+) {
+    H264_AVC("H.264 / AVC (Hardware)", "mp4", "video/mp4", true),
+    H265_HEVC("H.265 / HEVC (Smaller)", "mp4", "video/mp4", true),
+    THUMBNAIL_ONLY("Poster Thumbnail Only (Fast)", "webp", "image/webp", false)
+}
+
+@Serializable
+enum class MediaKind {
+    IMAGE,
+    VIDEO
+}
+
+/**
+ * User-configurable settings for per-folder `.img` compressed media caching.
+ */
+@Serializable
+data class MediaCacheConfig(
+    val enabled: Boolean = false,
+    val imageAlgorithm: ImageCompressionAlgorithm = ImageCompressionAlgorithm.WEBP_LOSSY,
+    val imageQualityPercent: Int = DEFAULT_IMAGE_QUALITY,
+    val imageMaxDimensionPx: Int = DEFAULT_IMAGE_MAX_DIM,
+    val videoAlgorithm: VideoCompressionAlgorithm = VideoCompressionAlgorithm.H264_AVC,
+    val videoQualityPercent: Int = DEFAULT_VIDEO_QUALITY,
+    val videoMaxWidthPx: Int = DEFAULT_VIDEO_MAX_WIDTH,
+    val maxVideoSourceSizeMb: Int = DEFAULT_MAX_VIDEO_SOURCE_MB,
+    val preferCachedWhenOpening: Boolean = false,
+    val showHiddenCacheFolders: Boolean = false
+) {
+    fun normalized(): MediaCacheConfig = copy(
+        imageQualityPercent = imageQualityPercent.coerceIn(MIN_QUALITY_PERCENT, MAX_QUALITY_PERCENT),
+        imageMaxDimensionPx = imageMaxDimensionPx.coerceIn(0, 4320),
+        videoQualityPercent = videoQualityPercent.coerceIn(MIN_QUALITY_PERCENT, MAX_QUALITY_PERCENT),
+        videoMaxWidthPx = videoMaxWidthPx.coerceIn(240, 2160),
+        maxVideoSourceSizeMb = maxVideoSourceSizeMb.coerceIn(0, 2048)
+    )
+
+    val maxVideoSourceBytes: Long
+        get() = if (maxVideoSourceSizeMb <= 0) Long.MAX_VALUE else maxVideoSourceSizeMb.toLong() * 1024L * 1024L
+
+    fun imageSettingsFingerprint(): String =
+        "img:${imageAlgorithm.name}:q=$imageQualityPercent:max=$imageMaxDimensionPx"
+
+    fun videoSettingsFingerprint(): String =
+        "vid:${videoAlgorithm.name}:q=$videoQualityPercent:w=$videoMaxWidthPx:maxMb=$maxVideoSourceSizeMb:imgQ=$imageQualityPercent"
+
+    fun cachedImageFileName(sourceName: String): String =
+        "${sanitizeCachePrefix(sourceName)}.${imageAlgorithm.fileExtension}"
+
+    fun cachedVideoFileName(sourceName: String): String =
+        "${sanitizeCachePrefix(sourceName)}.${videoAlgorithm.fileExtension}"
+
+    fun cachedVideoPosterFileName(sourceName: String): String =
+        "${sanitizeCachePrefix(sourceName)}.poster.${if (imageAlgorithm == ImageCompressionAlgorithm.JPEG) "jpg" else "webp"}"
+
+    companion object {
+        const val MIN_QUALITY_PERCENT = 10
+        const val MAX_QUALITY_PERCENT = 95
+        const val DEFAULT_IMAGE_QUALITY = 60
+        const val DEFAULT_IMAGE_MAX_DIM = 1440
+        const val DEFAULT_VIDEO_QUALITY = 50
+        const val DEFAULT_VIDEO_MAX_WIDTH = 720
+        const val DEFAULT_MAX_VIDEO_SOURCE_MB = 100
+
+        /**
+         * Produces a collision-free, filesystem-safe filename prefix preserving the full
+         * original name (so `photo.jpg` and `photo.png` never overwrite each other in `.img`).
+         */
+        fun sanitizeCachePrefix(sourceName: String): String =
+            sourceName.replace(Regex("[/\\\\:*?\"<>|\\x00-\\x1F]"), "_")
+    }
+}
+
+/**
+ * Stored inside `<folder>/.img/.manifest.json` so opening a folder detects added, modified,
+ * replaced, renamed, deleted, or settings-drifted media in a single remote list + manifest read.
+ */
+@Serializable
+data class MediaCacheManifest(
+    @SerialName("schema_version")
+    val schemaVersion: Int = CURRENT_SCHEMA_VERSION,
+    @SerialName("updated_at_millis")
+    val updatedAtMillis: Long = 0L,
+    val entries: Map<String, CachedMediaEntry> = emptyMap()
+) {
+    companion object {
+        const val CURRENT_SCHEMA_VERSION = 1
+        // Tolerance for remote backends (S3, WebDAV, FAT32) that truncate modification times to 1-2s.
+        const val MOD_TIME_TOLERANCE_MS = 2_000L
+    }
+}
+
+@Serializable
+data class CachedMediaEntry(
+    @SerialName("source_name")
+    val sourceName: String,
+    @SerialName("source_size")
+    val sourceSize: Long,
+    @SerialName("source_mod_time_millis")
+    val sourceModTimeMillis: Long,
+    @SerialName("media_kind")
+    val mediaKind: MediaKind,
+    @SerialName("cached_file_name")
+    val cachedFileName: String = "",
+    @SerialName("cached_mime_type")
+    val cachedMimeType: String = "",
+    @SerialName("cached_size")
+    val cachedSize: Long = 0L,
+    @SerialName("poster_file_name")
+    val posterFileName: String = "",
+    @SerialName("poster_size")
+    val posterSize: Long = 0L,
+    @SerialName("settings_fingerprint")
+    val settingsFingerprint: String = "",
+    @SerialName("updated_at_millis")
+    val updatedAtMillis: Long = 0L
+) {
+    fun matchesSource(entry: FileEntry, expectedFingerprint: String): Boolean {
+        if (sourceName != entry.name) return false
+        if (sourceSize != entry.size) return false
+        if (settingsFingerprint != expectedFingerprint) return false
+        val modDelta = kotlin.math.abs(sourceModTimeMillis - entry.modTimeMillis)
+        return modDelta <= MediaCacheManifest.MOD_TIME_TOLERANCE_MS
+    }
+
+    /** Relative path inside `.img/` best suited for a Grid View thumbnail preview. */
+    fun preferredThumbnailFileName(): String = when (mediaKind) {
+        MediaKind.IMAGE -> cachedFileName
+        MediaKind.VIDEO -> posterFileName
+    }
+}
+
+/**
+ * Computed diff between a folder's current media files, its existing `.img/.manifest.json`,
+ * the actual files present in `.img/`, and the active [MediaCacheConfig].
+ */
+data class FolderCacheDiff(
+    val toProcess: List<FileEntry>,
+    val upToDate: Map<String, CachedMediaEntry>,
+    val orphanCacheFiles: List<String>,
+    val removedSourceNames: List<String>
+) {
+    val hasWork: Boolean
+        get() = toProcess.isNotEmpty() || orphanCacheFiles.isNotEmpty() || removedSourceNames.isNotEmpty()
+}
+
+/**
+ * Live UI status for `.img` folder cache synchronization on the currently open directory.
+ */
+data class FolderCacheStatus(
+    val remote: String = "",
+    val folderPath: String = "",
+    val isSyncing: Boolean = false,
+    val processedCount: Int = 0,
+    val totalToProcess: Int = 0,
+    val cachedItemCount: Int = 0,
+    val totalOriginalBytes: Long = 0L,
+    val totalCachedBytes: Long = 0L,
+    val currentFileName: String = "",
+    val readOnlySkipped: Boolean = false,
+    val lastError: String? = null
+) {
+    val savedBytes: Long
+        get() = (totalOriginalBytes - totalCachedBytes).coerceAtLeast(0L)
+}

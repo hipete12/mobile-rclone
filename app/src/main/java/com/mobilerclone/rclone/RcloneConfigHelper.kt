@@ -26,9 +26,16 @@ object RcloneConfigHelper {
         "jpg", "jpeg", "png", "webp", "gif", "bmp", "heic", "heif", "avif", "tif", "tiff"
     )
 
+    private val videoExtensions = setOf(
+        "mp4", "m4v", "mkv", "webm", "mov", "avi", "3gp", "ts", "mts", "m2ts", "flv", "wmv"
+    )
+
     private val proxyFriendlyMimeTypes = setOf(
         "application/pdf"
     )
+
+    const val MEDIA_CACHE_DIR_NAME = ".img"
+    const val MEDIA_CACHE_MANIFEST_NAME = ".manifest.json"
 
     fun isValidRemoteName(name: String): Boolean = validNameRegex.matches(name.trim())
 
@@ -107,6 +114,31 @@ object RcloneConfigHelper {
         val mime = entry.mimeType.lowercase()
         return mime.startsWith("image/") || ext in imageExtensions
     }
+
+    fun isVideoEntry(entry: FileEntry): Boolean {
+        if (entry.isDir) return false
+        val ext = entry.name.substringAfterLast('.', "").lowercase()
+        val mime = entry.mimeType.lowercase()
+        return mime.startsWith("video/") || ext in videoExtensions
+    }
+
+    fun isCacheableMediaEntry(entry: FileEntry): Boolean =
+        isImageEntry(entry) || isVideoEntry(entry)
+
+    fun isHiddenMediaCacheFolder(entry: FileEntry): Boolean =
+        entry.isDir && entry.name == MEDIA_CACHE_DIR_NAME
+
+    /**
+     * Returns true if any segment of [path] is `.img`, preventing infinite `.img/.img` recursion.
+     */
+    fun isInsideMediaCachePath(path: String): Boolean {
+        val clean = path.trim().trim('/')
+        if (clean.isEmpty()) return false
+        return clean.split('/').any { it == MEDIA_CACHE_DIR_NAME }
+    }
+
+    fun mediaCacheDirPath(folderPath: String): String =
+        joinPath(folderPath, MEDIA_CACHE_DIR_NAME)
 
     fun chooseOpenStrategy(entry: FileEntry): OpenStrategy {
         val ext = entry.name.substringAfterLast('.', "").lowercase()

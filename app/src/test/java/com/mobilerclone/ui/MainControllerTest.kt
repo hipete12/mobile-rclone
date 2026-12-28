@@ -678,4 +678,122 @@ class MainControllerTest {
 
         controller.dispose()
     }
+
+    @Test
+    fun mediaCacheHidesImgFolderAutoSyncsAndRespectsPreferCachedVsForceOriginal() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val collectorDispatcher = kotlinx.coroutines.test.UnconfinedTestDispatcher(testScheduler)
+        val workRoot = java.nio.file.Files.createTempDirectory("ctrl_cache_test").toFile()
+        try {
+            val fake = FakeRcloneBackend()
+            fake.files["local"]!!["Album"] = null
+            fake.files["local"]!!["Album/shot.jpg"] = ByteArray(4096) { 5 }
+            fake.files["local"]!!["Album/.img"] = null
+
+            val mockCompressor = object : com.mobilerclone.cache.MediaCompressionEngine {
+                override suspend fun compressImage(
+                    sourceFile: java.io.File,
+                    destFile: java.io.File,
+                    algorithm: com.mobilerclone.cache.ImageCompressionAlgorithm,
+                    qualityPercent: Int,
+                    maxDimensionPx: Int
+                ): com.mobilerclone.cache.CompressedOutput {
+                    destFile.writeBytes(ByteArray(256) { 1 })
+                    return com.mobilerclone.cache.CompressedOutput(destFile, 256L, algorithm.mimeType)
+                }
+
+                override suspend fun extractVideoPoster(
+                    sourceFileOrUrl: String,
+                    isHttpUrl: Boolean,
+                    destFile: java.io.File,
+                    imageAlgorithm: com.mobilerclone.cache.ImageCompressionAlgorithm,
+                    qualityPercent: Int,
+                    maxDimensionPx: Int
+                ): com.mobilerclone.cache.CompressedOutput? = null
+
+                override suspend fun compressVideo(
+                    sourceFile: java.io.File,
+                    destFile: java.io.File,
+                    algorithm: com.mobilerclone.cache.VideoCompressionAlgorithm,
+                    qualityPercent: Int,
+                    maxWidthPx: Int
+                ): com.mobilerclone.cache.CompressedOutput = error("unused")
+            }
+
+            // Override downloadLocal/uploadLocal on a tiny wrapper so FakeRcloneBackend handles file bytes
+            val ioBackend = object : RcloneBackend by fake {
+                override suspend fun list(remote: String, path: String): List<FileEntry> {
+                    return fake.list(remote, path).map { e ->
+                        if (e.name.endsWith(".jpg")) e.copy(mimeType = "image/jpeg") else e
+                    }
+                }
+
+                override suspend fun downloadLocal(remote: String, path: String, destLocalPath: String): Long {
+                    val bytes = fake.files[remote]?.get(path.trim('/')) ?: ByteArray(0)
+                    java.io.File(destLocalPath).apply { parentFile?.mkdirs(); writeBytes(bytes) }
+                    return bytes.size.toLong()
+                }
+
+                override suspend fun uploadLocal(localPath: String, remote: String, path: String) {
+                    fake.files.getOrPut(remote) { linkedMapOf() }[path.trim('/')] = java.io.File(localPath).readBytes()
+                }
+            }
+
+            val cacheMgr = com.mobilerclone.cache.FolderMediaCacheManager(
+                backend = ioBackend,
+                compressor = mockCompressor,
+                workRootDir = workRoot,
+                ioDispatcher = dispatcher
+            )
+            val savedConfigs = mutableListOf<com.mobilerclone.cache.MediaCacheConfig>()
+            val controller = MainController(
+                backend = ioBackend,
+                dispatcher = dispatcher,
+                mediaCacheManager = cacheMgr,
+                initialMediaCacheConfig = com.mobilerclone.cache.MediaCacheConfig(
+                    enabled = true,
+                    preferCachedWhenOpening = true,
+                    showHiddenCacheFolders = false
+                ),
+                onMediaCacheConfigChanged = { savedConfigs += it }
+            )
+
+            val receivedEvents = mutableListOf<UiEvent>()
+            val collectJob = launch(collectorDispatcher) { controller.events.collect { receivedEvents += it } }
+
+            controller.start()
+            advanceUntilIdle()
+            controller.navigateToPath("Album")
+            advanceUntilIdle()
+
+            // .img folder is hidden in visibleEntries by default
+            assertFalse(controller.state.value.visibleEntries.any { it.name == ".img" })
+            // Manifest was auto-synced on folder open!
+            assertTrue(controller.state.value.currentFolderCacheManifest.entries.containsKey("shot.jpg"))
+
+            // Normal tap opens cached .img version when preferCachedWhenOpening = true
+            val shot = controller.state.value.visibleEntries.first { it.name == "shot.jpg" }
+            controller.openFile(shot)
+            advanceUntilIdle()
+            val cachedOpen = receivedEvents.filterIsInstance<UiEvent.DownloadAndOpen>().last()
+            assertEquals("Album/.img/shot.jpg.webp", cachedOpen.entry.path)
+
+            // Explicit forceOriginal = true opens the untouched original
+            controller.openFile(shot, forceOriginal = true)
+            advanceUntilIdle()
+            val origOpen = receivedEvents.filterIsInstance<UiEvent.DownloadAndOpen>().last()
+            assertEquals("Album/shot.jpg", origOpen.entry.path)
+
+            // Toggling showHiddenCacheFolders reveals .img
+            controller.updateMediaCacheConfig(controller.state.value.mediaCacheConfig.copy(showHiddenCacheFolders = true))
+            advanceUntilIdle()
+            assertTrue(controller.state.value.visibleEntries.any { it.name == ".img" })
+            assertEquals(1, savedConfigs.size)
+
+            collectJob.cancel()
+            controller.dispose()
+        } finally {
+            workRoot.deleteRecursively()
+        }
+    }
 }

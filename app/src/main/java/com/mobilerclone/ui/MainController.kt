@@ -1,5 +1,9 @@
 package com.mobilerclone.ui
 
+import com.mobilerclone.cache.FolderCacheStatus
+import com.mobilerclone.cache.FolderMediaCacheManager
+import com.mobilerclone.cache.MediaCacheConfig
+import com.mobilerclone.cache.MediaCacheManifest
 import com.mobilerclone.rclone.BackendTemplate
 import com.mobilerclone.rclone.ClipboardEntry
 import com.mobilerclone.rclone.ClipboardMode
@@ -16,6 +20,7 @@ import com.mobilerclone.rclone.TransferJob
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -80,6 +85,9 @@ data class MainUiState(
     val sortOrder: SortOrder = SortOrder.NAME_ASC,
     val viewMode: ExplorerViewMode = ExplorerViewMode.LIST,
     val gridConfig: GridViewConfig = GridViewConfig(),
+    val mediaCacheConfig: MediaCacheConfig = MediaCacheConfig(),
+    val folderCacheStatus: FolderCacheStatus? = null,
+    val currentFolderCacheManifest: MediaCacheManifest = MediaCacheManifest(),
     val selectedPaths: Set<String> = emptySet(),
     val clipboard: ClipboardState? = null,
     val isLoadingFiles: Boolean = false,
@@ -98,11 +106,16 @@ data class MainUiState(
 ) {
     val visibleEntries: List<FileEntry>
         get() {
-            val filtered = if (searchQuery.isBlank()) {
+            val nonHidden = if (mediaCacheConfig.showHiddenCacheFolders) {
                 entries
             } else {
+                entries.filterNot { RcloneConfigHelper.isHiddenMediaCacheFolder(it) }
+            }
+            val filtered = if (searchQuery.isBlank()) {
+                nonHidden
+            } else {
                 val q = searchQuery.trim().lowercase()
-                entries.filter { it.name.lowercase().contains(q) }
+                nonHidden.filter { it.name.lowercase().contains(q) }
             }
             val dirs = filtered.filter { it.isDir }
             val files = filtered.filterNot { it.isDir }
@@ -129,14 +142,24 @@ class MainController(
     private val initializer: suspend () -> Unit = {},
     dispatcher: CoroutineDispatcher = Dispatchers.Main.immediate,
     initialGridConfig: GridViewConfig = GridViewConfig(),
-    private val onGridConfigChanged: (GridViewConfig) -> Unit = {}
+    private val onGridConfigChanged: (GridViewConfig) -> Unit = {},
+    private val mediaCacheManager: FolderMediaCacheManager? = null,
+    initialMediaCacheConfig: MediaCacheConfig = MediaCacheConfig(),
+    private val onMediaCacheConfigChanged: (MediaCacheConfig) -> Unit = {}
 ) {
     private val scope = CoroutineScope(SupervisorJob() + dispatcher)
-    private val _state = MutableStateFlow(MainUiState(gridConfig = initialGridConfig.normalized()))
+    private val _state = MutableStateFlow(
+        MainUiState(
+            gridConfig = initialGridConfig.normalized(),
+            mediaCacheConfig = initialMediaCacheConfig.normalized()
+        )
+    )
     val state: StateFlow<MainUiState> = _state.asStateFlow()
 
     private val _events = MutableSharedFlow<UiEvent>(extraBufferCapacity = 16)
     val events: SharedFlow<UiEvent> = _events.asSharedFlow()
+
+    private var folderCacheJob: Job? = null
 
     fun start() {
         scope.launch {
@@ -207,6 +230,113 @@ class MainController(
         _state.update { it.copy(viewMode = ExplorerViewMode.LIST) }
     }
 
+    fun updateMediaCacheConfig(config: MediaCacheConfig) {
+        val normalized = config.normalized()
+        _state.update { it.copy(mediaCacheConfig = normalized) }
+        onMediaCacheConfigChanged(normalized)
+        val s = _state.value
+        if (normalized.enabled) {
+            triggerFolderCacheSync(s.currentRemote, s.currentPath, s.entries, forceRetryReadOnly = true)
+        } else {
+            folderCacheJob?.cancel()
+            folderCacheJob = null
+            _state.update {
+                it.copy(
+                    folderCacheStatus = null,
+                    currentFolderCacheManifest = MediaCacheManifest()
+                )
+            }
+        }
+    }
+
+    fun syncCurrentFolderCacheNow() {
+        val s = _state.value
+        if (!s.mediaCacheConfig.enabled) {
+            _state.update { it.copy(statusMessage = "Enable .img media caching first") }
+            return
+        }
+        triggerFolderCacheSync(s.currentRemote, s.currentPath, s.entries, forceRetryReadOnly = true)
+    }
+
+    fun cancelCurrentFolderCacheSync() {
+        folderCacheJob?.cancel()
+        folderCacheJob = null
+        _state.update { s ->
+            s.copy(
+                folderCacheStatus = s.folderCacheStatus?.copy(isSyncing = false, currentFileName = ""),
+                statusMessage = "Stopped .img cache sync"
+            )
+        }
+    }
+
+    fun clearCurrentFolderCache() {
+        val manager = mediaCacheManager ?: return
+        val s = _state.value
+        folderCacheJob?.cancel()
+        folderCacheJob = null
+        scope.launch {
+            val removed = manager.clearFolderCache(s.currentRemote, s.currentPath)
+            _state.update {
+                it.copy(
+                    folderCacheStatus = null,
+                    currentFolderCacheManifest = MediaCacheManifest(),
+                    statusMessage = if (removed) "Cleared .img cache for this folder" else "No .img cache found in this folder"
+                )
+            }
+            loadDirectoryInternal(s.currentRemote, s.currentPath, skipAutoCacheSync = true)
+        }
+    }
+
+    private fun triggerFolderCacheSync(
+        remote: String,
+        path: String,
+        entries: List<FileEntry>,
+        forceRetryReadOnly: Boolean = false
+    ) {
+        val manager = mediaCacheManager ?: return
+        val cfg = _state.value.mediaCacheConfig
+        folderCacheJob?.cancel()
+        folderCacheJob = null
+
+        if (!cfg.enabled || RcloneConfigHelper.isInsideMediaCachePath(path)) {
+            _state.update {
+                it.copy(
+                    folderCacheStatus = null,
+                    currentFolderCacheManifest = MediaCacheManifest()
+                )
+            }
+            return
+        }
+
+        folderCacheJob = scope.launch {
+            manager.syncFolder(
+                remote = remote,
+                folderPath = path,
+                folderEntries = entries,
+                config = cfg,
+                forceRetryReadOnly = forceRetryReadOnly,
+                onManifestUpdated = { manifest ->
+                    _state.update { cur ->
+                        if (cur.currentRemote == remote && cur.currentPath == path) {
+                            cur.copy(currentFolderCacheManifest = manifest)
+                        } else {
+                            cur
+                        }
+                    }
+                },
+                onProgress = { status ->
+                    _state.update { cur ->
+                        if (cur.currentRemote == remote && cur.currentPath == path) {
+                            cur.copy(folderCacheStatus = status)
+                        } else {
+                            cur
+                        }
+                    }
+                }
+            )
+        }
+    }
+
     fun refreshRemotes() {
         scope.launch {
             runCatching { backend.listRemotes() }
@@ -250,8 +380,21 @@ class MainController(
         scope.launch { loadDirectoryInternal(s.currentRemote, s.currentPath) }
     }
 
-    private suspend fun loadDirectoryInternal(remote: String, path: String) {
-        _state.update { it.copy(isLoadingFiles = true, errorMessage = null) }
+    private suspend fun loadDirectoryInternal(
+        remote: String,
+        path: String,
+        skipAutoCacheSync: Boolean = false
+    ) {
+        folderCacheJob?.cancel()
+        folderCacheJob = null
+        _state.update {
+            it.copy(
+                isLoadingFiles = true,
+                errorMessage = null,
+                folderCacheStatus = null,
+                currentFolderCacheManifest = MediaCacheManifest()
+            )
+        }
         runCatching { backend.list(remote, path) }
             .onSuccess { items ->
                 _state.update {
@@ -261,6 +404,9 @@ class MainController(
                         entries = items,
                         isLoadingFiles = false
                     )
+                }
+                if (!skipAutoCacheSync) {
+                    triggerFolderCacheSync(remote, path, items)
                 }
             }
             .onFailure { err ->
@@ -550,18 +696,48 @@ class MainController(
         }
     }
 
-    fun openFile(entry: FileEntry, forcedStrategy: OpenStrategy? = null, alwaysChoose: Boolean = false) {
+    fun openFile(
+        entry: FileEntry,
+        forcedStrategy: OpenStrategy? = null,
+        alwaysChoose: Boolean = false,
+        forceOriginal: Boolean = false
+    ) {
         if (entry.isDir) {
             navigateToPath(entry.path)
             return
         }
-        val strategy = forcedStrategy ?: RcloneConfigHelper.chooseOpenStrategy(entry)
-        val remote = _state.value.currentRemote
+        val stateSnap = _state.value
+        val remote = stateSnap.currentRemote
+        val targetEntry = if (!forceOriginal &&
+            stateSnap.mediaCacheConfig.enabled &&
+            stateSnap.mediaCacheConfig.preferCachedWhenOpening
+        ) {
+            val cachedRecord = stateSnap.currentFolderCacheManifest.entries[entry.name]
+            if (cachedRecord != null && cachedRecord.cachedFileName.isNotBlank()) {
+                val cachedPath = RcloneConfigHelper.joinPath(
+                    RcloneConfigHelper.mediaCacheDirPath(stateSnap.currentPath),
+                    cachedRecord.cachedFileName
+                )
+                entry.copy(
+                    name = cachedRecord.cachedFileName,
+                    path = cachedPath,
+                    size = if (cachedRecord.cachedSize > 0) cachedRecord.cachedSize else entry.size,
+                    mimeType = cachedRecord.cachedMimeType.ifBlank { entry.mimeType },
+                    modTimeMillis = if (cachedRecord.updatedAtMillis > 0) cachedRecord.updatedAtMillis else entry.modTimeMillis
+                )
+            } else {
+                entry
+            }
+        } else {
+            entry
+        }
+
+        val strategy = forcedStrategy ?: RcloneConfigHelper.chooseOpenStrategy(targetEntry)
         when (strategy) {
-            OpenStrategy.IN_APP_TEXT_EDITOR -> openTextEditor(entry)
+            OpenStrategy.IN_APP_TEXT_EDITOR -> openTextEditor(targetEntry)
             OpenStrategy.HTTP_STREAM -> {
                 scope.launch {
-                    runCatching { backend.registerStream(remote, entry.path) }
+                    runCatching { backend.registerStream(remote, targetEntry.path) }
                         .onSuccess { reg ->
                             _state.update { it.copy(activeStream = reg, statusMessage = "Streaming ${reg.fileName}") }
                             _events.tryEmit(UiEvent.OpenStreamUrl(reg, alwaysChoose))
@@ -570,10 +746,10 @@ class MainController(
                 }
             }
             OpenStrategy.PROXY_CONTENT_URI -> {
-                _events.tryEmit(UiEvent.OpenProxyContent(remote, entry, alwaysChoose))
+                _events.tryEmit(UiEvent.OpenProxyContent(remote, targetEntry, alwaysChoose))
             }
             OpenStrategy.DOWNLOAD_CACHE -> {
-                _events.tryEmit(UiEvent.DownloadAndOpen(remote, entry, alwaysChoose))
+                _events.tryEmit(UiEvent.DownloadAndOpen(remote, targetEntry, alwaysChoose))
             }
         }
     }

@@ -170,4 +170,22 @@ class RcloneConfigHelperTest {
         assertFalse(k1 == kDiffRemote)
         assertFalse(k1 == kDiffMod)
     }
+
+    @Test
+    fun videoAndMediaCachePathGuards() {
+        assertTrue(RcloneConfigHelper.isVideoEntry(FileEntry("movie.mp4", "movie.mp4", 1024, "video/mp4")))
+        assertTrue(RcloneConfigHelper.isVideoEntry(FileEntry("clip.MKV", "clip.MKV", 1024, "application/octet-stream")))
+        assertFalse(RcloneConfigHelper.isVideoEntry(FileEntry("videos.mp4", "videos.mp4", 0, "inode/directory", isDir = true)))
+        assertFalse(RcloneConfigHelper.isVideoEntry(FileEntry("photo.jpg", "photo.jpg", 1024, "image/jpeg")))
+
+        assertTrue(RcloneConfigHelper.isHiddenMediaCacheFolder(FileEntry(".img", "Photos/.img", 0, "inode/directory", isDir = true)))
+        assertFalse(RcloneConfigHelper.isHiddenMediaCacheFolder(FileEntry(".img", "Photos/.img", 12, "text/plain", isDir = false)))
+
+        assertTrue(RcloneConfigHelper.isInsideMediaCachePath(".img"))
+        assertTrue(RcloneConfigHelper.isInsideMediaCachePath("Photos/.img"))
+        assertTrue(RcloneConfigHelper.isInsideMediaCachePath("Photos/.img/sub"))
+        assertFalse(RcloneConfigHelper.isInsideMediaCachePath("Photos/my.img.backup"))
+        assertEquals("Photos/.img", RcloneConfigHelper.mediaCacheDirPath("Photos"))
+        assertEquals(".img", RcloneConfigHelper.mediaCacheDirPath(""))
+    }
 }

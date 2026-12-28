@@ -95,9 +95,16 @@ open class ThumbnailCacheCore<T : Any>(
     /**
      * Synchronous L1 cache lookup so already-decoded tiles paint immediately without flicker.
      */
-    fun peekMemory(remote: String, entry: FileEntry, targetPx: Int): T? {
-        if (!RcloneConfigHelper.isImageEntry(entry) || targetPx <= 0) return null
-        val key = RcloneConfigHelper.thumbnailCacheKey(remote, entry, targetPx)
+    fun peekMemory(
+        remote: String,
+        entry: FileEntry,
+        targetPx: Int,
+        cachedRemotePath: String? = null
+    ): T? {
+        val canPreview = RcloneConfigHelper.isImageEntry(entry) ||
+            (RcloneConfigHelper.isVideoEntry(entry) && !cachedRemotePath.isNullOrBlank())
+        if (!canPreview || targetPx <= 0) return null
+        val key = computeKey(remote, entry, targetPx, cachedRemotePath)
         return memoryCache.get(key)
     }
 
@@ -105,13 +112,21 @@ open class ThumbnailCacheCore<T : Any>(
      * Loads a downsampled thumbnail for [entry] on [remote], checking:
      * 1) In-memory LRU cache
      * 2) On-disk thumbnail cache
-     * 3) Direct local storage file (when remote == "local" and readable)
-     * 4) Already-downloaded full image in open_cache
-     * 5) Bounded concurrent download via [RcloneBackend.downloadLocal] (works on crypt/cloud remotes)
+     * 3) `.img/` compressed image or video poster (when [cachedRemotePath] is provided)
+     * 4) Direct local storage file (when remote == "local" and readable)
+     * 5) Already-downloaded full image in open_cache
+     * 6) Bounded concurrent download via [RcloneBackend.downloadLocal] (works on crypt/cloud remotes)
      */
-    suspend fun loadThumbnail(remote: String, entry: FileEntry, targetPx: Int): T? {
-        if (!RcloneConfigHelper.isImageEntry(entry) || targetPx <= 0) return null
-        val key = RcloneConfigHelper.thumbnailCacheKey(remote, entry, targetPx)
+    suspend fun loadThumbnail(
+        remote: String,
+        entry: FileEntry,
+        targetPx: Int,
+        cachedRemotePath: String? = null
+    ): T? {
+        val isImage = RcloneConfigHelper.isImageEntry(entry)
+        val isVideoWithPoster = RcloneConfigHelper.isVideoEntry(entry) && !cachedRemotePath.isNullOrBlank()
+        if ((!isImage && !isVideoWithPoster) || targetPx <= 0) return null
+        val key = computeKey(remote, entry, targetPx, cachedRemotePath)
 
         memoryCache.get(key)?.let { return it }
 
@@ -140,7 +155,7 @@ open class ThumbnailCacheCore<T : Any>(
                     memoryCache.get(key)?.let { return it }
 
                     val decoded = withContext(ioDispatcher) {
-                        resolveAndDecode(remote, entry, key, targetPx)
+                        resolveAndDecode(remote, entry, key, targetPx, cachedRemotePath, isImage)
                     } ?: return null
 
                     withContext(ioDispatcher) {
@@ -157,12 +172,32 @@ open class ThumbnailCacheCore<T : Any>(
         }
     }
 
+    private fun computeKey(
+        remote: String,
+        entry: FileEntry,
+        targetPx: Int,
+        cachedRemotePath: String?
+    ): String {
+        val base = RcloneConfigHelper.thumbnailCacheKey(remote, entry, targetPx)
+        return if (cachedRemotePath.isNullOrBlank()) base else "${base}_c"
+    }
+
     private suspend fun resolveAndDecode(
         remote: String,
         entry: FileEntry,
         key: String,
-        targetPx: Int
+        targetPx: Int,
+        cachedRemotePath: String?,
+        isImage: Boolean
     ): T? {
+        // Fast path 0: compressed image or video poster already stored inside the folder's `.img/`
+        if (!cachedRemotePath.isNullOrBlank()) {
+            decodeFromRemoteOrLocalPath(remote, cachedRemotePath, key, targetPx)?.let { return it }
+            if (!isImage) return null // Don't attempt bitmap decode of raw video file
+        }
+
+        if (!isImage) return null
+
         // Fast path 1: local storage direct decode without copying
         if (remote == "local" && localStorageRoot != null) {
             val localFile = resolveSafeLocalFile(localStorageRoot, entry.path)
@@ -185,10 +220,26 @@ open class ThumbnailCacheCore<T : Any>(
         }
 
         // Remote download path (handles S3, WebDAV, Google Drive, crypt, etc.)
+        return decodeFromRemoteOrLocalPath(remote, entry.path, key, targetPx)
+    }
+
+    private suspend fun decodeFromRemoteOrLocalPath(
+        remote: String,
+        remoteRelPath: String,
+        key: String,
+        targetPx: Int
+    ): T? {
+        if (remote == "local" && localStorageRoot != null) {
+            val localFile = resolveSafeLocalFile(localStorageRoot, remoteRelPath)
+            if (localFile != null && localFile.exists() && localFile.isFile && localFile.canRead()) {
+                val decoded = runCatching { decoder(localFile, targetPx) }.getOrNull()
+                if (decoded != null) return decoded
+            }
+        }
         thumbDir.mkdirs()
         val tmpFile = File(thumbDir, "dl_${key}_${UUID.randomUUID()}.tmp")
         return try {
-            backend.downloadLocal(remote, entry.path, tmpFile.absolutePath)
+            backend.downloadLocal(remote, remoteRelPath, tmpFile.absolutePath)
             if (!tmpFile.exists() || tmpFile.length() == 0L) {
                 null
             } else {
