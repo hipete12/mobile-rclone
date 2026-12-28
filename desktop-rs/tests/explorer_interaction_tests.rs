@@ -715,3 +715,69 @@ fn ctrl_c_x_v_z_a_f2_delete_and_drag_drop_move_with_undo() {
         "double-click on folder in Grid View from empty selection must navigate into it"
     );
 }
+
+#[test]
+fn grid_view_renders_pictures_above_folders_and_other_files() {
+    let mut h = Harness::new();
+    h.state.entries = vec![
+        FileEntry {
+            name: "AlbumFolder".into(),
+            path: "AlbumFolder".into(),
+            size: 0,
+            mime_type: "inode/directory".into(),
+            mod_time_millis: 100,
+            is_dir: true,
+        },
+        FileEntry {
+            name: "notes.txt".into(),
+            path: "notes.txt".into(),
+            size: 50,
+            mime_type: "text/plain".into(),
+            mod_time_millis: 200,
+            is_dir: false,
+        },
+        FileEntry {
+            name: "alpha_pic.jpg".into(),
+            path: "alpha_pic.jpg".into(),
+            size: 1024,
+            mime_type: "image/jpeg".into(),
+            mod_time_millis: 300,
+            is_dir: false,
+        },
+        FileEntry {
+            name: "beta_pic.png".into(),
+            path: "beta_pic.png".into(),
+            size: 2048,
+            mime_type: "image/png".into(),
+            mod_time_millis: 400,
+            is_dir: false,
+        },
+    ];
+
+    h.state.enter_grid_view(
+        mobile_rclone_desktop::models::GridViewConfig::default(),
+        false,
+    );
+    let out = h.step(vec![], Modifiers::NONE, 0.2);
+
+    let pic_a_pos = find_text_center(&out, "alpha_pic.jpg").expect("alpha_pic.jpg painted");
+    let pic_b_pos = find_text_center(&out, "beta_pic.png").expect("beta_pic.png painted");
+    let sep_pos = find_text_center(&out, "Folders & Other Files").expect("section divider painted");
+    let folder_pos = find_text_center(&out, "AlbumFolder").expect("AlbumFolder painted");
+    let note_pos = find_text_center(&out, "notes.txt").expect("notes.txt painted");
+
+    assert!(
+        pic_a_pos.y < sep_pos.y && pic_b_pos.y < sep_pos.y,
+        "Pictures must render in top section above divider: pic_a={:?}, pic_b={:?}, sep={:?}",
+        pic_a_pos,
+        pic_b_pos,
+        sep_pos
+    );
+    assert!(
+        sep_pos.y < folder_pos.y && sep_pos.y < note_pos.y,
+        "Folders & Other Files must render cleanly below pictures divider: sep={:?}, folder={:?}, note={:?}",
+        sep_pos,
+        folder_pos,
+        note_pos
+    );
+}

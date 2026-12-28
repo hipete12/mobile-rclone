@@ -1,34 +1,23 @@
-name: Build & Test mobile-rclone
+name: CI & Release
 
 on:
-  push:
-    branches: [ main ]
-    tags: [ 'v*' ]
   pull_request:
     branches: [ main ]
+  push:
+    tags: [ 'v*' ]
   workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: write
 
 jobs:
-  go-core-tests:
-    name: Go Core & Custom Endpoint Integration Tests
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
-        with:
-          go-version: '1.24'
-          cache-dependency-path: go-core/go.sum
-      - name: Run Go tests with race detector
-        working-directory: go-core
-        run: go test -v -race ./...
-
-  android-apk-and-tests:
-    name: Android Unit Tests & APK Build
-    runs-on: ubuntu-latest
-    needs: [ go-core-tests ]
+  android:
+    name: Go Core & Android APK
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
 
@@ -39,15 +28,19 @@ jobs:
 
       - uses: actions/setup-go@v5
         with:
-          go-version: '1.24'
+          go-version-file: go-core/go.mod
           cache-dependency-path: go-core/go.sum
+
+      - name: Run Go core & custom endpoint tests
+        working-directory: go-core
+        run: go test -v -race ./...
 
       - name: Setup Android SDK & NDK
         uses: android-actions/setup-android@v3
         with:
           packages: 'platforms;android-35 build-tools;35.0.0 ndk;27.3.13750724'
 
-      - name: Cross-compile embedded Go rclone bridge (arm64-v8a & armeabi-v7a)
+      - name: Cross-compile embedded Go bridge (arm64-v8a & armeabi-v7a)
         env:
           ABIS: "arm64-v8a armeabi-v7a"
         run: ./scripts/build-go.sh
@@ -58,30 +51,166 @@ jobs:
       - name: Build Debug APK
         run: ./gradlew assembleDebug
 
-      - name: Prepare release assets
+      - name: Stage APK artifact
         run: |
-          mkdir -p dist
+          mkdir -p dist-apk
           TAG="${GITHUB_REF_NAME:-dev}"
           TAG="${TAG//\//-}"
-          cp app/build/outputs/apk/debug/app-debug.apk "dist/mobile-rclone-${TAG}-universal-debug.apk"
-          (cd dist && sha256sum "mobile-rclone-${TAG}-universal-debug.apk" > SHA256SUMS.txt)
+          cp app/build/outputs/apk/debug/app-debug.apk "dist-apk/mobile-rclone-${TAG}-universal-debug.apk"
 
-      - name: Upload Debug APK artifact
+      - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: mobile-rclone-debug-apk
-          path: dist/*
+          path: dist-apk/*.apk
+          if-no-files-found: error
 
-      - name: Publish GitHub Release on version tag
-        if: startsWith(github.ref, 'refs/tags/v')
+  linux:
+    name: Linux Desktop (AppImage + Tests)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go-core/go.mod
+          cache-dependency-path: go-core/go.sum
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install headless Xvfb, OpenGL & font dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb libgl1 libegl1 libxkbcommon0 libxcb1 mesa-utils python3-pil \
+            fonts-noto-cjk fonts-ipafont-gothic fonts-dejavu-core fonts-freefont-ttf fonts-tlwg-loma-otf
+
+      - name: Build Go FFI bridge (librclonebridge.so)
+        run: bash scripts/build-desktop-go.sh
+
+      - name: Run Rust unit & live Go FFI integration tests
+        working-directory: desktop-rs
+        run: cargo test -- --test-threads=1
+
+      - name: Build Linux AppImage
+        run: bash scripts/build-appimage.sh
+
+      - name: Verify AppImage launches and renders GUI tour under Xvfb
+        run: |
+          mkdir -p /tmp/ci_demo_root /tmp/ci_demo_data /tmp/ci_shots
+          python3 -c '
+          from pathlib import Path
+          from PIL import Image
+          root = Path("/tmp/ci_demo_root")
+          (root / "Notes").mkdir(exist_ok=True)
+          (root / "中文资料库").mkdir(exist_ok=True)
+          (root / "日本語フォルダ").mkdir(exist_ok=True)
+          (root / "hello.md").write_text("# CI Smoke Test\n中文测试 / 日本語テスト / 한국어 / Привет\n", encoding="utf-8")
+          Image.new("RGB", (400, 700), (30, 140, 210)).save(root / "portrait.png")
+          Image.new("RGB", (800, 360), (220, 110, 45)).save(root / "landscape.jpg")
+          '
+          APPIMAGE_EXTRACT_AND_RUN=1 timeout 90s xvfb-run -a -s "-screen 0 1280x860x24" \
+            env LIBGL_ALWAYS_SOFTWARE=1 MESA_GL_VERSION_OVERRIDE=3.3 \
+            ./dist-desktop/mobile-rclone-x86_64.AppImage \
+            --data-dir /tmp/ci_demo_data \
+            --local-root /tmp/ci_demo_root \
+            --screenshot-tour /tmp/ci_shots
+          test -s /tmp/ci_shots/01_explorer_list.png
+          test -s /tmp/ci_shots/03_masonry_grid.png
+          test -s /tmp/ci_shots/04_fullscreen_grid.png
+
+      - name: Upload Linux AppImage artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: mobile-rclone-linux-appimage
+          path: dist-desktop/mobile-rclone-x86_64.AppImage
+          if-no-files-found: error
+
+  windows:
+    name: Windows Desktop (NSIS Installer + Tests)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go-core/go.mod
+          cache-dependency-path: go-core/go.sum
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Ensure MinGW-w64 GCC & NSIS are available
+        shell: pwsh
+        run: |
+          if (-not (Get-Command gcc -ErrorAction SilentlyContinue)) {
+            choco install mingw -y --no-progress
+          }
+          if (-not (Get-Command makensis -ErrorAction SilentlyContinue) -and -not (Test-Path "C:\Program Files (x86)\NSIS\makensis.exe")) {
+            choco install nsis -y --no-progress
+          }
+
+      - name: Build Go DLL, run Rust tests, and package Windows NSIS installer
+        shell: pwsh
+        run: .\scripts\build-windows.ps1
+
+      - name: Verify installer executable exists
+        shell: pwsh
+        run: |
+          $exe = "dist-desktop\mobile-rclone-desktop-setup-x64.exe"
+          if (-not (Test-Path $exe)) { throw "Missing installer: $exe" }
+          if ((Get-Item $exe).Length -lt 1000000) { throw "Installer unexpectedly small" }
+
+      - name: Upload Windows Installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: mobile-rclone-windows-installer
+          path: dist-desktop/mobile-rclone-desktop-setup-x64.exe
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release (APK, AppImage, Windows Installer)
+    runs-on: ubuntu-24.04
+    needs: [android, linux, windows]
+    if: startsWith(github.ref, 'refs/tags/v')
+    steps:
+      - name: Download Android APK
+        uses: actions/download-artifact@v4
+        with:
+          name: mobile-rclone-debug-apk
+          path: release-assets
+
+      - name: Download Linux AppImage
+        uses: actions/download-artifact@v4
+        with:
+          name: mobile-rclone-linux-appimage
+          path: release-assets
+
+      - name: Download Windows Installer
+        uses: actions/download-artifact@v4
+        with:
+          name: mobile-rclone-windows-installer
+          path: release-assets
+
+      - name: Publish all three artifacts to GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           TAG="${GITHUB_REF_NAME}"
-          if gh release view "${TAG}" >/dev/null 2>&1; then
-            gh release upload "${TAG}" dist/* --clobber
+          mkdir -p upload-assets
+          cp release-assets/*.apk "upload-assets/mobile-rclone-${TAG}-universal-debug.apk"
+          cp release-assets/mobile-rclone-x86_64.AppImage "upload-assets/mobile-rclone-${TAG}-x86_64.AppImage"
+          cp release-assets/mobile-rclone-desktop-setup-x64.exe "upload-assets/mobile-rclone-${TAG}-windows-x64-setup.exe"
+          (cd upload-assets && sha256sum * > SHA256SUMS.txt)
+          ls -lh upload-assets/
+          if gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" upload-assets/* --repo "${GITHUB_REPOSITORY}" --clobber
           else
-            gh release create "${TAG}" dist/* \
+            PRERELEASE_FLAG=""
+            if [[ "${TAG}" == *-* ]]; then
+              PRERELEASE_FLAG="--prerelease"
+            fi
+            gh release create "${TAG}" upload-assets/* \
+              --repo "${GITHUB_REPOSITORY}" \
               --title "mobile-rclone ${TAG}" \
+              ${PRERELEASE_FLAG} \
               --generate-notes
           fi

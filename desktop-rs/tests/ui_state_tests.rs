@@ -168,3 +168,112 @@ fn desktop_settings_clamping_and_always_use_app_persistence() {
         assert_eq!(mode, 0o600, "PQ seed file must be owner-read/write only (0600)");
     }
 }
+
+#[test]
+fn grid_view_orders_pictures_at_top_and_media_cache_diff_images_first() {
+    use mobile_rclone_desktop::backend::FfiRcloneBackend;
+    use mobile_rclone_desktop::media_cache::FolderMediaCacheManager;
+    use mobile_rclone_desktop::models::{ExplorerViewMode, MediaCacheManifest};
+    use mobile_rclone_desktop::state::DesktopAppState;
+    use mobile_rclone_desktop::thumbnail_cache::ThumbnailCache;
+    use std::collections::HashSet;
+    use std::sync::Arc;
+
+    let tmp = TempDir::new().unwrap();
+    let local = TempDir::new().unwrap();
+    let paths = DesktopPaths::resolve(Some(tmp.path()), Some(local.path()));
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let backend: Arc<dyn mobile_rclone_desktop::backend::RcloneBackend> =
+        Arc::new(FfiRcloneBackend::load(None).expect("load FFI bridge"));
+    let thumb_cache = Arc::new(ThumbnailCache::new(
+        Arc::clone(&backend),
+        &paths.cache_dir,
+        Some(local.path().to_path_buf()),
+        2,
+        16,
+        1024 * 1024,
+    ));
+    let compressor = Arc::new(mobile_rclone_desktop::media_cache::RustMediaCompressor);
+    let cache_mgr = Arc::new(FolderMediaCacheManager::new(
+        Arc::clone(&backend),
+        compressor,
+        &paths.cache_dir,
+        Some(local.path().to_path_buf()),
+    ));
+    let mut app = DesktopAppState::new(backend, paths, rt.handle().clone(), thumb_cache, cache_mgr);
+
+    app.entries = vec![
+        FileEntry {
+            name: "AlbumFolder".into(),
+            path: "AlbumFolder".into(),
+            size: 0,
+            mime_type: "inode/directory".into(),
+            mod_time_millis: 100,
+            is_dir: true,
+        },
+        FileEntry {
+            name: "notes.md".into(),
+            path: "notes.md".into(),
+            size: 120,
+            mime_type: "text/markdown".into(),
+            mod_time_millis: 200,
+            is_dir: false,
+        },
+        FileEntry {
+            name: "clip.mp4".into(),
+            path: "clip.mp4".into(),
+            size: 5000,
+            mime_type: "video/mp4".into(),
+            mod_time_millis: 300,
+            is_dir: false,
+        },
+        FileEntry {
+            name: "z_photo.png".into(),
+            path: "z_photo.png".into(),
+            size: 2048,
+            mime_type: "image/png".into(),
+            mod_time_millis: 400,
+            is_dir: false,
+        },
+        FileEntry {
+            name: "a_photo.jpg".into(),
+            path: "a_photo.jpg".into(),
+            size: 1024,
+            mime_type: "image/jpeg".into(),
+            mod_time_millis: 500,
+            is_dir: false,
+        },
+    ];
+
+    // List View keeps folders first, then files sorted alphabetically.
+    app.view_mode = ExplorerViewMode::List;
+    let list_names: Vec<String> = app.visible_entries().into_iter().map(|e| e.name).collect();
+    assert_eq!(
+        list_names,
+        vec!["AlbumFolder", "a_photo.jpg", "clip.mp4", "notes.md", "z_photo.png"]
+    );
+
+    // Grid View renders pictures first at the top, followed by videos, folders, then other files.
+    app.enter_grid_view(GridViewConfig::default(), false);
+    let grid_names: Vec<String> = app.visible_entries().into_iter().map(|e| e.name).collect();
+    assert_eq!(
+        grid_names,
+        vec!["a_photo.jpg", "z_photo.png", "clip.mp4", "AlbumFolder", "notes.md"]
+    );
+
+    // .img background cache diff also schedules images from top to bottom before videos.
+    let diff = FolderMediaCacheManager::compute_folder_diff(
+        &app.entries,
+        &MediaCacheManifest::default(),
+        &HashSet::new(),
+        &MediaCacheConfig {
+            enabled: true,
+            ..Default::default()
+        },
+    );
+    let diff_names: Vec<String> = diff.to_process.into_iter().map(|e| e.name).collect();
+    assert_eq!(diff_names, vec!["a_photo.jpg", "z_photo.png", "clip.mp4"]);
+}

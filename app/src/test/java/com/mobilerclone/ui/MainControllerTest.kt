@@ -860,4 +860,38 @@ class MainControllerTest {
         assertTrue(recorded != null && recorded.operation == "upload")
         controller.dispose()
     }
+
+    @Test
+    fun `grid view orders pictures at top before videos folders and other files`() = runTest {
+        val backend = FakeRcloneBackend()
+        backend.files["local"]!!["AlbumFolder"] = null
+        backend.files["local"]!!["notes.md"] = "hello".toByteArray()
+        backend.files["local"]!!["clip.mp4"] = ByteArray(100)
+        backend.files["local"]!!["z_photo.png"] = ByteArray(100)
+        backend.files["local"]!!["a_photo.jpg"] = ByteArray(100)
+
+        val controller = MainController(
+            backend = backend,
+            dispatcher = StandardTestDispatcher(testScheduler)
+        )
+        controller.start()
+        advanceUntilIdle()
+
+        // List View keeps folders first
+        assertEquals(ExplorerViewMode.LIST, controller.state.value.viewMode)
+        val listNames = controller.state.value.visibleEntries.map { it.name }
+        assertEquals(
+            listOf("AlbumFolder", "Documents", "Movies", "a_photo.jpg", "clip.mp4", "guide.pdf", "notes.md", "z_photo.png"),
+            listNames
+        )
+
+        // Grid View puts pictures at the top, followed by videos, folders, and other files
+        controller.enterGridView(GridViewConfig())
+        val gridNames = controller.state.value.visibleEntries.map { it.name }
+        assertEquals(
+            listOf("a_photo.jpg", "z_photo.png", "clip.mp4", "AlbumFolder", "Documents", "Movies", "guide.pdf", "notes.md"),
+            gridNames
+        )
+        controller.dispose()
+    }
 }

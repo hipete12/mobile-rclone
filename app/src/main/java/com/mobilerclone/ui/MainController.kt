@@ -118,15 +118,25 @@ data class MainUiState(
                 val q = searchQuery.trim().lowercase()
                 nonHidden.filter { it.name.lowercase().contains(q) }
             }
-            val dirs = filtered.filter { it.isDir }
-            val files = filtered.filterNot { it.isDir }
             val cmp: Comparator<FileEntry> = when (sortOrder) {
                 SortOrder.NAME_ASC -> compareBy(String.CASE_INSENSITIVE_ORDER) { it.name }
                 SortOrder.NAME_DESC -> compareByDescending(String.CASE_INSENSITIVE_ORDER) { it.name }
                 SortOrder.SIZE_DESC -> compareByDescending<FileEntry> { it.size }.thenBy(String.CASE_INSENSITIVE_ORDER) { it.name }
                 SortOrder.MODIFIED_DESC -> compareByDescending<FileEntry> { it.modTimeMillis }.thenBy(String.CASE_INSENSITIVE_ORDER) { it.name }
             }
-            return dirs.sortedWith(cmp) + files.sortedWith(cmp)
+            return if (viewMode == ExplorerViewMode.GRID) {
+                val pictures = filtered.filter { !it.isDir && RcloneConfigHelper.isImageEntry(it) }.sortedWith(cmp)
+                val videos = filtered.filter { !it.isDir && RcloneConfigHelper.isVideoEntry(it) }.sortedWith(cmp)
+                val dirs = filtered.filter { it.isDir }.sortedWith(cmp)
+                val otherFiles = filtered.filter {
+                    !it.isDir && !RcloneConfigHelper.isImageEntry(it) && !RcloneConfigHelper.isVideoEntry(it)
+                }.sortedWith(cmp)
+                pictures + videos + dirs + otherFiles
+            } else {
+                val dirs = filtered.filter { it.isDir }
+                val files = filtered.filterNot { it.isDir }
+                dirs.sortedWith(cmp) + files.sortedWith(cmp)
+            }
         }
 }
 
