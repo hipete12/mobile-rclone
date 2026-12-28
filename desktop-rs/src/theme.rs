@@ -13,6 +13,7 @@ pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(235, 242, 252);
 pub const TEXT_MUTED: Color32 = Color32::from_rgb(148, 163, 184);
 
 pub fn apply_modern_dark_theme(ctx: &egui::Context) {
+    crate::fonts::install_multilingual_fonts(ctx);
     let mut visuals = Visuals::dark();
     visuals.panel_fill = BG_BASE;
     visuals.window_fill = BG_SURFACE;

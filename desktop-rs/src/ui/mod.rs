@@ -307,7 +307,7 @@ impl DesktopApp {
                     self.state.select_tab(AppTab::Explorer);
                     self.state.create_new_text_file("field_notes.md");
                     if let Some(doc) = &mut self.state.editor_doc {
-                        doc.content = "# mobile-rclone Desktop\n\n- Embedded Go rclone engine over FFI\n- Post-Quantum ML-KEM-1024 + X25519 encrypted vault\n- Uncropped Masonry Grid Viewer & Fullscreen Mode\n- Per-folder .img image & video compression cache\n".to_string();
+                        doc.content = "# mobile-rclone Desktop\n\n- Embedded Go rclone engine over FFI\n- Post-Quantum ML-KEM-1024 + X25519 encrypted vault\n- Uncropped Masonry Grid Viewer & Fullscreen Mode\n- Per-folder .img image & video compression cache\n- Multilingual Unicode: 中文测试 · 繁體中文 · 日本語「写真・動画」 · 한국어 · Привет · Ελληνικά\n".to_string();
                     }
                 }
                 if tour.frames_in_phase >= 8 {

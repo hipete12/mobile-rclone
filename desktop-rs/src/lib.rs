@@ -1,5 +1,6 @@
 pub mod backend;
 pub mod external_open;
+pub mod fonts;
 pub mod helpers;
 pub mod media_cache;
 pub mod models;

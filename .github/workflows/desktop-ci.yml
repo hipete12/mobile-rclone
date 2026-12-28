@@ -30,10 +30,11 @@ jobs:
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Install headless Xvfb & OpenGL test dependencies
+      - name: Install headless Xvfb, OpenGL & multilingual font test dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y xvfb libgl1 libegl1 libxkbcommon0 libxcb1 mesa-utils python3-pil
+          sudo apt-get install -y xvfb libgl1 libegl1 libxkbcommon0 libxcb1 mesa-utils python3-pil \
+            fonts-noto-cjk fonts-ipafont-gothic fonts-dejavu-core fonts-freefont-ttf fonts-tlwg-loma-otf
 
       - name: Build Go FFI bridge (librclonebridge.so)
         run: bash scripts/build-desktop-go.sh
@@ -53,7 +54,9 @@ jobs:
           from PIL import Image
           root = Path("/tmp/ci_demo_root")
           (root / "Notes").mkdir(exist_ok=True)
-          (root / "hello.md").write_text("# CI Smoke Test\n")
+          (root / "中文资料库").mkdir(exist_ok=True)
+          (root / "日本語フォルダ").mkdir(exist_ok=True)
+          (root / "hello.md").write_text("# CI Smoke Test\n中文测试 / 日本語テスト / 한국어 / Привет\n", encoding="utf-8")
           Image.new("RGB", (400, 700), (30, 140, 210)).save(root / "portrait.png")
           Image.new("RGB", (800, 360), (220, 110, 45)).save(root / "landscape.jpg")
           '
