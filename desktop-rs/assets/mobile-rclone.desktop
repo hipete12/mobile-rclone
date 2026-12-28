@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Mobile Rclone Desktop
+GenericName=Cloud & Local File Navigator
+Comment=Fast post-quantum encrypted rclone file navigator with masonry grid view and media caching
+Exec=mobile-rclone-desktop %U
+Icon=mobile-rclone
+Terminal=false
+Categories=Utility;FileTools;FileManager;Network;
+StartupWMClass=mobile-rclone-desktop
+Keywords=rclone;cloud;crypt;files;gdrive;s3;sync;
