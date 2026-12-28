@@ -285,6 +285,81 @@ impl ThumbnailCache {
         decoded
     }
 
+    pub async fn resolve_original_source_file(
+        &self,
+        remote: &str,
+        entry: &FileEntry,
+    ) -> Option<PathBuf> {
+        if remote == "local" {
+            if let Some(root) = &self.local_storage_root {
+                if let Some(local_file) = resolve_safe_local_file(root, &entry.path) {
+                    return Some(local_file);
+                }
+            }
+        }
+        let _ = fs::create_dir_all(&self.open_cache_dir);
+        let dest = self
+            .open_cache_dir
+            .join(cache_key_file_name(remote, entry));
+        let already = fs::metadata(&dest)
+            .map(|m| m.len() > 0 && (entry.size <= 0 || m.len() as i64 == entry.size))
+            .unwrap_or(false);
+        if already {
+            return Some(dest);
+        }
+        if self
+            .backend
+            .download_local(remote, &entry.path, &dest.to_string_lossy())
+            .await
+            .is_ok()
+            && fs::metadata(&dest).map(|m| m.len() > 0).unwrap_or(false)
+        {
+            Some(dest)
+        } else {
+            let _ = fs::remove_file(&dest);
+            None
+        }
+    }
+
+    pub async fn load_viewer_image(
+        &self,
+        remote: &str,
+        entry: &FileEntry,
+        cached_remote_path: Option<&str>,
+        max_dim_px: u32,
+    ) -> Option<(DecodedThumb, Option<PathBuf>)> {
+        if let Some(cached_path) = cached_remote_path.filter(|p| !p.is_empty()) {
+            let key = Self::compute_key(remote, entry, max_dim_px, Some(cached_path));
+            if let Some(decoded) = self
+                .decode_from_remote_or_local(remote, cached_path, &key, max_dim_px)
+                .await
+            {
+                return Some((decoded, None));
+            }
+        }
+        let source = self.resolve_original_source_file(remote, entry).await?;
+        let src_clone = source.clone();
+        let decoded = tokio::task::spawn_blocking(move || decode_sampled_image(&src_clone, max_dim_px))
+            .await
+            .ok()
+            .flatten()?;
+        Some((decoded, Some(source)))
+    }
+
+    pub fn store_memory_thumbnail(
+        &self,
+        remote: &str,
+        entry: &FileEntry,
+        target_px: u32,
+        cached_remote_path: Option<&str>,
+        thumb: Arc<DecodedThumb>,
+    ) {
+        let key = Self::compute_key(remote, entry, target_px, cached_remote_path);
+        if let Ok(mut cache) = self.memory_cache.lock() {
+            cache.put(key, thumb);
+        }
+    }
+
     pub fn clear_memory(&self) {
         if let Ok(mut cache) = self.memory_cache.lock() {
             cache.clear();

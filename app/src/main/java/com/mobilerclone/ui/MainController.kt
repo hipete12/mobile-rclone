@@ -21,6 +21,7 @@ import com.mobilerclone.rclone.TransferJob
 import com.mobilerclone.upload.UploadBatch
 import com.mobilerclone.upload.UploadQueueEvent
 import com.mobilerclone.upload.UploadQueueManager
+import java.io.File
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -74,6 +75,16 @@ data class EditorDocument(
     val isDirty: Boolean get() = content != originalContent
 }
 
+data class ImageViewerState(
+    val remote: String,
+    val folderPath: String,
+    val entries: List<FileEntry>,
+    val currentIndex: Int,
+    val forceOriginalPaths: Set<String> = emptySet()
+) {
+    val currentEntry: FileEntry? get() = entries.getOrNull(currentIndex)
+}
+
 data class MainUiState(
     val isInitializing: Boolean = true,
     val activeTab: AppTab = AppTab.EXPLORER,
@@ -90,6 +101,8 @@ data class MainUiState(
     val viewMode: ExplorerViewMode = ExplorerViewMode.LIST,
     val gridConfig: GridViewConfig = GridViewConfig(),
     val isGridFullScreen: Boolean = false,
+    val useBuiltinImageViewer: Boolean = true,
+    val imageViewer: ImageViewerState? = null,
     val mediaCacheConfig: MediaCacheConfig = MediaCacheConfig(),
     val folderCacheStatus: FolderCacheStatus? = null,
     val backgroundCacheStatus: BackgroundCacheStatus = BackgroundCacheStatus(),
@@ -163,12 +176,15 @@ class MainController(
     private val mediaCacheManager: FolderMediaCacheManager? = null,
     initialMediaCacheConfig: MediaCacheConfig = MediaCacheConfig(),
     private val onMediaCacheConfigChanged: (MediaCacheConfig) -> Unit = {},
-    private val uploadQueueManager: UploadQueueManager? = null
+    private val uploadQueueManager: UploadQueueManager? = null,
+    initialUseBuiltinImageViewer: Boolean = true,
+    private val onUseBuiltinImageViewerChanged: (Boolean) -> Unit = {}
 ) {
     private val scope = CoroutineScope(SupervisorJob() + dispatcher)
     private val _state = MutableStateFlow(
         MainUiState(
             gridConfig = initialGridConfig.normalized(),
+            useBuiltinImageViewer = initialUseBuiltinImageViewer,
             mediaCacheConfig = initialMediaCacheConfig.normalized(),
             uploadBatches = uploadQueueManager?.batches?.value ?: emptyList()
         )
@@ -804,6 +820,80 @@ class MainController(
         }
     }
 
+    fun setUseBuiltinImageViewer(enabled: Boolean) {
+        _state.update { it.copy(useBuiltinImageViewer = enabled) }
+        onUseBuiltinImageViewerChanged(enabled)
+    }
+
+    fun openImageViewer(entry: FileEntry, forceOriginal: Boolean = false) {
+        val snap = _state.value
+        val images = snap.visibleEntries.filter { !it.isDir && RcloneConfigHelper.isImageEntry(it) }
+            .ifEmpty { listOf(entry) }
+        val idx = images.indexOfFirst { it.path == entry.path }.let { if (it >= 0) it else 0 }
+        val forced = if (forceOriginal) setOf(entry.path) else emptySet()
+        _state.update {
+            it.copy(
+                imageViewer = ImageViewerState(
+                    remote = snap.currentRemote,
+                    folderPath = snap.currentPath,
+                    entries = images,
+                    currentIndex = idx,
+                    forceOriginalPaths = forced
+                )
+            )
+        }
+    }
+
+    fun setImageViewerIndex(index: Int) {
+        _state.update { s ->
+            val v = s.imageViewer ?: return@update s
+            val clamped = index.coerceIn(0, (v.entries.size - 1).coerceAtLeast(0))
+            if (clamped == v.currentIndex) s else s.copy(imageViewer = v.copy(currentIndex = clamped))
+        }
+    }
+
+    fun toggleImageViewerOriginal(entryPath: String) {
+        _state.update { s ->
+            val v = s.imageViewer ?: return@update s
+            val next = if (entryPath in v.forceOriginalPaths) {
+                v.forceOriginalPaths - entryPath
+            } else {
+                v.forceOriginalPaths + entryPath
+            }
+            s.copy(imageViewer = v.copy(forceOriginalPaths = next))
+        }
+    }
+
+    fun closeImageViewer() {
+        _state.update { it.copy(imageViewer = null) }
+    }
+
+    suspend fun cacheImageEntryOnDemand(
+        remote: String,
+        folderPath: String,
+        entry: FileEntry,
+        sourceLocalFile: File? = null
+    ) {
+        val manager = mediaCacheManager ?: return
+        val cfg = _state.value.mediaCacheConfig
+        if (!cfg.enabled) return
+        manager.cacheSingleImageIfNeeded(
+            remote = remote,
+            folderPath = folderPath,
+            entry = entry,
+            config = cfg,
+            sourceLocalFile = sourceLocalFile
+        ) { updatedManifest ->
+            _state.update { cur ->
+                if (cur.currentRemote == remote && cur.currentPath == folderPath) {
+                    cur.copy(currentFolderCacheManifest = updatedManifest)
+                } else {
+                    cur
+                }
+            }
+        }
+    }
+
     fun openFile(
         entry: FileEntry,
         forcedStrategy: OpenStrategy? = null,
@@ -815,6 +905,16 @@ class MainController(
             return
         }
         val stateSnap = _state.value
+        if (RcloneConfigHelper.isImageEntry(entry) &&
+            stateSnap.useBuiltinImageViewer &&
+            forcedStrategy == null &&
+            !alwaysChoose &&
+            !forceOriginal
+        ) {
+            openImageViewer(entry)
+            return
+        }
+
         val remote = stateSnap.currentRemote
         val targetEntry = if (!forceOriginal &&
             stateSnap.mediaCacheConfig.enabled &&

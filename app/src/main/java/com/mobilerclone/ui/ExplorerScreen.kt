@@ -387,6 +387,28 @@ fun ExplorerScreen(
                                         showMediaCacheDialog = true
                                     }
                                 )
+                                DropdownMenuItem(
+                                    leadingIcon = {
+                                        Icon(
+                                            imageVector = Icons.Default.Image,
+                                            contentDescription = null,
+                                            tint = if (state.useBuiltinImageViewer) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    },
+                                    text = {
+                                        Text(
+                                            if (state.useBuiltinImageViewer) {
+                                                "Built-in Image Viewer: ON"
+                                            } else {
+                                                "Built-in Image Viewer: OFF"
+                                            }
+                                        )
+                                    },
+                                    onClick = {
+                                        controller.setUseBuiltinImageViewer(!state.useBuiltinImageViewer)
+                                        showSortMenu = false
+                                    }
+                                )
                                 HorizontalDivider()
                                 SortOrder.entries.forEach { order ->
                                     DropdownMenuItem(
@@ -1374,6 +1396,16 @@ private fun FileEntryActionsDropdown(
 ) {
     DropdownMenu(expanded = expanded, onDismissRequest = onDismiss) {
         if (!entry.isDir) {
+            if (RcloneConfigHelper.isImageEntry(entry)) {
+                DropdownMenuItem(
+                    leadingIcon = { Icon(Icons.Default.Image, null) },
+                    text = { Text("Open in Built-in Image Viewer") },
+                    onClick = {
+                        onDismiss()
+                        controller.openImageViewer(entry)
+                    }
+                )
+            }
             if (hasCachedVersion) {
                 DropdownMenuItem(
                     leadingIcon = { Icon(Icons.AutoMirrored.Filled.OpenInNew, null) },

@@ -487,4 +487,73 @@ class FolderMediaCacheManagerTest {
             workRoot.deleteRecursively()
         }
     }
+
+    @Test
+    fun turningOnCachingPreservesExistingImgAndOnDemandSingleImageIsReused() = runBlocking {
+        val workRoot = Files.createTempDirectory("img_incremental_test").toFile()
+        try {
+            val backend = MockMediaBackend()
+            val compressCalls = AtomicInteger(0)
+            val countingCompressor = object : MediaCompressionEngine {
+                override suspend fun compressImage(
+                    sourceFile: File,
+                    destFile: File,
+                    algorithm: ImageCompressionAlgorithm,
+                    qualityPercent: Int,
+                    maxDimensionPx: Int
+                ): CompressedOutput {
+                    compressCalls.incrementAndGet()
+                    val payload = "img-${sourceFile.length()}".toByteArray()
+                    destFile.parentFile?.mkdirs()
+                    destFile.writeBytes(payload)
+                    return CompressedOutput(destFile, payload.size.toLong(), algorithm.mimeType)
+                }
+
+                override suspend fun compressVideo(
+                    sourceFile: File,
+                    destFile: File,
+                    algorithm: VideoCompressionAlgorithm,
+                    qualityPercent: Int,
+                    maxWidthPx: Int
+                ) = CompressedOutput(destFile, 1L, "video/mp4")
+
+                override suspend fun extractVideoPoster(
+                    sourceFileOrUrl: String,
+                    isHttpUrl: Boolean,
+                    destFile: File,
+                    imageAlgorithm: ImageCompressionAlgorithm,
+                    qualityPercent: Int,
+                    maxDimensionPx: Int
+                ): CompressedOutput? = null
+            }
+
+            backend.putDir("cloud", "gallery")
+            backend.putFile("cloud", "gallery/a.jpg", ByteArray(1000), modTimeMillis = 1_700_000_000_000L)
+            backend.putFile("cloud", "gallery/b.jpg", ByteArray(1200), modTimeMillis = 1_700_000_000_000L)
+
+            val cfg = MediaCacheConfig(enabled = true)
+            val manager = FolderMediaCacheManager(backend, countingCompressor, workRoot, ioDispatcher = Dispatchers.IO)
+
+            // 1. On-demand single image cache (e.g. from image viewer strip) caches only `a.jpg`.
+            val aEntry = backend.list("cloud", "gallery").first { it.name == "a.jpg" }
+            val cachedA = manager.cacheSingleImageIfNeeded("cloud", "gallery", aEntry, cfg)
+            assertNotNull(cachedA)
+            assertEquals(1, compressCalls.get())
+
+            // 2. Now run full folder sync with a STALE entries snapshot lacking `.img` (same as toggling caching ON without reload):
+            // `a.jpg` MUST be reused (0 extra encode for `a.jpg`), only `b.jpg` gets compressed!
+            val staleSnapshot = backend.list("cloud", "gallery").filter { it.name != ".img" }
+            manager.syncFolder("cloud", "gallery", staleSnapshot, cfg)
+            assertEquals(2, compressCalls.get())
+
+            // 3. Re-enabling / syncing again on a fresh FolderMediaCacheManager with stale snapshot MUST do ZERO compressions!
+            val freshManager = FolderMediaCacheManager(backend, countingCompressor, workRoot, ioDispatcher = Dispatchers.IO)
+            val finalStatus = freshManager.syncFolder("cloud", "gallery", staleSnapshot, cfg)
+            assertEquals(2, finalStatus.cachedItemCount)
+            assertEquals(0, finalStatus.processedCount)
+            assertEquals(2, compressCalls.get())
+        } finally {
+            workRoot.deleteRecursively()
+        }
+    }
 }

@@ -59,6 +59,7 @@ import com.mobilerclone.ui.ExplorerScreen
 import com.mobilerclone.ui.ExplorerViewMode
 import com.mobilerclone.ui.GridViewConfig
 import com.mobilerclone.ui.ImageThumbnailCache
+import com.mobilerclone.ui.ImageViewerScreen
 import com.mobilerclone.ui.MainController
 import com.mobilerclone.ui.RemotesScreen
 import com.mobilerclone.ui.TextEditorScreen
@@ -95,6 +96,8 @@ class MainActivity : ComponentActivity() {
             ?.normalized()
             ?: MediaCacheConfig()
 
+        val savedUseBuiltinImageViewer = prefs.getBoolean(KEY_USE_BUILTIN_IMAGE_VIEWER, true)
+
         controller = MainController(
             backend = app.backend,
             initializer = { app.ensureEngineInitialized() },
@@ -113,7 +116,11 @@ class MainActivity : ComponentActivity() {
                     .putString(KEY_MEDIA_CACHE_CONFIG_JSON, prefsJson.encodeToString(cfg))
                     .apply()
             },
-            uploadQueueManager = app.uploadQueueManager
+            uploadQueueManager = app.uploadQueueManager,
+            initialUseBuiltinImageViewer = savedUseBuiltinImageViewer,
+            onUseBuiltinImageViewerChanged = { enabled ->
+                prefs.edit().putBoolean(KEY_USE_BUILTIN_IMAGE_VIEWER, enabled).apply()
+            }
         )
         controller.start()
 
@@ -299,6 +306,7 @@ class MainActivity : ComponentActivity() {
         private const val KEY_GRID_SPACING_DP = "grid_spacing_dp"
         private const val KEY_GRID_SHOW_LABELS = "grid_show_labels"
         private const val KEY_MEDIA_CACHE_CONFIG_JSON = "media_cache_config_json"
+        private const val KEY_USE_BUILTIN_IMAGE_VIEWER = "use_builtin_image_viewer"
     }
 }
 
@@ -409,13 +417,15 @@ private fun MobileRcloneRoot(
         }
     }
 
-    // Handle Android Back button cleanly inside explorer folders, fullscreen grid, and editor.
+    // Handle Android Back button cleanly inside image viewer, explorer folders, fullscreen grid, and editor.
     BackHandler(
-        enabled = state.editorDoc != null ||
+        enabled = state.imageViewer != null ||
+            state.editorDoc != null ||
             isImmersiveGrid ||
             (state.activeTab == AppTab.EXPLORER && state.currentPath.isNotEmpty())
     ) {
         when {
+            state.imageViewer != null -> controller.closeImageViewer()
             state.editorDoc != null -> controller.closeEditor()
             state.activeTab == AppTab.EXPLORER && state.currentPath.isNotEmpty() -> controller.navigateUp()
             isImmersiveGrid -> controller.setGridFullScreen(false)
@@ -429,6 +439,17 @@ private fun MobileRcloneRoot(
                 Text("Unlocking Post-Quantum rclone Vault…", modifier = Modifier.padding(top = 12.dp))
             }
         }
+        return
+    }
+
+    state.imageViewer?.let { viewer ->
+        ImageViewerScreen(
+            viewer = viewer,
+            state = state,
+            controller = controller,
+            thumbnailCache = thumbnailCache,
+            onClose = { controller.closeImageViewer() }
+        )
         return
     }
 

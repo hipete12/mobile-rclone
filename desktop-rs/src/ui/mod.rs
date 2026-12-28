@@ -1,6 +1,7 @@
 pub mod dialogs;
 pub mod editor;
 pub mod explorer;
+pub mod image_viewer;
 pub mod remotes;
 pub mod transfers;
 
@@ -12,6 +13,7 @@ use crate::theme::{
 use crate::ui::dialogs::ExplorerDialogState;
 use crate::ui::editor::render_text_editor;
 use crate::ui::explorer::render_explorer_screen;
+use crate::ui::image_viewer::render_image_viewer;
 use crate::ui::remotes::{render_remotes_screen, RemotesDialogState};
 use crate::ui::transfers::render_transfers_screen;
 use egui::{Color32, ColorImage, RichText, TextureHandle, TextureOptions, Vec2};
@@ -39,6 +41,7 @@ enum TourPhase {
     StepCryptWizard,
     StepEditor,
     StepTransfers,
+    StepImageViewer,
     Done,
 }
 
@@ -69,6 +72,7 @@ pub struct DesktopApp {
     pub remotes_dialogs: RemotesDialogState,
     brand_icon: Option<TextureHandle>,
     textures: HashMap<String, (TextureHandle, f32)>,
+    viewer_textures: HashMap<String, (TextureHandle, f32)>,
     last_fullscreen_sent: bool,
     last_transfer_poll: Instant,
     tour: Option<TourRunner>,
@@ -103,6 +107,7 @@ impl DesktopApp {
             remotes_dialogs: RemotesDialogState::default(),
             brand_icon,
             textures: HashMap::new(),
+            viewer_textures: HashMap::new(),
             last_fullscreen_sent: false,
             last_transfer_poll: Instant::now(),
             tour: tour_cfg.map(TourRunner::new),
@@ -126,6 +131,22 @@ impl DesktopApp {
                     .insert(key.clone(), (handle, thumb.aspect_ratio()));
             }
         }
+        for (key, img_opt) in &self.state.viewer_images {
+            if self.viewer_textures.contains_key(key) {
+                continue;
+            }
+            if let Some(img) = img_opt {
+                let color_img =
+                    ColorImage::from_rgba_unmultiplied([img.width, img.height], &img.rgba);
+                let handle = ctx.load_texture(
+                    format!("viewer_{}", key),
+                    color_img,
+                    TextureOptions::LINEAR,
+                );
+                self.viewer_textures
+                    .insert(key.clone(), (handle, img.aspect_ratio()));
+            }
+        }
     }
 
     fn handle_keyboard_shortcuts(&mut self, ctx: &egui::Context) {
@@ -136,7 +157,9 @@ impl DesktopApp {
             self.state.toggle_grid_full_screen();
         }
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-            if self.state.dragging_entries.is_some() {
+            if self.state.image_viewer.is_some() {
+                self.state.close_image_viewer();
+            } else if self.state.dragging_entries.is_some() {
                 self.state.dragging_entries = None;
             } else if self.state.editor_doc.is_some() {
                 self.state.close_editor();
@@ -327,6 +350,30 @@ impl DesktopApp {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));
                 }
             }
+            TourPhase::StepImageViewer => {
+                if tour.frames_in_phase == 1 {
+                    self.state.select_tab(AppTab::Explorer);
+                    let first_img = self
+                        .state
+                        .visible_entries()
+                        .into_iter()
+                        .find(|e| !e.is_dir && crate::helpers::is_image_entry(e));
+                    if let Some(img_entry) = first_img {
+                        self.state.open_image_viewer(img_entry, false);
+                    } else {
+                        tour.phase = TourPhase::Done;
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        return;
+                    }
+                }
+                if tour.frames_in_phase >= 14
+                    && self.state.in_flight_viewer_images.is_empty()
+                {
+                    tour.pending_filename = Some("11_image_viewer.png");
+                    tour.screenshot_requested = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));
+                }
+            }
             TourPhase::Done => {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
@@ -346,7 +393,8 @@ fn next_tour_phase(p: TourPhase) -> TourPhase {
         TourPhase::StepAddRemote => TourPhase::StepCryptWizard,
         TourPhase::StepCryptWizard => TourPhase::StepEditor,
         TourPhase::StepEditor => TourPhase::StepTransfers,
-        TourPhase::StepTransfers | TourPhase::Done => TourPhase::Done,
+        TourPhase::StepTransfers => TourPhase::StepImageViewer,
+        TourPhase::StepImageViewer | TourPhase::Done => TourPhase::Done,
     }
 }
 
@@ -394,6 +442,12 @@ impl eframe::App for DesktopApp {
                     });
                 });
             });
+            self.advance_screenshot_tour(ctx);
+            return;
+        }
+
+        if self.state.image_viewer.is_some() {
+            render_image_viewer(ctx, &mut self.state, &self.textures, &self.viewer_textures);
             self.advance_screenshot_tour(ctx);
             return;
         }

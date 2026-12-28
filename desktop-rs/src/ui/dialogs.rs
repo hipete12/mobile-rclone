@@ -499,10 +499,13 @@ pub fn render_media_cache_modal(
         dialogs.show_media_cache = false;
     }
     if sync_clicked {
+        let was_enabled = state.media_cache_config.enabled;
         let mut cfg = dialogs.draft_media_cache.clone();
         cfg.enabled = true;
         state.update_media_cache_config(cfg);
-        state.sync_current_folder_cache_now();
+        if was_enabled {
+            state.sync_current_folder_cache_now();
+        }
         dialogs.show_media_cache = false;
     } else if clear_clicked {
         state.clear_current_folder_cache();

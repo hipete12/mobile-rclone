@@ -10,13 +10,14 @@ use crate::models::{
     AppTab, BackendSchema, BackendTemplate, BackgroundCacheStatus, ClipboardEntry, ClipboardMode,
     ClipboardState, CryptSetupRequest, DesktopSettings, EditorDocument, EntropyEstimate,
     ExplorerViewMode, FileEntry, FolderCacheStatus, GeneratedSecret, GridViewConfig,
-    MediaCacheConfig, MediaCacheManifest, OpenStrategy, RemoteInfo, SecuritySummary, SortOrder,
-    StreamRegistration, TransferJob, ValidationResult,
+    ImageViewerState, MediaCacheConfig, MediaCacheManifest, OpenStrategy, RemoteInfo,
+    SecuritySummary, SortOrder, StreamRegistration, TransferJob, ValidationResult,
 };
-use crate::thumbnail_cache::{DecodedThumb, ThumbnailCache};
+use crate::thumbnail_cache::{decode_sampled_image, DecodedThumb, ThumbnailCache};
 use crate::vault_seed::DesktopPaths;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use tokio::runtime::Handle;
 use tokio::sync::mpsc;
@@ -80,6 +81,10 @@ pub enum AppMessage {
     ThumbnailLoaded {
         cache_key: String,
         thumb: Option<Arc<DecodedThumb>>,
+    },
+    ViewerImageLoaded {
+        viewer_key: String,
+        decoded: Option<Arc<DecodedThumb>>,
     },
     FolderCacheManifestUpdated {
         remote: String,
@@ -207,9 +212,15 @@ pub struct DesktopAppState {
     pub local_picker_error: Option<String>,
     pub local_picker_selected: BTreeMap<String, FileEntry>,
 
-    // Thumbnail tracking
+    // Thumbnail & built-in image viewer tracking
     pub decoded_thumbs: HashMap<String, Option<Arc<DecodedThumb>>>,
     pub in_flight_thumbs: HashSet<String>,
+    pub use_builtin_image_viewer: bool,
+    pub image_viewer: Option<ImageViewerState>,
+    pub viewer_images: HashMap<String, Option<Arc<DecodedThumb>>>,
+    pub in_flight_viewer_images: HashSet<String>,
+    viewer_strip_generation: Arc<AtomicU64>,
+    viewer_focus_index: Arc<AtomicUsize>,
 
     // Feedback toast
     pub status_message: Option<String>,
@@ -336,6 +347,12 @@ impl DesktopAppState {
             local_picker_selected: BTreeMap::new(),
             decoded_thumbs: HashMap::new(),
             in_flight_thumbs: HashSet::new(),
+            use_builtin_image_viewer: settings.use_builtin_image_viewer,
+            image_viewer: None,
+            viewer_images: HashMap::new(),
+            in_flight_viewer_images: HashSet::new(),
+            viewer_strip_generation: Arc::new(AtomicU64::new(0)),
+            viewer_focus_index: Arc::new(AtomicUsize::new(0)),
             status_message: None,
             error_message: None,
             on_notify: None,
@@ -360,6 +377,7 @@ impl DesktopAppState {
             grid_config: self.grid_config.normalized(),
             media_cache_config: self.media_cache_config.normalized(),
             default_apps_by_ext: self.default_apps_by_ext.clone(),
+            use_builtin_image_viewer: self.use_builtin_image_viewer,
         };
         let _ = self.paths.save_settings(&settings);
     }
@@ -647,6 +665,13 @@ impl DesktopAppState {
                     self.in_flight_thumbs.remove(&cache_key);
                     self.decoded_thumbs.insert(cache_key, thumb);
                 }
+                AppMessage::ViewerImageLoaded {
+                    viewer_key,
+                    decoded,
+                } => {
+                    self.in_flight_viewer_images.remove(&viewer_key);
+                    self.viewer_images.insert(viewer_key, decoded);
+                }
                 AppMessage::FolderCacheManifestUpdated {
                     remote,
                     path,
@@ -723,6 +748,7 @@ impl DesktopAppState {
     }
 
     pub fn open_remote(&mut self, remote: &str, path: &str) {
+        self.close_image_viewer();
         self.active_tab = AppTab::Explorer;
         self.current_remote = remote.to_string();
         self.current_path = path.trim().trim_matches('/').to_string();
@@ -732,6 +758,7 @@ impl DesktopAppState {
     }
 
     pub fn navigate_to(&mut self, path: &str) {
+        self.close_image_viewer();
         self.current_path = path.trim().trim_matches('/').to_string();
         self.selected_paths.clear();
         self.load_directory(&self.current_remote.clone(), &self.current_path.clone(), false);
@@ -1733,6 +1760,338 @@ impl DesktopAppState {
         });
     }
 
+    pub fn set_use_builtin_image_viewer(&mut self, enabled: bool) {
+        self.use_builtin_image_viewer = enabled;
+        self.persist_settings();
+    }
+
+    pub fn viewer_image_key(&self, remote: &str, entry: &FileEntry, cached_path: Option<&str>) -> String {
+        let suffix = cached_path.unwrap_or("orig");
+        format!(
+            "{}::{}::{}::{}::{}",
+            remote, entry.path, entry.mod_time_millis, entry.size, suffix
+        )
+    }
+
+    pub fn viewer_cached_media_path_for(
+        &self,
+        folder_path: &str,
+        entry: &FileEntry,
+        force_original: bool,
+    ) -> Option<String> {
+        if force_original
+            || !self.media_cache_config.enabled
+            || !self.media_cache_config.prefer_cached_when_opening
+        {
+            return None;
+        }
+        let rec = self.current_folder_cache_manifest.entries.get(&entry.name)?;
+        if rec.cached_file_name.is_empty() {
+            None
+        } else {
+            Some(join_path(&media_cache_dir_path(folder_path), &rec.cached_file_name))
+        }
+    }
+
+    pub fn open_image_viewer(&mut self, entry: FileEntry, force_original: bool) {
+        let visible = self.visible_entries();
+        let mut images: Vec<FileEntry> = visible
+            .into_iter()
+            .filter(|e| !e.is_dir && is_image_entry(e))
+            .collect();
+        if images.is_empty() {
+            images.push(entry.clone());
+        }
+        let start_idx = images
+            .iter()
+            .position(|e| e.path == entry.path)
+            .unwrap_or(0);
+        let mut forced = HashSet::new();
+        if force_original {
+            forced.insert(entry.path.clone());
+        }
+        self.viewer_focus_index.store(start_idx, Ordering::Relaxed);
+        self.image_viewer = Some(ImageViewerState {
+            remote: self.current_remote.clone(),
+            folder_path: self.current_path.clone(),
+            entries: images,
+            current_index: start_idx,
+            force_original_paths: forced,
+            zoom: 1.0,
+            pan: [0.0, 0.0],
+            show_chrome: true,
+        });
+        self.request_viewer_images_around();
+        self.start_viewer_strip_loader();
+    }
+
+    pub fn set_image_viewer_index(&mut self, index: usize) {
+        let changed = if let Some(viewer) = &mut self.image_viewer {
+            let max_idx = viewer.entries.len().saturating_sub(1);
+            let clamped = index.min(max_idx);
+            if clamped != viewer.current_index {
+                viewer.current_index = clamped;
+                viewer.zoom = 1.0;
+                viewer.pan = [0.0, 0.0];
+                self.viewer_focus_index.store(clamped, Ordering::Relaxed);
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if changed {
+            self.request_viewer_images_around();
+        }
+    }
+
+    pub fn update_viewer_strip_focus(&self, focus_idx: usize) {
+        self.viewer_focus_index.store(focus_idx, Ordering::Relaxed);
+    }
+
+    pub fn toggle_image_viewer_original(&mut self, entry_path: &str) {
+        if let Some(viewer) = &mut self.image_viewer {
+            if viewer.force_original_paths.contains(entry_path) {
+                viewer.force_original_paths.remove(entry_path);
+            } else {
+                viewer.force_original_paths.insert(entry_path.to_string());
+            }
+            viewer.zoom = 1.0;
+            viewer.pan = [0.0, 0.0];
+        }
+        self.request_viewer_images_around();
+    }
+
+    pub fn close_image_viewer(&mut self) {
+        self.viewer_strip_generation.fetch_add(1, Ordering::Relaxed);
+        self.image_viewer = None;
+        self.in_flight_viewer_images.clear();
+    }
+
+    pub fn request_viewer_images_around(&mut self) {
+        let Some(viewer) = self.image_viewer.clone() else {
+            return;
+        };
+        let len = viewer.entries.len();
+        if len == 0 {
+            return;
+        }
+        let mut indices = vec![viewer.current_index];
+        if viewer.current_index + 1 < len {
+            indices.push(viewer.current_index + 1);
+        }
+        if viewer.current_index > 0 {
+            indices.push(viewer.current_index - 1);
+        }
+
+        for idx in indices {
+            let entry = viewer.entries[idx].clone();
+            let force_orig = viewer.force_original_paths.contains(&entry.path);
+            let cached_path =
+                self.viewer_cached_media_path_for(&viewer.folder_path, &entry, force_orig);
+            let key = self.viewer_image_key(&viewer.remote, &entry, cached_path.as_deref());
+            if self.viewer_images.contains_key(&key) || !self.in_flight_viewer_images.insert(key.clone()) {
+                continue;
+            }
+
+            let thumb_cache = Arc::clone(&self.thumbnail_cache);
+            let media_mgr = Arc::clone(&self.media_cache_manager);
+            let media_cfg = self.media_cache_config.clone();
+            let remote = viewer.remote.clone();
+            let folder_path = viewer.folder_path.clone();
+            let tx = self.tx.clone();
+            let notify = self.on_notify.clone();
+
+            self.rt.spawn(async move {
+                let loaded = thumb_cache
+                    .load_viewer_image(&remote, &entry, cached_path.as_deref(), 3840)
+                    .await;
+                let (decoded_arc, source_path) = match loaded {
+                    Some((decoded, src_opt)) => (Some(Arc::new(decoded)), src_opt),
+                    None => (None, None),
+                };
+                Self::emit_from(
+                    &tx,
+                    &notify,
+                    AppMessage::ViewerImageLoaded {
+                        viewer_key: key,
+                        decoded: decoded_arc,
+                    },
+                );
+                if cached_path.is_none() && media_cfg.enabled {
+                    if let Some(src_file) = source_path {
+                        let tx_m = tx.clone();
+                        let notify_m = notify.clone();
+                        let r_m = remote.clone();
+                        let f_m = folder_path.clone();
+                        let _ = media_mgr
+                            .cache_single_image_if_needed(
+                                &remote,
+                                &folder_path,
+                                &entry,
+                                &media_cfg,
+                                Some(&src_file),
+                                move |manifest| {
+                                    Self::emit_from(
+                                        &tx_m,
+                                        &notify_m,
+                                        AppMessage::FolderCacheManifestUpdated {
+                                            remote: r_m.clone(),
+                                            path: f_m.clone(),
+                                            manifest,
+                                        },
+                                    );
+                                },
+                            )
+                            .await;
+                    }
+                }
+            });
+        }
+    }
+
+    fn start_viewer_strip_loader(&mut self) {
+        let Some(viewer) = self.image_viewer.clone() else {
+            return;
+        };
+        let gen = self.viewer_strip_generation.fetch_add(1, Ordering::Relaxed) + 1;
+        let gen_ref = Arc::clone(&self.viewer_strip_generation);
+        let focus_ref = Arc::clone(&self.viewer_focus_index);
+        let thumb_cache = Arc::clone(&self.thumbnail_cache);
+        let media_mgr = Arc::clone(&self.media_cache_manager);
+        let media_cfg = self.media_cache_config.clone();
+        let tx = self.tx.clone();
+        let notify = self.on_notify.clone();
+        let target_px: u32 = 180;
+
+        self.rt.spawn(async move {
+            let total = viewer.entries.len();
+            let mut processed: HashSet<String> = HashSet::with_capacity(total);
+            while processed.len() < total {
+                if gen_ref.load(Ordering::Relaxed) != gen {
+                    break;
+                }
+                let focus = focus_ref.load(Ordering::Relaxed).min(total.saturating_sub(1));
+                let next_idx = (0..total)
+                    .filter(|i| !processed.contains(&viewer.entries[*i].path))
+                    .min_by_key(|i| i.abs_diff(focus));
+                let Some(idx) = next_idx else {
+                    break;
+                };
+                let entry = &viewer.entries[idx];
+                processed.insert(entry.path.clone());
+
+                let cached_thumb_path = media_mgr.get_cached_thumbnail_path(
+                    &viewer.remote,
+                    &viewer.folder_path,
+                    &entry.name,
+                );
+                let cache_key = ThumbnailCache::compute_key(
+                    &viewer.remote,
+                    entry,
+                    target_px,
+                    cached_thumb_path.as_deref(),
+                );
+                if thumb_cache
+                    .peek_memory(&viewer.remote, entry, target_px, cached_thumb_path.as_deref())
+                    .is_some()
+                {
+                    continue;
+                }
+
+                if cached_thumb_path.is_some() {
+                    let thumb = thumb_cache
+                        .load_thumbnail(&viewer.remote, entry, target_px, cached_thumb_path.as_deref())
+                        .await;
+                    Self::emit_from(
+                        &tx,
+                        &notify,
+                        AppMessage::ThumbnailLoaded { cache_key, thumb },
+                    );
+                } else if media_cfg.enabled {
+                    // Single download -> decode strip thumb AND cache into `.img/` sequentially!
+                    if let Some(src_file) = thumb_cache
+                        .resolve_original_source_file(&viewer.remote, entry)
+                        .await
+                    {
+                        let src_decode = src_file.clone();
+                        let decoded = tokio::task::spawn_blocking(move || {
+                            decode_sampled_image(&src_decode, target_px)
+                        })
+                        .await
+                        .ok()
+                        .flatten()
+                        .map(Arc::new);
+                        if let Some(t) = &decoded {
+                            thumb_cache.store_memory_thumbnail(
+                                &viewer.remote,
+                                entry,
+                                target_px,
+                                None,
+                                Arc::clone(t),
+                            );
+                        }
+                        Self::emit_from(
+                            &tx,
+                            &notify,
+                            AppMessage::ThumbnailLoaded {
+                                cache_key,
+                                thumb: decoded,
+                            },
+                        );
+
+                        if gen_ref.load(Ordering::Relaxed) != gen {
+                            break;
+                        }
+                        let tx_m = tx.clone();
+                        let notify_m = notify.clone();
+                        let r_m = viewer.remote.clone();
+                        let f_m = viewer.folder_path.clone();
+                        let _ = media_mgr
+                            .cache_single_image_if_needed(
+                                &viewer.remote,
+                                &viewer.folder_path,
+                                entry,
+                                &media_cfg,
+                                Some(&src_file),
+                                move |manifest| {
+                                    Self::emit_from(
+                                        &tx_m,
+                                        &notify_m,
+                                        AppMessage::FolderCacheManifestUpdated {
+                                            remote: r_m.clone(),
+                                            path: f_m.clone(),
+                                            manifest,
+                                        },
+                                    );
+                                },
+                            )
+                            .await;
+                    } else {
+                        let thumb = thumb_cache
+                            .load_thumbnail(&viewer.remote, entry, target_px, None)
+                            .await;
+                        Self::emit_from(
+                            &tx,
+                            &notify,
+                            AppMessage::ThumbnailLoaded { cache_key, thumb },
+                        );
+                    }
+                } else {
+                    let thumb = thumb_cache
+                        .load_thumbnail(&viewer.remote, entry, target_px, None)
+                        .await;
+                    Self::emit_from(
+                        &tx,
+                        &notify,
+                        AppMessage::ThumbnailLoaded { cache_key, thumb },
+                    );
+                }
+            }
+        });
+    }
+
     pub fn open_file(
         &mut self,
         entry: FileEntry,
@@ -1742,6 +2101,15 @@ impl DesktopAppState {
     ) {
         if entry.is_dir {
             self.navigate_to(&entry.path);
+            return;
+        }
+        if is_image_entry(&entry)
+            && self.use_builtin_image_viewer
+            && forced_strategy.is_none()
+            && !always_choose
+            && !force_original
+        {
+            self.open_image_viewer(entry, false);
             return;
         }
         let target_entry = if !force_original

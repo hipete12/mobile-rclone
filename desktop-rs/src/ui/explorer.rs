@@ -530,6 +530,16 @@ fn render_compact_top_bar(
                             state.refresh_current_directory();
                             ui.close_menu();
                         }
+                        if ui
+                            .checkbox(
+                                &mut state.use_builtin_image_viewer,
+                                "Use Built-in Image Viewer",
+                            )
+                            .changed()
+                        {
+                            state.persist_settings();
+                            ui.close_menu();
+                        }
                         if !state.undo_stack.is_empty()
                             && ui.button("Undo Last Action (Ctrl+Z)").clicked()
                         {
@@ -1637,6 +1647,10 @@ fn render_entry_action_menu(
         }
         ui.separator();
     } else {
+        if is_image_entry(entry) && ui.button("Open in Built-in Image Viewer").clicked() {
+            state.open_image_viewer(entry.clone(), false);
+            ui.close_menu();
+        }
         if ui.button("Open").clicked() {
             state.open_file(entry.clone(), None, false, false);
             ui.close_menu();
