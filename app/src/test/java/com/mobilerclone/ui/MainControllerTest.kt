@@ -619,4 +619,63 @@ class MainControllerTest {
         collectJob.cancel()
         controller.dispose()
     }
+
+    @Test
+    fun gridViewEntryConfigurationPersistenceAndNavigation() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val fake = FakeRcloneBackend()
+        fake.files["local"]!!["Photos"] = null
+        fake.files["local"]!!["Photos/beach.jpg"] = ByteArray(4096) { 7 }
+        fake.files["local"]!!["Photos/notes.txt"] = "caption".toByteArray()
+
+        val savedConfigs = mutableListOf<GridViewConfig>()
+        val controller = MainController(
+            backend = fake,
+            dispatcher = dispatcher,
+            initialGridConfig = GridViewConfig(columns = 99, spacingDp = -5, showLabels = false),
+            onGridConfigChanged = { savedConfigs += it }
+        )
+
+        // Initial config is clamped cleanly while starting in LIST mode
+        assertEquals(ExplorerViewMode.LIST, controller.state.value.viewMode)
+        assertEquals(GridViewConfig.MAX_COLUMNS, controller.state.value.gridConfig.columns)
+        assertEquals(GridViewConfig.MIN_SPACING_DP, controller.state.value.gridConfig.spacingDp)
+        assertFalse(controller.state.value.gridConfig.showLabels)
+
+        controller.start()
+        advanceUntilIdle()
+
+        // Enter grid view with custom columns and margin
+        controller.enterGridView(GridViewConfig(columns = 4, spacingDp = 12, showLabels = true))
+        assertEquals(ExplorerViewMode.GRID, controller.state.value.viewMode)
+        assertEquals(GridViewConfig(columns = 4, spacingDp = 12, showLabels = true), controller.state.value.gridConfig)
+        assertEquals(1, savedConfigs.size)
+        assertEquals(4, savedConfigs.last().columns)
+        assertEquals(12, savedConfigs.last().spacingDp)
+
+        // Navigating into a folder preserves grid mode & layout settings
+        val photosDir = controller.state.value.entries.first { it.name == "Photos" }
+        controller.openFile(photosDir)
+        advanceUntilIdle()
+        assertEquals("Photos", controller.state.value.currentPath)
+        assertEquals(ExplorerViewMode.GRID, controller.state.value.viewMode)
+        assertEquals(4, controller.state.value.gridConfig.columns)
+        assertEquals(2, controller.state.value.entries.size)
+
+        // Updating grid config while inside grid view clamps out-of-range values & persists
+        controller.updateGridConfig(GridViewConfig(columns = 0, spacingDp = 64, showLabels = false))
+        assertEquals(ExplorerViewMode.GRID, controller.state.value.viewMode)
+        assertEquals(GridViewConfig.MIN_COLUMNS, controller.state.value.gridConfig.columns)
+        assertEquals(GridViewConfig.MAX_SPACING_DP, controller.state.value.gridConfig.spacingDp)
+        assertFalse(controller.state.value.gridConfig.showLabels)
+        assertEquals(2, savedConfigs.size)
+
+        // Exiting grid view returns to LIST mode while remembering last GridViewConfig
+        controller.exitGridView()
+        assertEquals(ExplorerViewMode.LIST, controller.state.value.viewMode)
+        assertEquals(GridViewConfig.MIN_COLUMNS, controller.state.value.gridConfig.columns)
+        assertEquals(GridViewConfig.MAX_SPACING_DP, controller.state.value.gridConfig.spacingDp)
+
+        controller.dispose()
+    }
 }

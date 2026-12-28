@@ -1,6 +1,10 @@
 package com.mobilerclone.ui
 
+import android.graphics.Bitmap
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
@@ -10,6 +14,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -19,14 +24,21 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items as gridItems
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.InsertDriveFile
 import androidx.compose.material.icons.automirrored.filled.NoteAdd
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.automirrored.filled.Sort
+import androidx.compose.material.icons.automirrored.filled.ViewList
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AudioFile
 import androidx.compose.material.icons.filled.CheckCircle
@@ -40,6 +52,7 @@ import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.DriveFileRenameOutline
 import androidx.compose.material.icons.filled.DriveFolderUpload
 import androidx.compose.material.icons.filled.Folder
+import androidx.compose.material.icons.filled.GridView
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.MoreVert
@@ -49,6 +62,7 @@ import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.SelectAll
 import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.UploadFile
 import androidx.compose.material.icons.filled.VideoFile
 import androidx.compose.material3.AlertDialog
@@ -56,6 +70,7 @@ import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -70,18 +85,26 @@ import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -89,12 +112,14 @@ import com.mobilerclone.rclone.ClipboardMode
 import com.mobilerclone.rclone.FileEntry
 import com.mobilerclone.rclone.OpenStrategy
 import com.mobilerclone.rclone.RcloneConfigHelper
+import kotlin.math.roundToInt
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
 fun ExplorerScreen(
     state: MainUiState,
     controller: MainController,
+    thumbnailCache: ImageThumbnailCache,
     needsStoragePermission: Boolean,
     onRequestStoragePermission: () -> Unit,
     onPickUploadFiles: () -> Unit,
@@ -103,6 +128,8 @@ fun ExplorerScreen(
     var showNewFolderDialog by remember { mutableStateOf(false) }
     var showNewFileDialog by remember { mutableStateOf(false) }
     var showLocalUploadPicker by remember { mutableStateOf(false) }
+    var showGridConfigDialog by remember { mutableStateOf(false) }
+    var isEnteringGridDialog by remember { mutableStateOf(true) }
     var renameTarget by remember { mutableStateOf<FileEntry?>(null) }
     var deleteTargets by remember { mutableStateOf<List<FileEntry>?>(null) }
     var showFabMenu by remember { mutableStateOf(false) }
@@ -166,6 +193,20 @@ fun ExplorerScreen(
                         }
                     },
                     actions = {
+                        IconButton(onClick = {
+                            if (state.viewMode == ExplorerViewMode.GRID) {
+                                controller.exitGridView()
+                            } else {
+                                isEnteringGridDialog = true
+                                showGridConfigDialog = true
+                            }
+                        }) {
+                            if (state.viewMode == ExplorerViewMode.GRID) {
+                                Icon(Icons.AutoMirrored.Filled.ViewList, contentDescription = "Switch to list view")
+                            } else {
+                                Icon(Icons.Default.GridView, contentDescription = "Open grid view")
+                            }
+                        }
                         IconButton(onClick = {
                             showSearch = !showSearch
                             if (!showSearch) controller.setSearchQuery("")
@@ -423,6 +464,30 @@ fun ExplorerScreen(
                 }
             }
 
+            if (state.viewMode == ExplorerViewMode.GRID) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = "${state.gridConfig.columns} per row • ${state.gridConfig.spacingDp} dp margin",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    AssistChip(
+                        onClick = {
+                            isEnteringGridDialog = false
+                            showGridConfigDialog = true
+                        },
+                        leadingIcon = { Icon(Icons.Default.Tune, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                        label = { Text("Grid options") }
+                    )
+                }
+            }
+
             if (state.isLoadingFiles) {
                 LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
             }
@@ -435,6 +500,18 @@ fun ExplorerScreen(
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
+            } else if (state.viewMode == ExplorerViewMode.GRID) {
+                ExplorerGridView(
+                    remote = state.currentRemote,
+                    entries = visible,
+                    gridConfig = state.gridConfig,
+                    selectedPaths = state.selectedPaths,
+                    inSelectionMode = inSelectionMode,
+                    thumbnailCache = thumbnailCache,
+                    controller = controller,
+                    onRename = { renameTarget = it },
+                    onDelete = { deleteTargets = listOf(it) }
+                )
             } else {
                 LazyColumn(modifier = Modifier.fillMaxSize()) {
                     items(visible, key = { "${state.currentRemote}:${it.path}" }) { entry ->
@@ -490,79 +567,14 @@ fun ExplorerScreen(
                                     IconButton(onClick = { showMenu = true }) {
                                         Icon(Icons.Default.MoreVert, contentDescription = "Actions")
                                     }
-                                    DropdownMenu(expanded = showMenu, onDismissRequest = { showMenu = false }) {
-                                        if (!entry.isDir) {
-                                            DropdownMenuItem(
-                                                leadingIcon = { Icon(Icons.AutoMirrored.Filled.OpenInNew, null) },
-                                                text = { Text("Open with… (choose app)") },
-                                                onClick = {
-                                                    showMenu = false
-                                                    controller.openFile(entry, alwaysChoose = true)
-                                                }
-                                            )
-                                            DropdownMenuItem(
-                                                text = { Text("Stream via HTTP (VLC / Player)") },
-                                                onClick = {
-                                                    showMenu = false
-                                                    controller.openFile(entry, OpenStrategy.HTTP_STREAM)
-                                                }
-                                            )
-                                            DropdownMenuItem(
-                                                text = { Text("Open via Seekable Content Proxy") },
-                                                onClick = {
-                                                    showMenu = false
-                                                    controller.openFile(entry, OpenStrategy.PROXY_CONTENT_URI)
-                                                }
-                                            )
-                                            DropdownMenuItem(
-                                                text = { Text("Download & Open with App") },
-                                                onClick = {
-                                                    showMenu = false
-                                                    controller.openFile(entry, OpenStrategy.DOWNLOAD_CACHE)
-                                                }
-                                            )
-                                            DropdownMenuItem(
-                                                text = { Text("Edit as Text / Note") },
-                                                onClick = {
-                                                    showMenu = false
-                                                    controller.openFile(entry, OpenStrategy.IN_APP_TEXT_EDITOR)
-                                                }
-                                            )
-                                            HorizontalDivider()
-                                        }
-                                        DropdownMenuItem(
-                                            leadingIcon = { Icon(Icons.Default.ContentCopy, null) },
-                                            text = { Text("Copy") },
-                                            onClick = {
-                                                showMenu = false
-                                                controller.copySelectionToClipboard(ClipboardMode.COPY, entry)
-                                            }
-                                        )
-                                        DropdownMenuItem(
-                                            leadingIcon = { Icon(Icons.Default.ContentCut, null) },
-                                            text = { Text("Cut / Move") },
-                                            onClick = {
-                                                showMenu = false
-                                                controller.copySelectionToClipboard(ClipboardMode.CUT, entry)
-                                            }
-                                        )
-                                        DropdownMenuItem(
-                                            leadingIcon = { Icon(Icons.Default.DriveFileRenameOutline, null) },
-                                            text = { Text("Rename") },
-                                            onClick = {
-                                                showMenu = false
-                                                renameTarget = entry
-                                            }
-                                        )
-                                        DropdownMenuItem(
-                                            leadingIcon = { Icon(Icons.Default.Delete, null) },
-                                            text = { Text("Delete") },
-                                            onClick = {
-                                                showMenu = false
-                                                deleteTargets = listOf(entry)
-                                            }
-                                        )
-                                    }
+                                    FileEntryActionsDropdown(
+                                        expanded = showMenu,
+                                        entry = entry,
+                                        controller = controller,
+                                        onDismiss = { showMenu = false },
+                                        onRename = { renameTarget = entry },
+                                        onDelete = { deleteTargets = listOf(entry) }
+                                    )
                                 }
                             }
                         )
@@ -572,6 +584,22 @@ fun ExplorerScreen(
                 }
             }
         }
+    }
+
+    if (showGridConfigDialog) {
+        GridConfigDialog(
+            initialConfig = state.gridConfig,
+            isEntering = isEnteringGridDialog,
+            onDismiss = { showGridConfigDialog = false },
+            onConfirm = { newConfig ->
+                showGridConfigDialog = false
+                if (isEnteringGridDialog) {
+                    controller.enterGridView(newConfig)
+                } else {
+                    controller.updateGridConfig(newConfig)
+                }
+            }
+        )
     }
 
     if (showLocalUploadPicker) {
@@ -890,11 +918,583 @@ private fun SimpleTextPromptDialog(
     )
 }
 
+@Composable
+private fun FileEntryActionsDropdown(
+    expanded: Boolean,
+    entry: FileEntry,
+    controller: MainController,
+    onDismiss: () -> Unit,
+    onRename: () -> Unit,
+    onDelete: () -> Unit
+) {
+    DropdownMenu(expanded = expanded, onDismissRequest = onDismiss) {
+        if (!entry.isDir) {
+            DropdownMenuItem(
+                leadingIcon = { Icon(Icons.AutoMirrored.Filled.OpenInNew, null) },
+                text = { Text("Open with… (choose app)") },
+                onClick = {
+                    onDismiss()
+                    controller.openFile(entry, alwaysChoose = true)
+                }
+            )
+            DropdownMenuItem(
+                text = { Text("Stream via HTTP (VLC / Player)") },
+                onClick = {
+                    onDismiss()
+                    controller.openFile(entry, OpenStrategy.HTTP_STREAM)
+                }
+            )
+            DropdownMenuItem(
+                text = { Text("Open via Seekable Content Proxy") },
+                onClick = {
+                    onDismiss()
+                    controller.openFile(entry, OpenStrategy.PROXY_CONTENT_URI)
+                }
+            )
+            DropdownMenuItem(
+                text = { Text("Download & Open with App") },
+                onClick = {
+                    onDismiss()
+                    controller.openFile(entry, OpenStrategy.DOWNLOAD_CACHE)
+                }
+            )
+            DropdownMenuItem(
+                text = { Text("Edit as Text / Note") },
+                onClick = {
+                    onDismiss()
+                    controller.openFile(entry, OpenStrategy.IN_APP_TEXT_EDITOR)
+                }
+            )
+            HorizontalDivider()
+        }
+        DropdownMenuItem(
+            leadingIcon = { Icon(Icons.Default.ContentCopy, null) },
+            text = { Text("Copy") },
+            onClick = {
+                onDismiss()
+                controller.copySelectionToClipboard(ClipboardMode.COPY, entry)
+            }
+        )
+        DropdownMenuItem(
+            leadingIcon = { Icon(Icons.Default.ContentCut, null) },
+            text = { Text("Cut / Move") },
+            onClick = {
+                onDismiss()
+                controller.copySelectionToClipboard(ClipboardMode.CUT, entry)
+            }
+        )
+        DropdownMenuItem(
+            leadingIcon = { Icon(Icons.Default.DriveFileRenameOutline, null) },
+            text = { Text("Rename") },
+            onClick = {
+                onDismiss()
+                onRename()
+            }
+        )
+        DropdownMenuItem(
+            leadingIcon = { Icon(Icons.Default.Delete, null) },
+            text = { Text("Delete") },
+            onClick = {
+                onDismiss()
+                onDelete()
+            }
+        )
+    }
+}
+
+private sealed class ThumbnailLoadState {
+    data object Loading : ThumbnailLoadState()
+    data class Loaded(val bitmap: Bitmap) : ThumbnailLoadState()
+    data object Fallback : ThumbnailLoadState()
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun ExplorerGridView(
+    remote: String,
+    entries: List<FileEntry>,
+    gridConfig: GridViewConfig,
+    selectedPaths: Set<String>,
+    inSelectionMode: Boolean,
+    thumbnailCache: ImageThumbnailCache,
+    controller: MainController,
+    onRename: (FileEntry) -> Unit,
+    onDelete: (FileEntry) -> Unit
+) {
+    val spacing = gridConfig.spacingDp.dp
+    val targetThumbPx = remember(gridConfig.columns) {
+        when (gridConfig.columns) {
+            1 -> 960
+            2 -> 560
+            3 -> 400
+            4 -> 300
+            else -> 240
+        }
+    }
+
+    LazyVerticalGrid(
+        columns = GridCells.Fixed(gridConfig.columns),
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(
+            start = spacing,
+            end = spacing,
+            top = spacing,
+            bottom = 88.dp
+        ),
+        horizontalArrangement = Arrangement.spacedBy(spacing),
+        verticalArrangement = Arrangement.spacedBy(spacing)
+    ) {
+        gridItems(
+            items = entries,
+            key = { "$remote:${it.path}" }
+        ) { entry ->
+            ExplorerGridTile(
+                remote = remote,
+                entry = entry,
+                gridConfig = gridConfig,
+                targetThumbPx = targetThumbPx,
+                isSelected = entry.path in selectedPaths,
+                inSelectionMode = inSelectionMode,
+                thumbnailCache = thumbnailCache,
+                controller = controller,
+                onRename = { onRename(entry) },
+                onDelete = { onDelete(entry) }
+            )
+        }
+        item(span = { GridItemSpan(maxLineSpan) }) {
+            Spacer(Modifier.height(16.dp))
+        }
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun ExplorerGridTile(
+    remote: String,
+    entry: FileEntry,
+    gridConfig: GridViewConfig,
+    targetThumbPx: Int,
+    isSelected: Boolean,
+    inSelectionMode: Boolean,
+    thumbnailCache: ImageThumbnailCache,
+    controller: MainController,
+    onRename: () -> Unit,
+    onDelete: () -> Unit
+) {
+    val isImage = remember(entry.name, entry.mimeType, entry.isDir) {
+        RcloneConfigHelper.isImageEntry(entry)
+    }
+    var showMenu by remember { mutableStateOf(false) }
+
+    val thumbState by produceState<ThumbnailLoadState>(
+        initialValue = if (isImage) {
+            thumbnailCache.peekMemory(remote, entry, targetThumbPx)
+                ?.let { ThumbnailLoadState.Loaded(it) }
+                ?: ThumbnailLoadState.Loading
+        } else {
+            ThumbnailLoadState.Fallback
+        },
+        key1 = remote,
+        key2 = "${entry.path}|${entry.modTimeMillis}|${entry.size}",
+        key3 = targetThumbPx
+    ) {
+        if (!isImage) {
+            value = ThumbnailLoadState.Fallback
+            return@produceState
+        }
+        val memHit = thumbnailCache.peekMemory(remote, entry, targetThumbPx)
+        if (memHit != null) {
+            value = ThumbnailLoadState.Loaded(memHit)
+            return@produceState
+        }
+        value = ThumbnailLoadState.Loading
+        val loaded = thumbnailCache.loadThumbnail(remote, entry, targetThumbPx)
+        value = if (loaded != null) ThumbnailLoadState.Loaded(loaded) else ThumbnailLoadState.Fallback
+    }
+
+    val tileShape = if (gridConfig.spacingDp == 0) RoundedCornerShape(0.dp) else RoundedCornerShape(10.dp)
+    val tileContainerColor = when {
+        entry.isDir -> MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
+        entry.mimeType.startsWith("video/") -> MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.65f)
+        entry.mimeType.startsWith("audio/") -> MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.65f)
+        else -> MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f)
+    }
+    val iconTint = when {
+        entry.isDir -> MaterialTheme.colorScheme.primary
+        entry.mimeType.startsWith("video/") -> MaterialTheme.colorScheme.onSecondaryContainer
+        entry.mimeType.startsWith("audio/") -> MaterialTheme.colorScheme.onTertiaryContainer
+        else -> MaterialTheme.colorScheme.onSurfaceVariant
+    }
+    val iconSize = when {
+        gridConfig.columns <= 2 -> 52.dp
+        gridConfig.columns == 3 -> 42.dp
+        gridConfig.columns == 4 -> 34.dp
+        else -> 26.dp
+    }
+
+    Card(
+        shape = tileShape,
+        border = if (isSelected) BorderStroke(2.dp, MaterialTheme.colorScheme.primary) else null,
+        colors = CardDefaults.cardColors(
+            containerColor = if (isSelected) {
+                MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)
+            } else {
+                MaterialTheme.colorScheme.surfaceContainerLow
+            }
+        ),
+        modifier = Modifier
+            .fillMaxWidth()
+            .combinedClickable(
+                onClick = {
+                    if (inSelectionMode) {
+                        controller.toggleSelection(entry)
+                    } else {
+                        controller.openFile(entry)
+                    }
+                },
+                onLongClick = { controller.toggleSelection(entry) }
+            )
+    ) {
+        Column(modifier = Modifier.fillMaxWidth()) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .aspectRatio(1f)
+                    .background(tileContainerColor),
+                contentAlignment = Alignment.Center
+            ) {
+                when (val s = thumbState) {
+                    is ThumbnailLoadState.Loaded -> {
+                        Image(
+                            bitmap = s.bitmap.asImageBitmap(),
+                            contentDescription = entry.name,
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    }
+                    ThumbnailLoadState.Loading -> {
+                        Icon(
+                            imageVector = Icons.Default.Image,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.35f),
+                            modifier = Modifier.size(iconSize)
+                        )
+                        if (gridConfig.columns <= 4) {
+                            CircularProgressIndicator(
+                                strokeWidth = 2.dp,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+                    }
+                    ThumbnailLoadState.Fallback -> {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.Center,
+                            modifier = Modifier.padding(6.dp)
+                        ) {
+                            Icon(
+                                imageVector = fileIconFor(entry),
+                                contentDescription = null,
+                                tint = iconTint,
+                                modifier = Modifier.size(iconSize)
+                            )
+                            if (!entry.isDir && gridConfig.columns <= 4) {
+                                val ext = entry.name.substringAfterLast('.', "").uppercase().take(5)
+                                if (ext.isNotEmpty() && ext != entry.name.uppercase()) {
+                                    Spacer(Modifier.height(4.dp))
+                                    Surface(
+                                        shape = RoundedCornerShape(4.dp),
+                                        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.8f)
+                                    ) {
+                                        Text(
+                                            text = ext,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Selected scrim + check badge
+                if (isSelected) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.22f))
+                    )
+                    Surface(
+                        shape = CircleShape,
+                        color = MaterialTheme.colorScheme.surface,
+                        modifier = Modifier
+                            .align(Alignment.TopStart)
+                            .padding(6.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.CheckCircle,
+                            contentDescription = "Selected",
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier
+                                .padding(1.dp)
+                                .size(20.dp)
+                        )
+                    }
+                }
+
+                // Compact per-tile overflow action button (hidden on dense 6-col photo walls or during selection)
+                if (!inSelectionMode && gridConfig.columns <= 5) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(4.dp)
+                    ) {
+                        Surface(
+                            shape = CircleShape,
+                            color = Color.Black.copy(alpha = if (thumbState is ThumbnailLoadState.Loaded) 0.45f else 0.16f),
+                            modifier = Modifier
+                                .size(26.dp)
+                                .clip(CircleShape)
+                                .clickable { showMenu = true }
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    imageVector = Icons.Default.MoreVert,
+                                    contentDescription = "Actions",
+                                    tint = if (thumbState is ThumbnailLoadState.Loaded) Color.White else MaterialTheme.colorScheme.onSurface,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
+                        }
+                        FileEntryActionsDropdown(
+                            expanded = showMenu,
+                            entry = entry,
+                            controller = controller,
+                            onDismiss = { showMenu = false },
+                            onRename = onRename,
+                            onDelete = onDelete
+                        )
+                    }
+                }
+
+                // Keep folders identifiable even when file labels are toggled off
+                if (!gridConfig.showLabels && entry.isDir) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .fillMaxWidth()
+                            .background(Color.Black.copy(alpha = 0.55f))
+                            .padding(horizontal = 6.dp, vertical = 3.dp)
+                    ) {
+                        Text(
+                            text = entry.name,
+                            color = Color.White,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            style = MaterialTheme.typography.labelSmall
+                        )
+                    }
+                }
+            }
+
+            if (gridConfig.showLabels) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(
+                            horizontal = if (gridConfig.columns >= 5) 4.dp else 6.dp,
+                            vertical = if (gridConfig.columns >= 5) 3.dp else 5.dp
+                        )
+                ) {
+                    Text(
+                        text = entry.name,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        style = if (gridConfig.columns >= 4) {
+                            MaterialTheme.typography.labelSmall
+                        } else {
+                            MaterialTheme.typography.bodySmall
+                        },
+                        fontWeight = if (entry.isDir) FontWeight.Medium else FontWeight.Normal
+                    )
+                    if (gridConfig.columns <= 3) {
+                        Text(
+                            text = if (entry.isDir) "Folder" else RcloneConfigHelper.formatBytes(entry.size),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun GridConfigDialog(
+    initialConfig: GridViewConfig,
+    isEntering: Boolean,
+    onDismiss: () -> Unit,
+    onConfirm: (GridViewConfig) -> Unit
+) {
+    var columns by remember(initialConfig) { mutableIntStateOf(initialConfig.columns) }
+    var spacingDp by remember(initialConfig) { mutableIntStateOf(initialConfig.spacingDp) }
+    var showLabels by remember(initialConfig) { mutableStateOf(initialConfig.showLabels) }
+
+    val columnChoices = (GridViewConfig.MIN_COLUMNS..GridViewConfig.MAX_COLUMNS).toList()
+    val spacingPresets = listOf(0, 4, 8, 12, 16)
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(if (isEntering) "Grid View Options" else "Adjust Grid Layout") },
+        text = {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                GridLayoutPreview(columns = columns, spacingDp = spacingDp)
+
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(
+                        text = "Images / icons side by side: $columns",
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.Medium
+                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        columnChoices.forEach { count ->
+                            FilterChip(
+                                selected = columns == count,
+                                onClick = { columns = count },
+                                label = { Text("$count") }
+                            )
+                        }
+                    }
+                }
+
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(
+                        text = "Margin between items: $spacingDp dp",
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.Medium
+                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        spacingPresets.forEach { preset ->
+                            FilterChip(
+                                selected = spacingDp == preset,
+                                onClick = { spacingDp = preset },
+                                label = { Text(if (preset == 0) "None" else "${preset}dp") }
+                            )
+                        }
+                    }
+                    Slider(
+                        value = spacingDp.toFloat(),
+                        onValueChange = { spacingDp = it.roundToInt() },
+                        valueRange = GridViewConfig.MIN_SPACING_DP.toFloat()..GridViewConfig.MAX_SPACING_DP.toFloat(),
+                        steps = GridViewConfig.MAX_SPACING_DP - GridViewConfig.MIN_SPACING_DP - 1
+                    )
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Show file names", style = MaterialTheme.typography.bodyMedium)
+                        Text(
+                            "Display names beneath grid tiles",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Switch(
+                        checked = showLabels,
+                        onCheckedChange = { showLabels = it }
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                onClick = {
+                    onConfirm(
+                        GridViewConfig(
+                            columns = columns,
+                            spacingDp = spacingDp,
+                            showLabels = showLabels
+                        ).normalized()
+                    )
+                }
+            ) {
+                Text(if (isEntering) "Open Grid View" else "Apply")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Cancel") }
+        }
+    )
+}
+
+@Composable
+private fun GridLayoutPreview(columns: Int, spacingDp: Int) {
+    val scaledGap = (spacingDp / 2f).dp
+    val corner = if (spacingDp == 0) 0.dp else 4.dp
+    Surface(
+        shape = RoundedCornerShape(10.dp),
+        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(8.dp),
+            verticalArrangement = Arrangement.spacedBy(scaledGap)
+        ) {
+            repeat(2) { rowIdx ->
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(scaledGap)
+                ) {
+                    repeat(columns) { colIdx ->
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(26.dp)
+                                .clip(RoundedCornerShape(corner))
+                                .background(
+                                    if ((rowIdx + colIdx) % 2 == 0) {
+                                        MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)
+                                    } else {
+                                        MaterialTheme.colorScheme.secondary.copy(alpha = 0.45f)
+                                    }
+                                )
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
 private fun fileIconFor(entry: FileEntry) = when {
     entry.isDir -> Icons.Default.Folder
     entry.mimeType.startsWith("video/") -> Icons.Default.VideoFile
     entry.mimeType.startsWith("audio/") -> Icons.Default.AudioFile
-    entry.mimeType.startsWith("image/") -> Icons.Default.Image
+    RcloneConfigHelper.isImageEntry(entry) -> Icons.Default.Image
     entry.mimeType.startsWith("text/") || entry.mimeType == "application/json" -> Icons.Default.Description
     else -> Icons.AutoMirrored.Filled.InsertDriveFile
 }

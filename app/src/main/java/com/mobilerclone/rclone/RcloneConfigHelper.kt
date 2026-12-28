@@ -101,6 +101,13 @@ object RcloneConfigHelper {
         return sections
     }
 
+    fun isImageEntry(entry: FileEntry): Boolean {
+        if (entry.isDir) return false
+        val ext = entry.name.substringAfterLast('.', "").lowercase()
+        val mime = entry.mimeType.lowercase()
+        return mime.startsWith("image/") || ext in imageExtensions
+    }
+
     fun chooseOpenStrategy(entry: FileEntry): OpenStrategy {
         val ext = entry.name.substringAfterLast('.', "").lowercase()
         val mime = entry.mimeType.lowercase()
@@ -113,7 +120,7 @@ object RcloneConfigHelper {
         }
         // Images are downloaded to local cache and opened via FileProvider so Gallery apps
         // (Samsung Gallery, Google Photos, etc.) get reliable mmap/EXIF/multi-FD access even on crypt remotes.
-        if (mime.startsWith("image/") || ext in imageExtensions) {
+        if (isImageEntry(entry)) {
             return OpenStrategy.DOWNLOAD_CACHE
         }
         if (mime in proxyFriendlyMimeTypes) {
@@ -126,6 +133,12 @@ object RcloneConfigHelper {
         val keyHash = "${remote}:${entry.path}:${entry.modTimeMillis}:${entry.size}".hashCode().toUInt().toString(16)
         val safeName = entry.name.replace(Regex("[^A-Za-z0-9._-]"), "_")
         return "${keyHash}_$safeName"
+    }
+
+    fun thumbnailCacheKey(remote: String, entry: FileEntry, targetPx: Int): String {
+        val raw = "${remote}|${entry.path}|${entry.modTimeMillis}|${entry.size}|$targetPx"
+        val digest = java.security.MessageDigest.getInstance("SHA-256").digest(raw.toByteArray(Charsets.UTF_8))
+        return digest.take(16).joinToString("") { "%02x".format(it) }
     }
 
     fun joinPath(parent: String, childName: String): String {

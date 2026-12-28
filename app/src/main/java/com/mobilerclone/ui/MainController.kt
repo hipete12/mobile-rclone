@@ -31,6 +31,29 @@ enum class AppTab { EXPLORER, REMOTES, TRANSFERS }
 
 enum class SortOrder { NAME_ASC, NAME_DESC, SIZE_DESC, MODIFIED_DESC }
 
+enum class ExplorerViewMode { LIST, GRID }
+
+data class GridViewConfig(
+    val columns: Int = DEFAULT_COLUMNS,
+    val spacingDp: Int = DEFAULT_SPACING_DP,
+    val showLabels: Boolean = true
+) {
+    fun normalized(): GridViewConfig = copy(
+        columns = columns.coerceIn(MIN_COLUMNS, MAX_COLUMNS),
+        spacingDp = spacingDp.coerceIn(MIN_SPACING_DP, MAX_SPACING_DP)
+    )
+
+    companion object {
+        const val MIN_COLUMNS = 1
+        const val MAX_COLUMNS = 6
+        const val DEFAULT_COLUMNS = 3
+
+        const val MIN_SPACING_DP = 0
+        const val MAX_SPACING_DP = 24
+        const val DEFAULT_SPACING_DP = 8
+    }
+}
+
 data class EditorDocument(
     val remote: String,
     val path: String,
@@ -55,6 +78,8 @@ data class MainUiState(
     val entries: List<FileEntry> = emptyList(),
     val searchQuery: String = "",
     val sortOrder: SortOrder = SortOrder.NAME_ASC,
+    val viewMode: ExplorerViewMode = ExplorerViewMode.LIST,
+    val gridConfig: GridViewConfig = GridViewConfig(),
     val selectedPaths: Set<String> = emptySet(),
     val clipboard: ClipboardState? = null,
     val isLoadingFiles: Boolean = false,
@@ -102,10 +127,12 @@ sealed class UiEvent {
 class MainController(
     val backend: RcloneBackend,
     private val initializer: suspend () -> Unit = {},
-    dispatcher: CoroutineDispatcher = Dispatchers.Main.immediate
+    dispatcher: CoroutineDispatcher = Dispatchers.Main.immediate,
+    initialGridConfig: GridViewConfig = GridViewConfig(),
+    private val onGridConfigChanged: (GridViewConfig) -> Unit = {}
 ) {
     private val scope = CoroutineScope(SupervisorJob() + dispatcher)
-    private val _state = MutableStateFlow(MainUiState())
+    private val _state = MutableStateFlow(MainUiState(gridConfig = initialGridConfig.normalized()))
     val state: StateFlow<MainUiState> = _state.asStateFlow()
 
     private val _events = MutableSharedFlow<UiEvent>(extraBufferCapacity = 16)
@@ -162,6 +189,22 @@ class MainController(
 
     fun setSortOrder(order: SortOrder) {
         _state.update { it.copy(sortOrder = order) }
+    }
+
+    fun enterGridView(config: GridViewConfig) {
+        val normalized = config.normalized()
+        _state.update { it.copy(viewMode = ExplorerViewMode.GRID, gridConfig = normalized) }
+        onGridConfigChanged(normalized)
+    }
+
+    fun updateGridConfig(config: GridViewConfig) {
+        val normalized = config.normalized()
+        _state.update { it.copy(gridConfig = normalized) }
+        onGridConfigChanged(normalized)
+    }
+
+    fun exitGridView() {
+        _state.update { it.copy(viewMode = ExplorerViewMode.LIST) }
     }
 
     fun refreshRemotes() {

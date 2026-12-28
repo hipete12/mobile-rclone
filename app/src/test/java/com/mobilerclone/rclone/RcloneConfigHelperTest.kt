@@ -145,4 +145,29 @@ class RcloneConfigHelperTest {
         assertEquals("custom-s3" to "bucket/sub/video.mp4", RcloneConfigHelper.decodeDocumentId(encoded))
         assertEquals("local" to "", RcloneConfigHelper.decodeDocumentId("local::"))
     }
+
+    @Test
+    fun imageEntryDetectionAndThumbnailCacheKeys() {
+        assertTrue(RcloneConfigHelper.isImageEntry(FileEntry("sunset.jpg", "pics/sunset.jpg", 1024, "image/jpeg")))
+        assertTrue(RcloneConfigHelper.isImageEntry(FileEntry("photo.HEIC", "pics/photo.HEIC", 2048, "application/octet-stream")))
+        assertTrue(RcloneConfigHelper.isImageEntry(FileEntry("banner.avif", "banner.avif", 512, "application/octet-stream")))
+        assertTrue(RcloneConfigHelper.isImageEntry(FileEntry("raw_no_ext", "raw_no_ext", 512, "image/png")))
+
+        assertFalse(RcloneConfigHelper.isImageEntry(FileEntry("photos.jpg", "photos.jpg", 0, "inode/directory", isDir = true)))
+        assertFalse(RcloneConfigHelper.isImageEntry(FileEntry("clip.mp4", "clip.mp4", 4096, "video/mp4")))
+        assertFalse(RcloneConfigHelper.isImageEntry(FileEntry("readme.md", "readme.md", 128, "text/markdown")))
+
+        val img = FileEntry("shot.png", "album/shot.png", 4096, "image/png", modTimeMillis = 123456L)
+        val k1 = RcloneConfigHelper.thumbnailCacheKey("crypt-s3", img, 400)
+        val k2 = RcloneConfigHelper.thumbnailCacheKey("crypt-s3", img, 400)
+        val kDiffSize = RcloneConfigHelper.thumbnailCacheKey("crypt-s3", img, 960)
+        val kDiffRemote = RcloneConfigHelper.thumbnailCacheKey("local", img, 400)
+        val kDiffMod = RcloneConfigHelper.thumbnailCacheKey("crypt-s3", img.copy(modTimeMillis = 999999L), 400)
+
+        assertEquals(32, k1.length)
+        assertEquals(k1, k2)
+        assertFalse(k1 == kDiffSize)
+        assertFalse(k1 == kDiffRemote)
+        assertFalse(k1 == kDiffMod)
+    }
 }

@@ -52,6 +52,8 @@ import com.mobilerclone.rclone.RcloneConfigHelper
 import com.mobilerclone.service.TransferAndStreamService
 import com.mobilerclone.ui.AppTab
 import com.mobilerclone.ui.ExplorerScreen
+import com.mobilerclone.ui.GridViewConfig
+import com.mobilerclone.ui.ImageThumbnailCache
 import com.mobilerclone.ui.MainController
 import com.mobilerclone.ui.RemotesScreen
 import com.mobilerclone.ui.TextEditorScreen
@@ -74,9 +76,24 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
 
         val app = application as MobileRcloneApp
+        val prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+        val savedGridConfig = GridViewConfig(
+            columns = prefs.getInt(KEY_GRID_COLUMNS, GridViewConfig.DEFAULT_COLUMNS),
+            spacingDp = prefs.getInt(KEY_GRID_SPACING_DP, GridViewConfig.DEFAULT_SPACING_DP),
+            showLabels = prefs.getBoolean(KEY_GRID_SHOW_LABELS, true)
+        ).normalized()
+
         controller = MainController(
             backend = app.backend,
-            initializer = { app.ensureEngineInitialized() }
+            initializer = { app.ensureEngineInitialized() },
+            initialGridConfig = savedGridConfig,
+            onGridConfigChanged = { cfg ->
+                prefs.edit()
+                    .putInt(KEY_GRID_COLUMNS, cfg.columns)
+                    .putInt(KEY_GRID_SPACING_DP, cfg.spacingDp)
+                    .putBoolean(KEY_GRID_SHOW_LABELS, cfg.showLabels)
+                    .apply()
+            }
         )
         controller.start()
 
@@ -84,6 +101,7 @@ class MainActivity : ComponentActivity() {
             MobileRcloneTheme {
                 MobileRcloneRoot(
                     controller = controller,
+                    thumbnailCache = app.thumbnailCache,
                     hasAllFilesPermission = { hasAllFilesAccess() },
                     requestAllFilesPermission = { openAllFilesAccessSettings() },
                     onOpenExternalStream = { url, mimeType, fileName, alwaysChoose ->
@@ -243,6 +261,13 @@ class MainActivity : ComponentActivity() {
             if (f.delete()) total -= len
         }
     }
+
+    companion object {
+        private const val PREFS_NAME = "mobile_rclone_prefs"
+        private const val KEY_GRID_COLUMNS = "grid_columns"
+        private const val KEY_GRID_SPACING_DP = "grid_spacing_dp"
+        private const val KEY_GRID_SHOW_LABELS = "grid_show_labels"
+    }
 }
 
 private data class SafTreeFile(
@@ -298,6 +323,7 @@ private fun queryDisplayName(context: Context, uri: Uri): String? {
 @Composable
 private fun MobileRcloneRoot(
     controller: MainController,
+    thumbnailCache: ImageThumbnailCache,
     hasAllFilesPermission: () -> Boolean,
     requestAllFilesPermission: () -> Unit,
     onOpenExternalStream: (url: String, mimeType: String, fileName: String, alwaysChoose: Boolean) -> Unit,
@@ -508,6 +534,7 @@ private fun MobileRcloneRoot(
                 AppTab.EXPLORER -> ExplorerScreen(
                     state = state,
                     controller = controller,
+                    thumbnailCache = thumbnailCache,
                     needsStoragePermission = !hasAllFilesPermission(),
                     onRequestStoragePermission = requestAllFilesPermission,
                     onPickUploadFiles = { uploadFilesLauncher.launch(arrayOf("*/*")) },

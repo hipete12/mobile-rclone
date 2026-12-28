@@ -6,6 +6,7 @@ import com.mobilerclone.rclone.NativeRcloneBackend
 import com.mobilerclone.rclone.RcloneBackend
 import com.mobilerclone.rclone.SecuritySummary
 import com.mobilerclone.security.KeystoreSeedStore
+import com.mobilerclone.ui.ImageThumbnailCache
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -13,6 +14,13 @@ import java.io.File
 
 class MobileRcloneApp : Application() {
     val backend: RcloneBackend by lazy { NativeRcloneBackend() }
+    val thumbnailCache: ImageThumbnailCache by lazy {
+        ImageThumbnailCache(
+            backend = backend,
+            cacheRootDir = cacheDir,
+            localStorageRoot = runCatching { Environment.getExternalStorageDirectory() }.getOrNull()
+        )
+    }
     private val initMutex = Mutex()
 
     @Volatile
@@ -26,6 +34,11 @@ class MobileRcloneApp : Application() {
     override fun onCreate() {
         super.onCreate()
         instance = this
+    }
+
+    override fun onLowMemory() {
+        super.onLowMemory()
+        runCatching { thumbnailCache.clearMemoryCache() }
     }
 
     suspend fun ensureEngineInitialized() {
