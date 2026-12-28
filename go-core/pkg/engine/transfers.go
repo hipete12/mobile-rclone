@@ -109,9 +109,10 @@ func (mj *managedJob) finishLocked(err error, ctxErr error) {
 	}
 	if mj.job.Transferred > 0 && mj.job.SpeedBytesPerSec <= 0 {
 		elapsed := now.Sub(mj.startedTime).Seconds()
-		if elapsed > 0.0005 {
-			mj.job.SpeedBytesPerSec = float64(mj.job.Transferred) / elapsed
+		if elapsed < 0.001 {
+			elapsed = 0.001
 		}
+		mj.job.SpeedBytesPerSec = float64(mj.job.Transferred) / elapsed
 	}
 }
 
