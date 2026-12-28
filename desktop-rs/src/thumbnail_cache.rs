@@ -310,7 +310,12 @@ pub fn decode_sampled_image(path: &Path, max_dim_px: u32) -> Option<DecodedThumb
     if !path.exists() || max_dim_px == 0 {
         return None;
     }
-    let img = image::open(path).ok()?;
+    let img = image::ImageReader::open(path)
+        .ok()?
+        .with_guessed_format()
+        .ok()?
+        .decode()
+        .ok()?;
     let resized = if img.width().max(img.height()) > max_dim_px {
         img.thumbnail(max_dim_px, max_dim_px)
     } else {

@@ -114,7 +114,11 @@ impl MediaCompressionEngine for RustMediaCompressor {
         let src = source_file.to_path_buf();
         let dst = dest_file.to_path_buf();
         tokio::task::spawn_blocking(move || {
-            let img = image::open(&src)
+            let img = image::ImageReader::open(&src)
+                .map_err(|e| format!("Unable to open image {}: {}", src.display(), e))?
+                .with_guessed_format()
+                .map_err(|e| format!("Unable to detect image format {}: {}", src.display(), e))?
+                .decode()
                 .map_err(|e| format!("Unable to decode image {}: {}", src.display(), e))?;
             let scaled = if max_dimension_px > 0 && img.width().max(img.height()) > max_dimension_px
             {
