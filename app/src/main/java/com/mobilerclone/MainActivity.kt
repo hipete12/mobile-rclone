@@ -19,6 +19,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.browser.customtabs.CustomTabsIntent
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
@@ -30,10 +31,12 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.ScaffoldDefaults
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -46,6 +49,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import com.mobilerclone.cache.MediaCacheConfig
 import com.mobilerclone.provider.RcloneStreamContentProvider
 import com.mobilerclone.rclone.FileEntry
@@ -53,6 +59,7 @@ import com.mobilerclone.rclone.RcloneConfigHelper
 import com.mobilerclone.service.TransferAndStreamService
 import com.mobilerclone.ui.AppTab
 import com.mobilerclone.ui.ExplorerScreen
+import com.mobilerclone.ui.ExplorerViewMode
 import com.mobilerclone.ui.GridViewConfig
 import com.mobilerclone.ui.ImageThumbnailCache
 import com.mobilerclone.ui.MainController
@@ -487,12 +494,43 @@ private fun MobileRcloneRoot(
         }
     }
 
-    // Handle Android Back button cleanly inside explorer folders and editor.
-    BackHandler(enabled = state.editorDoc != null || (state.activeTab == AppTab.EXPLORER && state.currentPath.isNotEmpty())) {
-        if (state.editorDoc != null) {
-            controller.closeEditor()
-        } else {
-            controller.navigateUp()
+    val isImmersiveGrid = state.activeTab == AppTab.EXPLORER &&
+        state.viewMode == ExplorerViewMode.GRID &&
+        state.isGridFullScreen &&
+        state.editorDoc == null
+
+    // Toggle Android immersive system bars when entering/exiting fullscreen grid viewer.
+    DisposableEffect(isImmersiveGrid) {
+        val activity = context as? ComponentActivity
+        val window = activity?.window
+        if (window != null) {
+            val insetsController = WindowCompat.getInsetsController(window, window.decorView)
+            insetsController.systemBarsBehavior =
+                WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            if (isImmersiveGrid) {
+                insetsController.hide(WindowInsetsCompat.Type.systemBars())
+            } else {
+                insetsController.show(WindowInsetsCompat.Type.systemBars())
+            }
+        }
+        onDispose {
+            if (isImmersiveGrid && window != null) {
+                WindowCompat.getInsetsController(window, window.decorView)
+                    .show(WindowInsetsCompat.Type.systemBars())
+            }
+        }
+    }
+
+    // Handle Android Back button cleanly inside explorer folders, fullscreen grid, and editor.
+    BackHandler(
+        enabled = state.editorDoc != null ||
+            isImmersiveGrid ||
+            (state.activeTab == AppTab.EXPLORER && state.currentPath.isNotEmpty())
+    ) {
+        when {
+            state.editorDoc != null -> controller.closeEditor()
+            state.activeTab == AppTab.EXPLORER && state.currentPath.isNotEmpty() -> controller.navigateUp()
+            isImmersiveGrid -> controller.setGridFullScreen(false)
         }
     }
 
@@ -519,29 +557,32 @@ private fun MobileRcloneRoot(
 
     Scaffold(
         snackbarHost = { SnackbarHost(snackbarHostState) },
+        contentWindowInsets = if (isImmersiveGrid) WindowInsets(0, 0, 0, 0) else ScaffoldDefaults.contentWindowInsets,
         bottomBar = {
-            NavigationBar {
-                NavigationBarItem(
-                    selected = state.activeTab == AppTab.EXPLORER,
-                    onClick = { controller.selectTab(AppTab.EXPLORER) },
-                    icon = { Icon(Icons.Default.Folder, contentDescription = null) },
-                    label = { Text("Files") }
-                )
-                NavigationBarItem(
-                    selected = state.activeTab == AppTab.REMOTES,
-                    onClick = { controller.selectTab(AppTab.REMOTES) },
-                    icon = { Icon(Icons.Default.Cloud, contentDescription = null) },
-                    label = { Text("Remotes") }
-                )
-                NavigationBarItem(
-                    selected = state.activeTab == AppTab.TRANSFERS,
-                    onClick = { controller.selectTab(AppTab.TRANSFERS) },
-                    icon = { Icon(Icons.Default.SwapHoriz, contentDescription = null) },
-                    label = {
-                        val running = state.transfers.count { it.status == "running" }
-                        Text(if (running > 0) "Transfers ($running)" else "Transfers")
-                    }
-                )
+            if (!isImmersiveGrid) {
+                NavigationBar {
+                    NavigationBarItem(
+                        selected = state.activeTab == AppTab.EXPLORER,
+                        onClick = { controller.selectTab(AppTab.EXPLORER) },
+                        icon = { Icon(Icons.Default.Folder, contentDescription = null) },
+                        label = { Text("Files") }
+                    )
+                    NavigationBarItem(
+                        selected = state.activeTab == AppTab.REMOTES,
+                        onClick = { controller.selectTab(AppTab.REMOTES) },
+                        icon = { Icon(Icons.Default.Cloud, contentDescription = null) },
+                        label = { Text("Remotes") }
+                    )
+                    NavigationBarItem(
+                        selected = state.activeTab == AppTab.TRANSFERS,
+                        onClick = { controller.selectTab(AppTab.TRANSFERS) },
+                        icon = { Icon(Icons.Default.SwapHoriz, contentDescription = null) },
+                        label = {
+                            val running = state.transfers.count { it.status == "running" }
+                            Text(if (running > 0) "Transfers ($running)" else "Transfers")
+                        }
+                    )
+                }
             }
         }
     ) { outerPadding ->

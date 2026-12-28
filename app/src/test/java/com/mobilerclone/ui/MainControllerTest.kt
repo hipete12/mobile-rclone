@@ -645,22 +645,39 @@ class MainControllerTest {
         controller.start()
         advanceUntilIdle()
 
-        // Enter grid view with custom columns and margin
-        controller.enterGridView(GridViewConfig(columns = 4, spacingDp = 12, showLabels = true))
+        // Cannot enable fullscreen while in LIST mode
+        controller.setGridFullScreen(true)
+        assertFalse(controller.state.value.isGridFullScreen)
+
+        // Enter grid view directly in fullscreen mode
+        controller.enterGridView(GridViewConfig(columns = 4, spacingDp = 12, showLabels = true), fullScreen = true)
         assertEquals(ExplorerViewMode.GRID, controller.state.value.viewMode)
+        assertTrue(controller.state.value.isGridFullScreen)
         assertEquals(GridViewConfig(columns = 4, spacingDp = 12, showLabels = true), controller.state.value.gridConfig)
         assertEquals(1, savedConfigs.size)
         assertEquals(4, savedConfigs.last().columns)
         assertEquals(12, savedConfigs.last().spacingDp)
 
-        // Navigating into a folder preserves grid mode & layout settings
+        // Navigating into a folder preserves grid mode, fullscreen mode, & layout settings
         val photosDir = controller.state.value.entries.first { it.name == "Photos" }
         controller.openFile(photosDir)
         advanceUntilIdle()
         assertEquals("Photos", controller.state.value.currentPath)
         assertEquals(ExplorerViewMode.GRID, controller.state.value.viewMode)
+        assertTrue(controller.state.value.isGridFullScreen)
         assertEquals(4, controller.state.value.gridConfig.columns)
         assertEquals(2, controller.state.value.entries.size)
+
+        // Toggling fullscreen & switching tabs resets fullscreen cleanly
+        controller.toggleGridFullScreen()
+        assertFalse(controller.state.value.isGridFullScreen)
+        controller.toggleGridFullScreen()
+        assertTrue(controller.state.value.isGridFullScreen)
+        controller.selectTab(AppTab.REMOTES)
+        assertFalse(controller.state.value.isGridFullScreen)
+        controller.selectTab(AppTab.EXPLORER)
+        controller.setGridFullScreen(true)
+        assertTrue(controller.state.value.isGridFullScreen)
 
         // Updating grid config while inside grid view clamps out-of-range values & persists
         controller.updateGridConfig(GridViewConfig(columns = 0, spacingDp = 64, showLabels = false))
@@ -670,9 +687,10 @@ class MainControllerTest {
         assertFalse(controller.state.value.gridConfig.showLabels)
         assertEquals(2, savedConfigs.size)
 
-        // Exiting grid view returns to LIST mode while remembering last GridViewConfig
+        // Exiting grid view returns to LIST mode, exits fullscreen, and remembers last GridViewConfig
         controller.exitGridView()
         assertEquals(ExplorerViewMode.LIST, controller.state.value.viewMode)
+        assertFalse(controller.state.value.isGridFullScreen)
         assertEquals(GridViewConfig.MIN_COLUMNS, controller.state.value.gridConfig.columns)
         assertEquals(GridViewConfig.MAX_SPACING_DP, controller.state.value.gridConfig.spacingDp)
 

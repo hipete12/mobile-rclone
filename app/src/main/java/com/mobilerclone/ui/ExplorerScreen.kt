@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -24,11 +25,11 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
-import androidx.compose.foundation.lazy.grid.GridCells
-import androidx.compose.foundation.lazy.grid.GridItemSpan
-import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
-import androidx.compose.foundation.lazy.grid.items as gridItems
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.staggeredgrid.LazyVerticalStaggeredGrid
+import androidx.compose.foundation.lazy.staggeredgrid.StaggeredGridCells
+import androidx.compose.foundation.lazy.staggeredgrid.StaggeredGridItemSpan
+import androidx.compose.foundation.lazy.staggeredgrid.items as staggeredItems
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -40,6 +41,7 @@ import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.automirrored.filled.Sort
 import androidx.compose.material.icons.automirrored.filled.ViewList
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.AudioFile
 import androidx.compose.material.icons.filled.Cached
 import androidx.compose.material.icons.filled.CheckCircle
@@ -53,6 +55,8 @@ import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.DriveFileRenameOutline
 import androidx.compose.material.icons.filled.DriveFolderUpload
 import androidx.compose.material.icons.filled.Folder
+import androidx.compose.material.icons.filled.Fullscreen
+import androidx.compose.material.icons.filled.FullscreenExit
 import androidx.compose.material.icons.filled.GridView
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Lock
@@ -137,101 +141,221 @@ fun ExplorerScreen(
     var deleteTargets by remember { mutableStateOf<List<FileEntry>?>(null) }
     var showFabMenu by remember { mutableStateOf(false) }
     var showSortMenu by remember { mutableStateOf(false) }
+    var showRemoteMenu by remember { mutableStateOf(false) }
     var showSearch by remember { mutableStateOf(false) }
 
     val inSelectionMode = state.selectedPaths.isNotEmpty()
+    val isGridMode = state.viewMode == ExplorerViewMode.GRID
+    val isFullScreenGrid = isGridMode && state.isGridFullScreen
 
     Scaffold(
+        contentWindowInsets = WindowInsets(0, 0, 0, 0),
         topBar = {
             if (inSelectionMode) {
-                TopAppBar(
-                    navigationIcon = {
-                        IconButton(onClick = { controller.clearSelection() }) {
-                            Icon(Icons.Default.Close, contentDescription = "Clear selection")
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceContainer,
+                    tonalElevation = 2.dp
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp)
+                            .padding(horizontal = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        IconButton(onClick = { controller.clearSelection() }, modifier = Modifier.size(40.dp)) {
+                            Icon(Icons.Default.Close, contentDescription = "Clear selection", modifier = Modifier.size(20.dp))
                         }
-                    },
-                    title = { Text("${state.selectedPaths.size} selected") },
-                    actions = {
-                        IconButton(onClick = { controller.selectAllVisible() }) {
-                            Icon(Icons.Default.SelectAll, contentDescription = "Select all")
+                        Text(
+                            text = "${state.selectedPaths.size} selected",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(horizontal = 4.dp)
+                        )
+                        IconButton(onClick = { controller.selectAllVisible() }, modifier = Modifier.size(40.dp)) {
+                            Icon(Icons.Default.SelectAll, contentDescription = "Select all", modifier = Modifier.size(20.dp))
                         }
-                        IconButton(onClick = { controller.copySelectionToClipboard(ClipboardMode.COPY) }) {
-                            Icon(Icons.Default.ContentCopy, contentDescription = "Copy")
+                        IconButton(onClick = { controller.copySelectionToClipboard(ClipboardMode.COPY) }, modifier = Modifier.size(40.dp)) {
+                            Icon(Icons.Default.ContentCopy, contentDescription = "Copy", modifier = Modifier.size(20.dp))
                         }
-                        IconButton(onClick = { controller.copySelectionToClipboard(ClipboardMode.CUT) }) {
-                            Icon(Icons.Default.ContentCut, contentDescription = "Cut")
+                        IconButton(onClick = { controller.copySelectionToClipboard(ClipboardMode.CUT) }, modifier = Modifier.size(40.dp)) {
+                            Icon(Icons.Default.ContentCut, contentDescription = "Cut", modifier = Modifier.size(20.dp))
                         }
-                        IconButton(onClick = {
-                            deleteTargets = state.entries.filter { it.path in state.selectedPaths }
-                        }) {
-                            Icon(Icons.Default.Delete, contentDescription = "Delete")
+                        IconButton(
+                            onClick = { deleteTargets = state.entries.filter { it.path in state.selectedPaths } },
+                            modifier = Modifier.size(40.dp)
+                        ) {
+                            Icon(Icons.Default.Delete, contentDescription = "Delete", modifier = Modifier.size(20.dp))
                         }
                     }
-                )
-            } else {
-                TopAppBar(
-                    navigationIcon = {
+                }
+            } else if (!isFullScreenGrid) {
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceContainerLow,
+                    tonalElevation = 1.dp
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp)
+                            .padding(horizontal = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
                         if (state.currentPath.isNotEmpty()) {
-                            IconButton(onClick = { controller.navigateUp() }) {
-                                Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Up")
+                            IconButton(
+                                onClick = { controller.navigateUp() },
+                                modifier = Modifier.size(38.dp)
+                            ) {
+                                Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Up", modifier = Modifier.size(20.dp))
                             }
+                        } else {
+                            Spacer(Modifier.width(8.dp))
                         }
-                    },
-                    title = {
-                        Column {
-                            Text(
-                                text = state.currentRemote,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                style = MaterialTheme.typography.titleMedium,
-                                fontWeight = FontWeight.SemiBold
-                            )
-                            Text(
-                                text = if (state.currentPath.isEmpty()) "/" else "/${state.currentPath}",
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                    },
-                    actions = {
-                        IconButton(onClick = {
-                            if (state.viewMode == ExplorerViewMode.GRID) {
-                                controller.exitGridView()
-                            } else {
-                                isEnteringGridDialog = true
-                                showGridConfigDialog = true
-                            }
-                        }) {
-                            if (state.viewMode == ExplorerViewMode.GRID) {
-                                Icon(Icons.AutoMirrored.Filled.ViewList, contentDescription = "Switch to list view")
-                            } else {
-                                Icon(Icons.Default.GridView, contentDescription = "Open grid view")
-                            }
-                        }
-                        IconButton(onClick = { showMediaCacheDialog = true }) {
-                            Icon(
-                                imageVector = Icons.Default.Cached,
-                                contentDescription = "Folder media cache (.img) settings",
-                                tint = if (state.mediaCacheConfig.enabled) {
-                                    MaterialTheme.colorScheme.primary
-                                } else {
-                                    MaterialTheme.colorScheme.onSurfaceVariant
+
+                        // Compact clickable remote switcher + current folder path
+                        Box(modifier = Modifier.weight(1f)) {
+                            Row(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .clickable { showRemoteMenu = true }
+                                    .padding(horizontal = 4.dp, vertical = 2.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f, fill = false)) {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        Text(
+                                            text = state.currentRemote,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            style = MaterialTheme.typography.titleSmall,
+                                            fontWeight = FontWeight.SemiBold
+                                        )
+                                        Icon(
+                                            imageVector = Icons.Default.ArrowDropDown,
+                                            contentDescription = "Switch remote",
+                                            modifier = Modifier.size(18.dp),
+                                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                    if (state.currentPath.isNotEmpty()) {
+                                        Text(
+                                            text = "/${state.currentPath}",
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
                                 }
-                            )
+                            }
+                            DropdownMenu(expanded = showRemoteMenu, onDismissRequest = { showRemoteMenu = false }) {
+                                state.remotes.forEach { remote ->
+                                    DropdownMenuItem(
+                                        leadingIcon = {
+                                            when {
+                                                remote.isDefaultLocal -> Icon(Icons.Default.PhoneAndroid, null, Modifier.size(18.dp))
+                                                remote.isCrypt -> Icon(Icons.Default.Lock, null, Modifier.size(18.dp))
+                                                else -> Icon(Icons.Default.Folder, null, Modifier.size(18.dp))
+                                            }
+                                        },
+                                        text = {
+                                            Text(
+                                                text = remote.name,
+                                                fontWeight = if (remote.name == state.currentRemote) FontWeight.Bold else FontWeight.Normal
+                                            )
+                                        },
+                                        onClick = {
+                                            showRemoteMenu = false
+                                            controller.openRemote(remote.name, "")
+                                        }
+                                    )
+                                }
+                            }
                         }
-                        IconButton(onClick = {
-                            showSearch = !showSearch
-                            if (!showSearch) controller.setSearchQuery("")
-                        }) {
-                            Icon(Icons.Default.Search, contentDescription = "Search")
+
+                        if (isGridMode) {
+                            IconButton(
+                                onClick = { controller.setGridFullScreen(true) },
+                                modifier = Modifier.size(38.dp)
+                            ) {
+                                Icon(Icons.Default.Fullscreen, contentDescription = "Fullscreen grid", modifier = Modifier.size(20.dp))
+                            }
+                            IconButton(
+                                onClick = {
+                                    isEnteringGridDialog = false
+                                    showGridConfigDialog = true
+                                },
+                                modifier = Modifier.size(38.dp)
+                            ) {
+                                Icon(Icons.Default.Tune, contentDescription = "Grid options", modifier = Modifier.size(20.dp))
+                            }
+                            IconButton(
+                                onClick = { controller.exitGridView() },
+                                modifier = Modifier.size(38.dp)
+                            ) {
+                                Icon(Icons.AutoMirrored.Filled.ViewList, contentDescription = "Switch to list view", modifier = Modifier.size(20.dp))
+                            }
+                        } else {
+                            IconButton(
+                                onClick = {
+                                    isEnteringGridDialog = true
+                                    showGridConfigDialog = true
+                                },
+                                modifier = Modifier.size(38.dp)
+                            ) {
+                                Icon(Icons.Default.GridView, contentDescription = "Open grid view", modifier = Modifier.size(20.dp))
+                            }
+                            IconButton(
+                                onClick = { showMediaCacheDialog = true },
+                                modifier = Modifier.size(38.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Cached,
+                                    contentDescription = "Folder media cache (.img) settings",
+                                    modifier = Modifier.size(20.dp),
+                                    tint = if (state.mediaCacheConfig.enabled) {
+                                        MaterialTheme.colorScheme.primary
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                    }
+                                )
+                            }
+                            IconButton(
+                                onClick = {
+                                    showSearch = !showSearch
+                                    if (!showSearch) controller.setSearchQuery("")
+                                },
+                                modifier = Modifier.size(38.dp)
+                            ) {
+                                Icon(Icons.Default.Search, contentDescription = "Search", modifier = Modifier.size(20.dp))
+                            }
                         }
+
                         Box {
-                            IconButton(onClick = { showSortMenu = true }) {
-                                Icon(Icons.AutoMirrored.Filled.Sort, contentDescription = "Sort & Refresh")
+                            IconButton(
+                                onClick = { showSortMenu = true },
+                                modifier = Modifier.size(38.dp)
+                            ) {
+                                Icon(
+                                    imageVector = if (isGridMode) Icons.Default.MoreVert else Icons.AutoMirrored.Filled.Sort,
+                                    contentDescription = "More options",
+                                    modifier = Modifier.size(20.dp)
+                                )
                             }
                             DropdownMenu(expanded = showSortMenu, onDismissRequest = { showSortMenu = false }) {
+                                if (isGridMode) {
+                                    DropdownMenuItem(
+                                        leadingIcon = { Icon(Icons.Default.Search, null) },
+                                        text = { Text(if (showSearch) "Hide Search" else "Search Folder") },
+                                        onClick = {
+                                            showSortMenu = false
+                                            showSearch = !showSearch
+                                            if (!showSearch) controller.setSearchQuery("")
+                                        }
+                                    )
+                                }
                                 DropdownMenuItem(
                                     leadingIcon = { Icon(Icons.Default.Refresh, null) },
                                     text = { Text("Refresh Folder") },
@@ -241,7 +365,13 @@ fun ExplorerScreen(
                                     }
                                 )
                                 DropdownMenuItem(
-                                    leadingIcon = { Icon(Icons.Default.Cached, null) },
+                                    leadingIcon = {
+                                        Icon(
+                                            imageVector = Icons.Default.Cached,
+                                            contentDescription = null,
+                                            tint = if (state.mediaCacheConfig.enabled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    },
                                     text = {
                                         Text(
                                             if (state.mediaCacheConfig.enabled) {
@@ -278,424 +408,477 @@ fun ExplorerScreen(
                             }
                         }
                     }
-                )
+                }
             }
         },
         floatingActionButton = {
-            Box {
-                FloatingActionButton(onClick = { showFabMenu = true }) {
-                    Icon(Icons.Default.Add, contentDescription = "Create or upload")
-                }
-                DropdownMenu(expanded = showFabMenu, onDismissRequest = { showFabMenu = false }) {
-                    DropdownMenuItem(
-                        leadingIcon = { Icon(Icons.AutoMirrored.Filled.NoteAdd, null) },
-                        text = { Text("New Note / Text File") },
-                        onClick = {
-                            showFabMenu = false
-                            showNewFileDialog = true
-                        }
-                    )
-                    DropdownMenuItem(
-                        leadingIcon = { Icon(Icons.Default.CreateNewFolder, null) },
-                        text = { Text("New Folder") },
-                        onClick = {
-                            showFabMenu = false
-                            showNewFolderDialog = true
-                        }
-                    )
-                    HorizontalDivider()
-                    DropdownMenuItem(
-                        leadingIcon = { Icon(Icons.Default.SelectAll, null) },
-                        text = { Text("Upload from Device (Select All)") },
-                        onClick = {
-                            showFabMenu = false
-                            showLocalUploadPicker = true
-                        }
-                    )
-                    DropdownMenuItem(
-                        leadingIcon = { Icon(Icons.Default.UploadFile, null) },
-                        text = { Text("Upload Files (System Picker)") },
-                        onClick = {
-                            showFabMenu = false
-                            onPickUploadFiles()
-                        }
-                    )
-                    DropdownMenuItem(
-                        leadingIcon = { Icon(Icons.Default.DriveFolderUpload, null) },
-                        text = { Text("Upload Folder (System Picker)") },
-                        onClick = {
-                            showFabMenu = false
-                            onPickUploadFolder()
-                        }
-                    )
+            if (!isFullScreenGrid) {
+                Box {
+                    FloatingActionButton(onClick = { showFabMenu = true }) {
+                        Icon(Icons.Default.Add, contentDescription = "Create or upload")
+                    }
+                    DropdownMenu(expanded = showFabMenu, onDismissRequest = { showFabMenu = false }) {
+                        DropdownMenuItem(
+                            leadingIcon = { Icon(Icons.AutoMirrored.Filled.NoteAdd, null) },
+                            text = { Text("New Note / Text File") },
+                            onClick = {
+                                showFabMenu = false
+                                showNewFileDialog = true
+                            }
+                        )
+                        DropdownMenuItem(
+                            leadingIcon = { Icon(Icons.Default.CreateNewFolder, null) },
+                            text = { Text("New Folder") },
+                            onClick = {
+                                showFabMenu = false
+                                showNewFolderDialog = true
+                            }
+                        )
+                        HorizontalDivider()
+                        DropdownMenuItem(
+                            leadingIcon = { Icon(Icons.Default.SelectAll, null) },
+                            text = { Text("Upload from Device (Select All)") },
+                            onClick = {
+                                showFabMenu = false
+                                showLocalUploadPicker = true
+                            }
+                        )
+                        DropdownMenuItem(
+                            leadingIcon = { Icon(Icons.Default.UploadFile, null) },
+                            text = { Text("Upload Files (System Picker)") },
+                            onClick = {
+                                showFabMenu = false
+                                onPickUploadFiles()
+                            }
+                        )
+                        DropdownMenuItem(
+                            leadingIcon = { Icon(Icons.Default.DriveFolderUpload, null) },
+                            text = { Text("Upload Folder (System Picker)") },
+                            onClick = {
+                                showFabMenu = false
+                                onPickUploadFolder()
+                            }
+                        )
+                    }
                 }
             }
         }
     ) { innerPadding ->
-        Column(
+        Box(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
         ) {
-            // Remote quick switcher chips
-            LazyRow(
-                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                items(state.remotes, key = { it.name }) { remote ->
-                    FilterChip(
-                        selected = remote.name == state.currentRemote,
-                        onClick = { controller.openRemote(remote.name, "") },
-                        label = { Text(remote.name) },
-                        leadingIcon = {
-                            when {
-                                remote.isDefaultLocal -> Icon(Icons.Default.PhoneAndroid, null, Modifier.size(16.dp))
-                                remote.isCrypt -> Icon(Icons.Default.Lock, null, Modifier.size(16.dp))
-                            }
-                        }
-                    )
-                }
-            }
-
-            // Clickable breadcrumb bar
-            val crumbs = remember(state.currentRemote, state.currentPath) {
-                RcloneConfigHelper.breadcrumbs(state.currentRemote, state.currentPath)
-            }
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState())
-                    .padding(horizontal = 12.dp, vertical = 2.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                crumbs.forEachIndexed { idx, (label, path) ->
-                    if (idx > 0) {
-                        Text(
-                            text = " / ",
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            style = MaterialTheme.typography.bodySmall
-                        )
-                    }
-                    TextButton(
-                        onClick = { controller.navigateToPath(path) },
-                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp)
-                    ) {
-                        Text(
-                            text = label,
-                            style = MaterialTheme.typography.labelLarge,
-                            fontWeight = if (idx == crumbs.lastIndex) FontWeight.Bold else FontWeight.Normal
-                        )
-                    }
-                }
-            }
-
-            if (showSearch) {
-                OutlinedTextField(
-                    value = state.searchQuery,
-                    onValueChange = { controller.setSearchQuery(it) },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 12.dp, vertical = 4.dp),
-                    placeholder = { Text("Filter current folder…") },
-                    singleLine = true,
-                    trailingIcon = {
-                        if (state.searchQuery.isNotEmpty()) {
-                            IconButton(onClick = { controller.setSearchQuery("") }) {
-                                Icon(Icons.Default.Close, contentDescription = "Clear search")
+            Column(modifier = Modifier.fillMaxSize()) {
+                if (!isFullScreenGrid) {
+                    // Remote quick switcher chips (List View only — in Grid View tap the header title to switch remotes)
+                    if (!isGridMode && state.remotes.size > 1) {
+                        LazyRow(
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            items(state.remotes, key = { it.name }) { remote ->
+                                FilterChip(
+                                    selected = remote.name == state.currentRemote,
+                                    onClick = { controller.openRemote(remote.name, "") },
+                                    label = { Text(remote.name, style = MaterialTheme.typography.labelMedium) },
+                                    leadingIcon = {
+                                        when {
+                                            remote.isDefaultLocal -> Icon(Icons.Default.PhoneAndroid, null, Modifier.size(14.dp))
+                                            remote.isCrypt -> Icon(Icons.Default.Lock, null, Modifier.size(14.dp))
+                                        }
+                                    },
+                                    modifier = Modifier.height(30.dp)
+                                )
                             }
                         }
                     }
-                )
-            }
 
-            // Local storage All Files Access prompt if needed
-            if (needsStoragePermission && state.currentRemote == "local") {
-                Card(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 12.dp, vertical = 6.dp),
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer)
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(12.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text("All Files Access Needed", fontWeight = FontWeight.SemiBold)
-                            Text(
-                                "Grant storage access to browse and transfer files on local storage.",
-                                style = MaterialTheme.typography.bodySmall
-                            )
+                    // Slim clickable breadcrumb bar (only shown inside subfolders to avoid wasting space at root)
+                    if (state.currentPath.isNotEmpty()) {
+                        val crumbs = remember(state.currentRemote, state.currentPath) {
+                            RcloneConfigHelper.breadcrumbs(state.currentRemote, state.currentPath)
                         }
-                        TextButton(onClick = onRequestStoragePermission) {
-                            Text("Grant")
-                        }
-                    }
-                }
-            }
-
-            // Active HTTP Range stream banner
-            state.activeStream?.let { stream ->
-                Surface(
-                    color = MaterialTheme.colorScheme.secondaryContainer,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 12.dp, vertical = 4.dp),
-                    shape = MaterialTheme.shapes.medium
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 12.dp, vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Icon(Icons.Default.PlayArrow, null, tint = MaterialTheme.colorScheme.onSecondaryContainer)
-                        Spacer(Modifier.width(8.dp))
-                        Text(
-                            text = "Streaming: ${stream.fileName}",
-                            modifier = Modifier.weight(1f),
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            style = MaterialTheme.typography.bodyMedium
-                        )
-                        IconButton(onClick = { controller.stopActiveStream() }) {
-                            Icon(Icons.Default.Stop, contentDescription = "Stop stream")
-                        }
-                    }
-                }
-            }
-
-            // Persistent cross-remote clipboard bar
-            state.clipboard?.let { cb ->
-                Surface(
-                    color = MaterialTheme.colorScheme.tertiaryContainer,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 12.dp, vertical = 4.dp),
-                    shape = MaterialTheme.shapes.medium
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 12.dp, vertical = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Icon(Icons.Default.ContentPaste, null)
-                        Spacer(Modifier.width(8.dp))
-                        Text(
-                            text = "${cb.items.size} item(s) to ${if (cb.mode == ClipboardMode.COPY) "copy" else "move"}",
-                            modifier = Modifier.weight(1f),
-                            style = MaterialTheme.typography.bodyMedium
-                        )
-                        AssistChip(
-                            onClick = { controller.pasteClipboardHere() },
-                            label = { Text("Paste here") }
-                        )
-                        IconButton(onClick = { controller.clearClipboard() }) {
-                            Icon(Icons.Default.Close, contentDescription = "Clear clipboard")
-                        }
-                    }
-                }
-            }
-
-            // Live .img media cache status / progress banner
-            state.folderCacheStatus?.let { cacheStatus ->
-                if (state.mediaCacheConfig.enabled && (cacheStatus.isSyncing || cacheStatus.cachedItemCount > 0 || cacheStatus.readOnlySkipped)) {
-                    Surface(
-                        color = if (cacheStatus.readOnlySkipped) {
-                            MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.7f)
-                        } else {
-                            MaterialTheme.colorScheme.surfaceContainerHigh
-                        },
-                        shape = MaterialTheme.shapes.medium,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 12.dp, vertical = 3.dp)
-                    ) {
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(horizontal = 10.dp, vertical = 6.dp),
+                                .horizontalScroll(rememberScrollState())
+                                .padding(horizontal = 10.dp, vertical = 3.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            if (cacheStatus.isSyncing) {
-                                CircularProgressIndicator(
-                                    strokeWidth = 2.dp,
-                                    modifier = Modifier.size(16.dp)
-                                )
-                            } else {
-                                Icon(
-                                    imageVector = Icons.Default.Cached,
-                                    contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.primary,
-                                    modifier = Modifier.size(16.dp)
+                            crumbs.forEachIndexed { idx, (label, path) ->
+                                if (idx > 0) {
+                                    Text(
+                                        text = " / ",
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        style = MaterialTheme.typography.labelSmall
+                                    )
+                                }
+                                Text(
+                                    text = label,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = if (idx == crumbs.lastIndex) {
+                                        MaterialTheme.colorScheme.primary
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                    },
+                                    fontWeight = if (idx == crumbs.lastIndex) FontWeight.SemiBold else FontWeight.Normal,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(4.dp))
+                                        .clickable { controller.navigateToPath(path) }
+                                        .padding(horizontal = 4.dp, vertical = 2.dp)
                                 )
                             }
-                            Spacer(Modifier.width(8.dp))
-                            Text(
-                                text = when {
-                                    cacheStatus.isSyncing -> {
-                                        val suffix = if (cacheStatus.currentFileName.isNotBlank()) " • ${cacheStatus.currentFileName}" else ""
-                                        "Caching .img (${cacheStatus.processedCount}/${cacheStatus.totalToProcess})$suffix"
+                        }
+                    }
+
+                    if (showSearch) {
+                        OutlinedTextField(
+                            value = state.searchQuery,
+                            onValueChange = { controller.setSearchQuery(it) },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 10.dp, vertical = 4.dp),
+                            placeholder = { Text("Filter current folder…") },
+                            singleLine = true,
+                            trailingIcon = {
+                                if (state.searchQuery.isNotEmpty()) {
+                                    IconButton(onClick = { controller.setSearchQuery("") }) {
+                                        Icon(Icons.Default.Close, contentDescription = "Clear search")
                                     }
-                                    cacheStatus.readOnlySkipped -> ".img cache skipped (read-only remote)"
-                                    else -> ".img cached ${cacheStatus.cachedItemCount} item(s) • saved ${RcloneConfigHelper.formatBytes(cacheStatus.savedBytes)}"
-                                },
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                style = MaterialTheme.typography.labelMedium,
-                                modifier = Modifier.weight(1f)
-                            )
-                            if (cacheStatus.isSyncing) {
-                                IconButton(
-                                    onClick = { controller.cancelCurrentFolderCacheSync() },
-                                    modifier = Modifier.size(28.dp)
-                                ) {
-                                    Icon(Icons.Default.Stop, contentDescription = "Stop caching", modifier = Modifier.size(16.dp))
                                 }
-                            } else {
+                            }
+                        )
+                    }
+
+                    // Local storage All Files Access prompt if needed
+                    if (needsStoragePermission && state.currentRemote == "local") {
+                        Card(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 10.dp, vertical = 4.dp),
+                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer)
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(10.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text("All Files Access Needed", fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.labelLarge)
+                                    Text(
+                                        "Grant storage access to browse and transfer files on local storage.",
+                                        style = MaterialTheme.typography.bodySmall
+                                    )
+                                }
+                                TextButton(onClick = onRequestStoragePermission) {
+                                    Text("Grant")
+                                }
+                            }
+                        }
+                    }
+
+                    // Active HTTP Range stream banner
+                    state.activeStream?.let { stream ->
+                        Surface(
+                            color = MaterialTheme.colorScheme.secondaryContainer,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 10.dp, vertical = 2.dp),
+                            shape = MaterialTheme.shapes.small
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 10.dp, vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(Icons.Default.PlayArrow, null, tint = MaterialTheme.colorScheme.onSecondaryContainer, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text(
+                                    text = "Streaming: ${stream.fileName}",
+                                    modifier = Modifier.weight(1f),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    style = MaterialTheme.typography.labelMedium
+                                )
+                                IconButton(onClick = { controller.stopActiveStream() }, modifier = Modifier.size(28.dp)) {
+                                    Icon(Icons.Default.Stop, contentDescription = "Stop stream", modifier = Modifier.size(16.dp))
+                                }
+                            }
+                        }
+                    }
+
+                    // Persistent cross-remote clipboard bar
+                    state.clipboard?.let { cb ->
+                        Surface(
+                            color = MaterialTheme.colorScheme.tertiaryContainer,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 10.dp, vertical = 2.dp),
+                            shape = MaterialTheme.shapes.small
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 10.dp, vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(Icons.Default.ContentPaste, null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text(
+                                    text = "${cb.items.size} item(s) to ${if (cb.mode == ClipboardMode.COPY) "copy" else "move"}",
+                                    modifier = Modifier.weight(1f),
+                                    style = MaterialTheme.typography.labelMedium
+                                )
                                 TextButton(
-                                    onClick = { showMediaCacheDialog = true },
+                                    onClick = { controller.pasteClipboardHere() },
                                     contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
                                 ) {
-                                    Text("Settings", style = MaterialTheme.typography.labelMedium)
+                                    Text("Paste here", style = MaterialTheme.typography.labelMedium)
+                                }
+                                IconButton(onClick = { controller.clearClipboard() }, modifier = Modifier.size(28.dp)) {
+                                    Icon(Icons.Default.Close, contentDescription = "Clear clipboard", modifier = Modifier.size(16.dp))
+                                }
+                            }
+                        }
+                    }
+
+                    // Compact .img media cache status / progress bar
+                    state.folderCacheStatus?.let { cacheStatus ->
+                        if (state.mediaCacheConfig.enabled && (cacheStatus.isSyncing || cacheStatus.cachedItemCount > 0 || cacheStatus.readOnlySkipped)) {
+                            Surface(
+                                color = if (cacheStatus.readOnlySkipped) {
+                                    MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.7f)
+                                } else {
+                                    MaterialTheme.colorScheme.surfaceContainerHigh
+                                },
+                                shape = MaterialTheme.shapes.small,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 10.dp, vertical = 2.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    if (cacheStatus.isSyncing) {
+                                        CircularProgressIndicator(
+                                            strokeWidth = 2.dp,
+                                            modifier = Modifier.size(14.dp)
+                                        )
+                                    } else {
+                                        Icon(
+                                            imageVector = Icons.Default.Cached,
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.primary,
+                                            modifier = Modifier.size(14.dp)
+                                        )
+                                    }
+                                    Spacer(Modifier.width(6.dp))
+                                    Text(
+                                        text = when {
+                                            cacheStatus.isSyncing -> {
+                                                val suffix = if (cacheStatus.currentFileName.isNotBlank()) " • ${cacheStatus.currentFileName}" else ""
+                                                "Caching .img (${cacheStatus.processedCount}/${cacheStatus.totalToProcess})$suffix"
+                                            }
+                                            cacheStatus.readOnlySkipped -> ".img cache skipped (read-only remote)"
+                                            else -> ".img cached ${cacheStatus.cachedItemCount} item(s) • saved ${RcloneConfigHelper.formatBytes(cacheStatus.savedBytes)}"
+                                        },
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    if (cacheStatus.isSyncing) {
+                                        IconButton(
+                                            onClick = { controller.cancelCurrentFolderCacheSync() },
+                                            modifier = Modifier.size(24.dp)
+                                        ) {
+                                            Icon(Icons.Default.Stop, contentDescription = "Stop caching", modifier = Modifier.size(14.dp))
+                                        }
+                                    } else {
+                                        Text(
+                                            text = "Options",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.primary,
+                                            fontWeight = FontWeight.Medium,
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(4.dp))
+                                                .clickable { showMediaCacheDialog = true }
+                                                .padding(horizontal = 6.dp, vertical = 2.dp)
+                                        )
+                                    }
                                 }
                             }
                         }
                     }
                 }
-            }
 
-            if (state.viewMode == ExplorerViewMode.GRID) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 12.dp, vertical = 2.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Text(
-                        text = "${state.gridConfig.columns} per row • ${state.gridConfig.spacingDp} dp margin",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    AssistChip(
-                        onClick = {
-                            isEnteringGridDialog = false
-                            showGridConfigDialog = true
-                        },
-                        leadingIcon = { Icon(Icons.Default.Tune, contentDescription = null, modifier = Modifier.size(16.dp)) },
-                        label = { Text("Grid options") }
-                    )
+                if (state.isLoadingFiles) {
+                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
                 }
-            }
 
-            if (state.isLoadingFiles) {
-                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
-            }
-
-            val visible = state.visibleEntries
-            if (!state.isLoadingFiles && visible.isEmpty()) {
-                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    Text(
-                        text = if (state.searchQuery.isNotBlank()) "No matching files" else "Folder is empty",
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                val visible = state.visibleEntries
+                if (!state.isLoadingFiles && visible.isEmpty()) {
+                    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        Text(
+                            text = if (state.searchQuery.isNotBlank()) "No matching files" else "Folder is empty",
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                } else if (isGridMode) {
+                    ExplorerGridView(
+                        remote = state.currentRemote,
+                        currentPath = state.currentPath,
+                        entries = visible,
+                        gridConfig = state.gridConfig,
+                        isFullScreen = isFullScreenGrid,
+                        mediaCacheEnabled = state.mediaCacheConfig.enabled,
+                        cacheManifest = state.currentFolderCacheManifest,
+                        selectedPaths = state.selectedPaths,
+                        inSelectionMode = inSelectionMode,
+                        thumbnailCache = thumbnailCache,
+                        controller = controller,
+                        onRename = { renameTarget = it },
+                        onDelete = { deleteTargets = listOf(it) }
                     )
-                }
-            } else if (state.viewMode == ExplorerViewMode.GRID) {
-                ExplorerGridView(
-                    remote = state.currentRemote,
-                    currentPath = state.currentPath,
-                    entries = visible,
-                    gridConfig = state.gridConfig,
-                    mediaCacheEnabled = state.mediaCacheConfig.enabled,
-                    cacheManifest = state.currentFolderCacheManifest,
-                    selectedPaths = state.selectedPaths,
-                    inSelectionMode = inSelectionMode,
-                    thumbnailCache = thumbnailCache,
-                    controller = controller,
-                    onRename = { renameTarget = it },
-                    onDelete = { deleteTargets = listOf(it) }
-                )
-            } else {
-                LazyColumn(modifier = Modifier.fillMaxSize()) {
-                    items(visible, key = { "${state.currentRemote}:${it.path}" }) { entry ->
-                        val isSelected = entry.path in state.selectedPaths
-                        val hasCachedVersion = state.mediaCacheConfig.enabled &&
-                            state.currentFolderCacheManifest.entries[entry.name]?.cachedFileName?.isNotBlank() == true
-                        var showMenu by remember { mutableStateOf(false) }
+                } else {
+                    LazyColumn(modifier = Modifier.fillMaxSize()) {
+                        items(visible, key = { "${state.currentRemote}:${it.path}" }) { entry ->
+                            val isSelected = entry.path in state.selectedPaths
+                            val hasCachedVersion = state.mediaCacheConfig.enabled &&
+                                state.currentFolderCacheManifest.entries[entry.name]?.cachedFileName?.isNotBlank() == true
+                            var showMenu by remember { mutableStateOf(false) }
 
-                        ListItem(
-                            modifier = Modifier.combinedClickable(
-                                onClick = {
-                                    if (inSelectionMode) {
-                                        controller.toggleSelection(entry)
+                            ListItem(
+                                modifier = Modifier.combinedClickable(
+                                    onClick = {
+                                        if (inSelectionMode) {
+                                            controller.toggleSelection(entry)
+                                        } else {
+                                            controller.openFile(entry)
+                                        }
+                                    },
+                                    onLongClick = { controller.toggleSelection(entry) }
+                                ),
+                                colors = ListItemDefaults.colors(
+                                    containerColor = if (isSelected) {
+                                        MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)
                                     } else {
-                                        controller.openFile(entry)
+                                        MaterialTheme.colorScheme.surface
+                                    }
+                                ),
+                                leadingContent = {
+                                    if (isSelected) {
+                                        Icon(Icons.Default.CheckCircle, null, tint = MaterialTheme.colorScheme.primary)
+                                    } else {
+                                        Icon(
+                                            imageVector = fileIconFor(entry),
+                                            contentDescription = null,
+                                            tint = if (entry.isDir) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
                                     }
                                 },
-                                onLongClick = { controller.toggleSelection(entry) }
-                            ),
-                            colors = ListItemDefaults.colors(
-                                containerColor = if (isSelected) {
-                                    MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)
-                                } else {
-                                    MaterialTheme.colorScheme.surface
-                                }
-                            ),
-                            leadingContent = {
-                                if (isSelected) {
-                                    Icon(Icons.Default.CheckCircle, null, tint = MaterialTheme.colorScheme.primary)
-                                } else {
-                                    Icon(
-                                        imageVector = fileIconFor(entry),
-                                        contentDescription = null,
-                                        tint = if (entry.isDir) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                                headlineContent = {
+                                    Text(
+                                        text = entry.name,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
                                     )
-                                }
-                            },
-                            headlineContent = {
-                                Text(
-                                    text = entry.name,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            },
-                            supportingContent = {
-                                Text(
-                                    text = if (entry.isDir) {
-                                        "Folder"
-                                    } else {
-                                        val cachedTag = if (hasCachedVersion) " • .img cached" else ""
-                                        "${RcloneConfigHelper.formatBytes(entry.size)} • ${entry.mimeType}$cachedTag"
-                                    },
-                                    style = MaterialTheme.typography.bodySmall,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            },
-                            trailingContent = {
-                                Box {
-                                    IconButton(onClick = { showMenu = true }) {
-                                        Icon(Icons.Default.MoreVert, contentDescription = "Actions")
+                                },
+                                supportingContent = {
+                                    Text(
+                                        text = if (entry.isDir) {
+                                            "Folder"
+                                        } else {
+                                            val cachedTag = if (hasCachedVersion) " • .img cached" else ""
+                                            "${RcloneConfigHelper.formatBytes(entry.size)} • ${entry.mimeType}$cachedTag"
+                                        },
+                                        style = MaterialTheme.typography.bodySmall,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                },
+                                trailingContent = {
+                                    Box {
+                                        IconButton(onClick = { showMenu = true }) {
+                                            Icon(Icons.Default.MoreVert, contentDescription = "Actions")
+                                        }
+                                        FileEntryActionsDropdown(
+                                            expanded = showMenu,
+                                            entry = entry,
+                                            hasCachedVersion = hasCachedVersion,
+                                            controller = controller,
+                                            onDismiss = { showMenu = false },
+                                            onRename = { renameTarget = entry },
+                                            onDelete = { deleteTargets = listOf(entry) }
+                                        )
                                     }
-                                    FileEntryActionsDropdown(
-                                        expanded = showMenu,
-                                        entry = entry,
-                                        hasCachedVersion = hasCachedVersion,
-                                        controller = controller,
-                                        onDismiss = { showMenu = false },
-                                        onRename = { renameTarget = entry },
-                                        onDelete = { deleteTargets = listOf(entry) }
-                                    )
                                 }
-                            }
-                        )
-                        HorizontalDivider(thickness = 0.5.dp, color = MaterialTheme.colorScheme.surfaceVariant)
+                            )
+                            HorizontalDivider(thickness = 0.5.dp, color = MaterialTheme.colorScheme.surfaceVariant)
+                        }
+                        item { Spacer(Modifier.height(80.dp)) }
                     }
-                    item { Spacer(Modifier.height(80.dp)) }
+                }
+            }
+
+            // Minimal translucent floating controls overlay when in Fullscreen Grid Mode
+            if (isFullScreenGrid && !inSelectionMode) {
+                Surface(
+                    shape = CircleShape,
+                    color = Color.Black.copy(alpha = 0.55f),
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(top = 12.dp, end = 12.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp)
+                    ) {
+                        if (state.currentPath.isNotEmpty()) {
+                            IconButton(
+                                onClick = { controller.navigateUp() },
+                                modifier = Modifier.size(34.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                                    contentDescription = "Up",
+                                    tint = Color.White,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        }
+                        IconButton(
+                            onClick = {
+                                isEnteringGridDialog = false
+                                showGridConfigDialog = true
+                            },
+                            modifier = Modifier.size(34.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Tune,
+                                contentDescription = "Grid options",
+                                tint = Color.White,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                        IconButton(
+                            onClick = { controller.setGridFullScreen(false) },
+                            modifier = Modifier.size(34.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.FullscreenExit,
+                                contentDescription = "Exit fullscreen",
+                                tint = Color.White,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -724,14 +907,16 @@ fun ExplorerScreen(
     if (showGridConfigDialog) {
         GridConfigDialog(
             initialConfig = state.gridConfig,
+            initialFullScreen = state.isGridFullScreen,
             isEntering = isEnteringGridDialog,
             onDismiss = { showGridConfigDialog = false },
-            onConfirm = { newConfig ->
+            onConfirm = { newConfig, fullScreen ->
                 showGridConfigDialog = false
                 if (isEnteringGridDialog) {
-                    controller.enterGridView(newConfig)
+                    controller.enterGridView(newConfig, fullScreen = fullScreen)
                 } else {
                     controller.updateGridConfig(newConfig)
+                    controller.setGridFullScreen(fullScreen)
                 }
             }
         )
@@ -1161,6 +1346,7 @@ private fun ExplorerGridView(
     currentPath: String,
     entries: List<FileEntry>,
     gridConfig: GridViewConfig,
+    isFullScreen: Boolean,
     mediaCacheEnabled: Boolean,
     cacheManifest: MediaCacheManifest,
     selectedPaths: Set<String>,
@@ -1173,27 +1359,27 @@ private fun ExplorerGridView(
     val spacing = gridConfig.spacingDp.dp
     val targetThumbPx = remember(gridConfig.columns) {
         when (gridConfig.columns) {
-            1 -> 960
-            2 -> 560
-            3 -> 400
-            4 -> 300
-            else -> 240
+            1 -> 1280
+            2 -> 720
+            3 -> 520
+            4 -> 380
+            else -> 280
         }
     }
 
-    LazyVerticalGrid(
-        columns = GridCells.Fixed(gridConfig.columns),
+    LazyVerticalStaggeredGrid(
+        columns = StaggeredGridCells.Fixed(gridConfig.columns),
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(
             start = spacing,
             end = spacing,
             top = spacing,
-            bottom = 88.dp
+            bottom = if (isFullScreen) spacing else 84.dp
         ),
         horizontalArrangement = Arrangement.spacedBy(spacing),
-        verticalArrangement = Arrangement.spacedBy(spacing)
+        verticalItemSpacing = spacing
     ) {
-        gridItems(
+        staggeredItems(
             items = entries,
             key = { "$remote:${it.path}" }
         ) { entry ->
@@ -1220,8 +1406,10 @@ private fun ExplorerGridView(
                 onDelete = { onDelete(entry) }
             )
         }
-        item(span = { GridItemSpan(maxLineSpan) }) {
-            Spacer(Modifier.height(16.dp))
+        if (!isFullScreen) {
+            item(span = StaggeredGridItemSpan.FullLine) {
+                Spacer(Modifier.height(12.dp))
+            }
         }
     }
 }
@@ -1297,6 +1485,16 @@ private fun ExplorerGridTile(
         else -> 26.dp
     }
 
+    // Preserve the full image's natural aspect ratio (uncropped) once loaded; use 1:1 for icons/loading placeholders.
+    val mediaAspectRatio = when (val s = thumbState) {
+        is ThumbnailLoadState.Loaded -> {
+            val w = s.bitmap.width.coerceAtLeast(1).toFloat()
+            val h = s.bitmap.height.coerceAtLeast(1).toFloat()
+            (w / h).coerceIn(0.25f, 4.0f)
+        }
+        else -> 1f
+    }
+
     Card(
         shape = tileShape,
         border = if (isSelected) BorderStroke(2.dp, MaterialTheme.colorScheme.primary) else null,
@@ -1324,7 +1522,7 @@ private fun ExplorerGridTile(
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .aspectRatio(1f)
+                    .aspectRatio(mediaAspectRatio)
                     .background(tileContainerColor),
                 contentAlignment = Alignment.Center
             ) {
@@ -1333,7 +1531,7 @@ private fun ExplorerGridTile(
                         Image(
                             bitmap = s.bitmap.asImageBitmap(),
                             contentDescription = entry.name,
-                            contentScale = ContentScale.Crop,
+                            contentScale = ContentScale.FillWidth,
                             modifier = Modifier.fillMaxSize()
                         )
                         if (isVideo) {
@@ -1519,13 +1717,15 @@ private fun ExplorerGridTile(
 @Composable
 private fun GridConfigDialog(
     initialConfig: GridViewConfig,
+    initialFullScreen: Boolean,
     isEntering: Boolean,
     onDismiss: () -> Unit,
-    onConfirm: (GridViewConfig) -> Unit
+    onConfirm: (GridViewConfig, Boolean) -> Unit
 ) {
     var columns by remember(initialConfig) { mutableIntStateOf(initialConfig.columns) }
     var spacingDp by remember(initialConfig) { mutableIntStateOf(initialConfig.spacingDp) }
     var showLabels by remember(initialConfig) { mutableStateOf(initialConfig.showLabels) }
+    var fullScreen by remember(initialFullScreen) { mutableStateOf(initialFullScreen) }
 
     val columnChoices = (GridViewConfig.MIN_COLUMNS..GridViewConfig.MAX_COLUMNS).toList()
     val spacingPresets = listOf(0, 4, 8, 12, 16)
@@ -1608,6 +1808,25 @@ private fun GridConfigDialog(
                         onCheckedChange = { showLabels = it }
                     )
                 }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Full screen mode", style = MaterialTheme.typography.bodyMedium)
+                        Text(
+                            "Hide top, bottom, and system bars for edge-to-edge viewing",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Switch(
+                        checked = fullScreen,
+                        onCheckedChange = { fullScreen = it }
+                    )
+                }
             }
         },
         confirmButton = {
@@ -1618,7 +1837,8 @@ private fun GridConfigDialog(
                             columns = columns,
                             spacingDp = spacingDp,
                             showLabels = showLabels
-                        ).normalized()
+                        ).normalized(),
+                        fullScreen
                     )
                 }
             ) {
@@ -1640,32 +1860,33 @@ private fun GridLayoutPreview(columns: Int, spacingDp: Int) {
         color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
         modifier = Modifier.fillMaxWidth()
     ) {
-        Column(
+        Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(8.dp),
-            verticalArrangement = Arrangement.spacedBy(scaledGap)
+            horizontalArrangement = Arrangement.spacedBy(scaledGap)
         ) {
-            repeat(2) { rowIdx ->
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(scaledGap)
+            repeat(columns) { colIdx ->
+                val topHeight = if (colIdx % 2 == 0) 32.dp else 20.dp
+                val bottomHeight = if (colIdx % 2 == 0) 20.dp else 32.dp
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(scaledGap)
                 ) {
-                    repeat(columns) { colIdx ->
-                        Box(
-                            modifier = Modifier
-                                .weight(1f)
-                                .height(26.dp)
-                                .clip(RoundedCornerShape(corner))
-                                .background(
-                                    if ((rowIdx + colIdx) % 2 == 0) {
-                                        MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)
-                                    } else {
-                                        MaterialTheme.colorScheme.secondary.copy(alpha = 0.45f)
-                                    }
-                                )
-                        )
-                    }
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(topHeight)
+                            .clip(RoundedCornerShape(corner))
+                            .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.48f))
+                    )
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(bottomHeight)
+                            .clip(RoundedCornerShape(corner))
+                            .background(MaterialTheme.colorScheme.secondary.copy(alpha = 0.45f))
+                    )
                 }
             }
         }

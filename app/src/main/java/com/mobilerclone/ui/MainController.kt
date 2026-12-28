@@ -85,6 +85,7 @@ data class MainUiState(
     val sortOrder: SortOrder = SortOrder.NAME_ASC,
     val viewMode: ExplorerViewMode = ExplorerViewMode.LIST,
     val gridConfig: GridViewConfig = GridViewConfig(),
+    val isGridFullScreen: Boolean = false,
     val mediaCacheConfig: MediaCacheConfig = MediaCacheConfig(),
     val folderCacheStatus: FolderCacheStatus? = null,
     val currentFolderCacheManifest: MediaCacheManifest = MediaCacheManifest(),
@@ -194,7 +195,12 @@ class MainController(
     }
 
     fun selectTab(tab: AppTab) {
-        _state.update { it.copy(activeTab = tab) }
+        _state.update {
+            it.copy(
+                activeTab = tab,
+                isGridFullScreen = if (tab == AppTab.EXPLORER) it.isGridFullScreen else false
+            )
+        }
         if (tab == AppTab.TRANSFERS) {
             refreshTransfers()
         } else if (tab == AppTab.REMOTES) {
@@ -214,9 +220,15 @@ class MainController(
         _state.update { it.copy(sortOrder = order) }
     }
 
-    fun enterGridView(config: GridViewConfig) {
+    fun enterGridView(config: GridViewConfig, fullScreen: Boolean = false) {
         val normalized = config.normalized()
-        _state.update { it.copy(viewMode = ExplorerViewMode.GRID, gridConfig = normalized) }
+        _state.update {
+            it.copy(
+                viewMode = ExplorerViewMode.GRID,
+                gridConfig = normalized,
+                isGridFullScreen = fullScreen
+            )
+        }
         onGridConfigChanged(normalized)
     }
 
@@ -226,8 +238,20 @@ class MainController(
         onGridConfigChanged(normalized)
     }
 
+    fun setGridFullScreen(enabled: Boolean) {
+        _state.update { s ->
+            val effective = enabled && s.viewMode == ExplorerViewMode.GRID
+            s.copy(isGridFullScreen = effective)
+        }
+    }
+
+    fun toggleGridFullScreen() {
+        val s = _state.value
+        setGridFullScreen(!s.isGridFullScreen)
+    }
+
     fun exitGridView() {
-        _state.update { it.copy(viewMode = ExplorerViewMode.LIST) }
+        _state.update { it.copy(viewMode = ExplorerViewMode.LIST, isGridFullScreen = false) }
     }
 
     fun updateMediaCacheConfig(config: MediaCacheConfig) {

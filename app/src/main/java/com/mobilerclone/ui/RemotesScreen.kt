@@ -112,8 +112,10 @@ fun RemotesScreen(
     }
 
     Scaffold(
+        contentWindowInsets = androidx.compose.foundation.layout.WindowInsets(0, 0, 0, 0),
         topBar = {
             TopAppBar(
+                windowInsets = androidx.compose.foundation.layout.WindowInsets(0, 0, 0, 0),
                 title = { Text("Remotes & Vault") },
                 actions = {
                     IconButton(onClick = { showSecurityDialog = true }) {

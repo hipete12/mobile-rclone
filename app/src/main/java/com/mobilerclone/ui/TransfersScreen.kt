@@ -51,8 +51,10 @@ fun TransfersScreen(
     }
 
     Scaffold(
+        contentWindowInsets = androidx.compose.foundation.layout.WindowInsets(0, 0, 0, 0),
         topBar = {
             TopAppBar(
+                windowInsets = androidx.compose.foundation.layout.WindowInsets(0, 0, 0, 0),
                 title = { Text("Transfers") },
                 actions = {
                     IconButton(onClick = { controller.refreshTransfers() }) {
