@@ -1,0 +1,121 @@
+name: Desktop Client CI (Linux AppImage & Windows Installer)
+
+on:
+  push:
+    branches:
+      - dev-pc
+  pull_request:
+    branches:
+      - dev-pc
+  workflow_dispatch:
+
+jobs:
+  linux-appimage:
+    name: Linux x86_64 AppImage + Tests + Headless UI Verification
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go-core/go.mod
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install headless Xvfb & OpenGL test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb libgl1 libegl1 libxkbcommon0 libxcb1 mesa-utils python3-pil
+
+      - name: Build Go FFI bridge (librclonebridge.so)
+        run: bash scripts/build-desktop-go.sh
+
+      - name: Run Rust unit & live Go FFI integration tests
+        working-directory: desktop-rs
+        run: cargo test -- --test-threads=1
+
+      - name: Build Linux AppImage
+        run: bash scripts/build-appimage.sh
+
+      - name: Verify AppImage launches and renders GUI tour under Xvfb
+        run: |
+          mkdir -p /tmp/ci_demo_root /tmp/ci_demo_data /tmp/ci_shots
+          python3 -c '
+          from pathlib import Path
+          from PIL import Image
+          root = Path("/tmp/ci_demo_root")
+          (root / "Notes").mkdir(exist_ok=True)
+          (root / "hello.md").write_text("# CI Smoke Test\n")
+          Image.new("RGB", (400, 700), (30, 140, 210)).save(root / "portrait.png")
+          Image.new("RGB", (800, 360), (220, 110, 45)).save(root / "landscape.jpg")
+          '
+          APPIMAGE_EXTRACT_AND_RUN=1 timeout 90s xvfb-run -a -s "-screen 0 1280x860x24" \
+            env LIBGL_ALWAYS_SOFTWARE=1 MESA_GL_VERSION_OVERRIDE=3.3 \
+            ./dist-desktop/mobile-rclone-x86_64.AppImage \
+            --data-dir /tmp/ci_demo_data \
+            --local-root /tmp/ci_demo_root \
+            --screenshot-tour /tmp/ci_shots
+          ls -lh /tmp/ci_shots
+          test -s /tmp/ci_shots/01_explorer_list.png
+          test -s /tmp/ci_shots/03_masonry_grid.png
+          test -s /tmp/ci_shots/04_fullscreen_grid.png
+
+      - name: Upload Linux AppImage artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: mobile-rclone-linux-appimage
+          path: dist-desktop/mobile-rclone-x86_64.AppImage
+          if-no-files-found: error
+
+      - name: Upload Linux UI screenshots artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: mobile-rclone-linux-screenshots
+          path: /tmp/ci_shots/*.png
+
+  windows-installer:
+    name: Windows x64 NSIS Installer + Tests
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go-core/go.mod
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Ensure MinGW-w64 GCC & NSIS are available
+        shell: pwsh
+        run: |
+          if (-not (Get-Command gcc -ErrorAction SilentlyContinue)) {
+            choco install mingw -y --no-progress
+          }
+          if (-not (Get-Command makensis -ErrorAction SilentlyContinue) -and -not (Test-Path "C:\Program Files (x86)\NSIS\makensis.exe")) {
+            choco install nsis -y --no-progress
+          }
+          gcc --version
+
+      - name: Build Go DLL, run Rust tests, and package Windows NSIS installer
+        shell: pwsh
+        run: .\scripts\build-windows.ps1
+
+      - name: Verify installer executable exists
+        shell: pwsh
+        run: |
+          $exe = "dist-desktop\mobile-rclone-desktop-setup-x64.exe"
+          if (-not (Test-Path $exe)) { throw "Missing installer: $exe" }
+          $len = (Get-Item $exe).Length
+          Write-Host "Installer size: $len bytes"
+          if ($len -lt 1000000) { throw "Installer unexpectedly small: $len bytes" }
+
+      - name: Upload Windows Installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: mobile-rclone-windows-installer
+          path: dist-desktop/mobile-rclone-desktop-setup-x64.exe
+          if-no-files-found: error
