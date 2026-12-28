@@ -20,6 +20,7 @@ jobs:
         uses: actions/setup-go@v5
         with:
           go-version-file: go-core/go.mod
+          cache-dependency-path: go-core/go.sum
 
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable

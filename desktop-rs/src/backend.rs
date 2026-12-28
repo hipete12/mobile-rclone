@@ -167,8 +167,6 @@ type GoReadHandleBytesFn = unsafe extern "C" fn(i64, i64, i32, *mut i32) -> *mut
 type GoFreeFn = unsafe extern "C" fn(*mut c_void);
 
 struct NativeBridge {
-    // Keep the shared library loaded for the lifetime of the bridge.
-    _lib: Library,
     call_json: GoCallJsonFn,
     read_handle_bytes: GoReadHandleBytesFn,
     free_ptr: GoFreeFn,
@@ -178,8 +176,13 @@ struct NativeBridge {
 unsafe impl Send for NativeBridge {}
 unsafe impl Sync for NativeBridge {}
 
+static LOADED_BRIDGE: std::sync::OnceLock<Arc<NativeBridge>> = std::sync::OnceLock::new();
+
 impl NativeBridge {
-    fn load(explicit_path: Option<&Path>) -> BackendResult<Self> {
+    fn load(explicit_path: Option<&Path>) -> BackendResult<Arc<Self>> {
+        if let Some(existing) = LOADED_BRIDGE.get() {
+            return Ok(Arc::clone(existing));
+        }
         let candidates = resolve_library_candidates(explicit_path);
         let mut last_err = String::from("No bridge library candidates found");
         for path in &candidates {
@@ -200,12 +203,18 @@ impl NativeBridge {
                             .map_err(|e| BackendError::LibraryLoad(e.to_string()))?;
                         (*call_sym, *read_sym, *free_sym)
                     };
-                    return Ok(Self {
-                        _lib: lib,
+                    // IMPORTANT: A Go c-shared runtime spawns background GC/sysmon/netpoller
+                    // OS threads and cannot be safely unloaded via FreeLibrary/dlclose
+                    // (which causes STATUS_ACCESS_VIOLATION 0xc0000005 on Windows).
+                    // Pin the library handle for the lifetime of the process.
+                    std::mem::forget(lib);
+                    let bridge = Arc::new(Self {
                         call_json,
                         read_handle_bytes,
                         free_ptr,
                     });
+                    let _ = LOADED_BRIDGE.set(Arc::clone(&bridge));
+                    return Ok(LOADED_BRIDGE.get().cloned().unwrap_or(bridge));
                 }
                 Err(e) => {
                     last_err = format!("{}: {}", path.display(), e);
@@ -307,7 +316,7 @@ pub struct FfiRcloneBackend {
 impl FfiRcloneBackend {
     pub fn load(explicit_path: Option<&Path>) -> BackendResult<Self> {
         Ok(Self {
-            bridge: Arc::new(NativeBridge::load(explicit_path)?),
+            bridge: NativeBridge::load(explicit_path)?,
         })
     }
 
