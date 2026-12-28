@@ -297,11 +297,28 @@ class NativeRcloneBackend : RcloneBackend {
     override suspend fun uploadLocalTracked(localPath: String, remote: String, path: String) =
         uploadLocalInternal(localPath, remote, path, trackTransfer = true)
 
+    override suspend fun uploadLocalTrackedWithId(
+        localPath: String,
+        remote: String,
+        path: String,
+        transferId: String,
+        hiddenFromList: Boolean
+    ) = uploadLocalInternal(
+        localPath = localPath,
+        remote = remote,
+        path = path,
+        trackTransfer = true,
+        transferId = transferId,
+        hiddenFromList = hiddenFromList
+    )
+
     private suspend fun uploadLocalInternal(
         localPath: String,
         remote: String,
         path: String,
-        trackTransfer: Boolean
+        trackTransfer: Boolean,
+        transferId: String = "",
+        hiddenFromList: Boolean = false
     ) {
         callRaw(
             "upload_local",
@@ -310,6 +327,8 @@ class NativeRcloneBackend : RcloneBackend {
                 put("remote", remote)
                 put("path", path)
                 if (trackTransfer) put("track_transfer", true)
+                if (transferId.isNotBlank()) put("transfer_id", transferId)
+                if (hiddenFromList) put("hidden_from_list", true)
             }
         )
     }

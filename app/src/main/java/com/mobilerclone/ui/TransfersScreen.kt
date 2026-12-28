@@ -15,6 +15,9 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Cancel
 import androidx.compose.material.icons.filled.CleaningServices
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Pause
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Card
@@ -31,8 +34,12 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.mobilerclone.rclone.RcloneConfigHelper
+import com.mobilerclone.upload.UploadBatch
+import com.mobilerclone.upload.UploadBatchStatus
+import com.mobilerclone.upload.UploadSourceKind
 import kotlinx.coroutines.delay
 import kotlin.math.roundToInt
 
@@ -43,7 +50,8 @@ fun TransfersScreen(
     controller: MainController
 ) {
     // Poll transfer queue every 750ms while any transfer is active for smooth progress & speed updates.
-    val hasActive = state.transfers.any { it.status == "running" || it.status == "pending" }
+    val hasActive = state.transfers.any { it.status == "running" || it.status == "pending" } ||
+        state.uploadBatches.any { it.isActive }
     LaunchedEffect(hasActive) {
         controller.refreshTransfers()
         while (hasActive) {
@@ -69,7 +77,7 @@ fun TransfersScreen(
             )
         }
     ) { padding ->
-        if (state.transfers.isEmpty()) {
+        if (state.uploadBatches.isEmpty() && state.transfers.isEmpty()) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
@@ -90,6 +98,16 @@ fun TransfersScreen(
                 contentPadding = PaddingValues(12.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
+                items(state.uploadBatches, key = { "batch:${it.id}" }) { batch ->
+                    UploadBatchCard(
+                        batch = batch,
+                        onPause = { controller.pauseUploadBatch(batch.id) },
+                        onResume = { controller.resumeUploadBatch(batch.id) },
+                        onCancel = { controller.cancelUploadBatch(batch.id) },
+                        onRemove = { controller.removeUploadBatch(batch.id) }
+                    )
+                }
+
                 items(state.transfers, key = { it.id }) { job ->
                     Card(modifier = Modifier.fillMaxWidth()) {
                         Column(modifier = Modifier.padding(14.dp)) {
@@ -179,3 +197,142 @@ fun TransfersScreen(
         }
     }
 }
+
+@Composable
+private fun UploadBatchCard(
+    batch: UploadBatch,
+    onPause: () -> Unit,
+    onResume: () -> Unit,
+    onCancel: () -> Unit,
+    onRemove: () -> Unit
+) {
+    val kindLabel = when (batch.sourceKind) {
+        UploadSourceKind.SAF_TREE -> "Folder"
+        UploadSourceKind.SAF_FILES -> "Files"
+        UploadSourceKind.LOCAL_ENTRIES -> "Device"
+    }
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(modifier = Modifier.padding(14.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "UPLOAD ($kindLabel) • ${batch.title}",
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                AssistChip(onClick = {}, label = { Text(batch.status.name) })
+                if (batch.isActive) {
+                    IconButton(onClick = onPause) {
+                        Icon(Icons.Default.Pause, contentDescription = "Pause upload")
+                    }
+                    IconButton(onClick = onCancel) {
+                        Icon(Icons.Default.Cancel, contentDescription = "Cancel upload")
+                    }
+                } else if (batch.canResume) {
+                    IconButton(onClick = onResume) {
+                        Icon(Icons.Default.PlayArrow, contentDescription = "Resume upload")
+                    }
+                    IconButton(onClick = onCancel) {
+                        Icon(Icons.Default.Cancel, contentDescription = "Cancel upload")
+                    }
+                } else {
+                    IconButton(onClick = onRemove) {
+                        Icon(Icons.Default.Close, contentDescription = "Dismiss")
+                    }
+                }
+            }
+
+            Spacer(Modifier.height(4.dp))
+            Text(
+                text = "To: ${batch.dstRemote}:${batch.remoteRoot.ifBlank { "/" }}",
+                style = MaterialTheme.typography.bodySmall,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+
+            val fileSummary = when (batch.status) {
+                UploadBatchStatus.PREPARING ->
+                    if (batch.totalFiles > 0) {
+                        "Preparing ${batch.stagedFiles}/${batch.totalFiles} files…"
+                    } else {
+                        batch.statusDetail.ifBlank { "Scanning folder…" }
+                    }
+                else -> buildString {
+                    append("${batch.completedFiles}/${batch.totalFiles} files uploaded")
+                    if (batch.failedFiles > 0) {
+                        append(" • ${batch.failedFiles} failed")
+                    }
+                }
+            }
+            Spacer(Modifier.height(4.dp))
+            Text(
+                text = fileSummary,
+                style = MaterialTheme.typography.bodyMedium,
+                fontWeight = FontWeight.Medium,
+                color = if (batch.status == UploadBatchStatus.INTERRUPTED || batch.status == UploadBatchStatus.FAILED) {
+                    MaterialTheme.colorScheme.error
+                } else {
+                    MaterialTheme.colorScheme.primary
+                }
+            )
+
+            if (batch.activeFileName.isNotBlank() && batch.status == UploadBatchStatus.UPLOADING) {
+                Text(
+                    text = "Current: ${batch.activeFileName}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+
+            val frac = batch.progressFraction
+            val speedText = RcloneConfigHelper.formatSpeed(batch.speedBytesPerSec)
+            val etaText = batch.etaSeconds?.let { "~${RcloneConfigHelper.formatDuration(it)} left" }
+            val metricParts = buildList {
+                if (batch.totalBytes > 0L) {
+                    add("${RcloneConfigHelper.formatBytes(batch.aggregateTransferredBytes)} / ${RcloneConfigHelper.formatBytes(batch.totalBytes)}")
+                    if (frac != null) add("${(frac * 100f).roundToInt()}%")
+                } else if (batch.aggregateTransferredBytes > 0L) {
+                    add(RcloneConfigHelper.formatBytes(batch.aggregateTransferredBytes))
+                }
+                if (speedText.isNotEmpty()) add(speedText)
+                if (etaText != null) add(etaText)
+            }
+            if (metricParts.isNotEmpty()) {
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    text = metricParts.joinToString(" • "),
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+
+            if (batch.isActive || batch.status == UploadBatchStatus.PAUSED || batch.status == UploadBatchStatus.INTERRUPTED) {
+                Spacer(Modifier.height(6.dp))
+                if (frac != null && (batch.status != UploadBatchStatus.PREPARING || batch.totalFiles > 0)) {
+                    LinearProgressIndicator(
+                        progress = { frac },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                } else {
+                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                }
+            }
+
+            if (batch.lastError.isNotBlank()) {
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    text = batch.lastError,
+                    color = MaterialTheme.colorScheme.error,
+                    style = MaterialTheme.typography.bodySmall
+                )
+            }
+        }
+    }
+}
+

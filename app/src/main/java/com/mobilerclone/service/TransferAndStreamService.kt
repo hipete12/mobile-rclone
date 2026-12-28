@@ -13,6 +13,9 @@ import android.os.IBinder
 import androidx.core.app.NotificationCompat
 import com.mobilerclone.MainActivity
 import com.mobilerclone.MobileRcloneApp
+import com.mobilerclone.rclone.RcloneConfigHelper
+import com.mobilerclone.upload.UploadBatchStatus
+import kotlin.math.roundToInt
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -23,9 +26,9 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 /**
- * Foreground Service keeping active cross-remote transfers and localhost HTTP media
- * streaming alive while the user watches video in external players (VLC/MPV/MX Player)
- * or backgrounds the app during large copies/moves.
+ * Foreground Service keeping active cross-remote transfers, resumable upload batches,
+ * and localhost HTTP media streaming alive while the user watches video in external players
+ * or backgrounds the app during uploads/copies/moves.
  */
 class TransferAndStreamService : Service() {
     companion object {
@@ -97,15 +100,28 @@ class TransferAndStreamService : Service() {
             while (isActive) {
                 val jobs = runCatching { app.backend.listTransfers() }.getOrDefault(emptyList())
                 val running = jobs.filter { it.status == "running" || it.status == "pending" }
+                val activeBatches = app.uploadQueueManager.batches.value.filter { it.isActive }
                 val streamName = activeStreamTitle
 
-                if (running.isEmpty() && streamName == null) {
+                if (running.isEmpty() && activeBatches.isEmpty() && streamName == null) {
                     stopForeground(STOP_FOREGROUND_REMOVE)
                     stopSelf()
                     break
                 }
 
+                val primaryBatch = activeBatches.firstOrNull {
+                    it.status == UploadBatchStatus.UPLOADING || it.status == UploadBatchStatus.PREPARING
+                } ?: activeBatches.firstOrNull()
+
                 val title = when {
+                    primaryBatch != null -> when (primaryBatch.status) {
+                        UploadBatchStatus.PREPARING ->
+                            "Preparing ${primaryBatch.title}…"
+                        UploadBatchStatus.QUEUED ->
+                            "Upload queued: ${primaryBatch.title} (${primaryBatch.completedFiles}/${primaryBatch.totalFiles})"
+                        else ->
+                            "Uploading ${primaryBatch.title} (${primaryBatch.completedFiles}/${primaryBatch.totalFiles} files)"
+                    }
                     running.isNotEmpty() && streamName != null ->
                         "${running.size} transfer(s) & streaming $streamName"
                     running.isNotEmpty() ->
@@ -113,12 +129,29 @@ class TransferAndStreamService : Service() {
                     else ->
                         "Streaming $streamName"
                 }
-                val detail = running.firstOrNull()?.let {
-                    "${it.operation.uppercase()}: ${it.srcRemote}:${it.srcPath} → ${it.dstRemote}:${it.dstPath}"
-                } ?: "Localhost range server active — tap to return"
+
+                val detail = when {
+                    primaryBatch != null -> {
+                        val parts = buildList {
+                            primaryBatch.progressFraction?.let { add("${(it * 100f).roundToInt()}%") }
+                            val spd = RcloneConfigHelper.formatSpeed(primaryBatch.speedBytesPerSec)
+                            if (spd.isNotEmpty()) add(spd)
+                            if (primaryBatch.activeFileName.isNotBlank()) {
+                                add(primaryBatch.activeFileName)
+                            } else if (primaryBatch.statusDetail.isNotBlank()) {
+                                add(primaryBatch.statusDetail)
+                            }
+                        }
+                        parts.joinToString(" • ").ifBlank { "Resumable upload active" }
+                    }
+                    running.isNotEmpty() -> running.first().let {
+                        "${it.operation.uppercase()}: ${it.srcRemote}:${it.srcPath} → ${it.dstRemote}:${it.dstPath}"
+                    }
+                    else -> "Localhost range server active — tap to return"
+                }
 
                 updateNotification(title, detail)
-                delay(1500)
+                delay(1000)
             }
         }
     }

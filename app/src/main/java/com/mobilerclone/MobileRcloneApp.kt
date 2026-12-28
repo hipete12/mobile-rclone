@@ -8,7 +8,10 @@ import com.mobilerclone.rclone.NativeRcloneBackend
 import com.mobilerclone.rclone.RcloneBackend
 import com.mobilerclone.rclone.SecuritySummary
 import com.mobilerclone.security.KeystoreSeedStore
+import com.mobilerclone.service.TransferAndStreamService
 import com.mobilerclone.ui.ImageThumbnailCache
+import com.mobilerclone.upload.AndroidUploadSourceBridge
+import com.mobilerclone.upload.UploadQueueManager
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -29,6 +32,19 @@ class MobileRcloneApp : Application() {
             compressor = AndroidMediaCompressor(this),
             workRootDir = cacheDir,
             localStorageRoot = runCatching { Environment.getExternalStorageDirectory() }.getOrNull()
+        )
+    }
+    val uploadQueueManager: UploadQueueManager by lazy {
+        UploadQueueManager(
+            backend = backend,
+            sourceBridge = AndroidUploadSourceBridge(
+                context = this,
+                localStorageRoot = runCatching { Environment.getExternalStorageDirectory() }.getOrNull()
+            ),
+            storageRootDir = filesDir,
+            onNeedForegroundService = {
+                runCatching { TransferAndStreamService.notifyTransfersActive(this) }
+            }
         )
     }
     private val initMutex = Mutex()
@@ -52,27 +68,32 @@ class MobileRcloneApp : Application() {
     }
 
     suspend fun ensureEngineInitialized() {
-        if (isEngineReady) return
-        initMutex.withLock {
-            if (isEngineReady) return
-            val seedStore = KeystoreSeedStore(this)
-            val existingSeed = runCatching { seedStore.loadSeedJsonOrEmpty() }.getOrDefault("")
-            val vaultFile = File(noBackupFilesDir, "rclone.pqvault")
-            val defaultLocalRoot = runCatching {
-                Environment.getExternalStorageDirectory()?.absolutePath
-            }.getOrNull()?.takeIf { it.isNotBlank() } ?: filesDir.absolutePath
-
-            val res = backend.init(
-                vaultPath = vaultFile.absolutePath,
-                keypairSeedJson = existingSeed,
-                defaultLocalRoot = defaultLocalRoot
-            )
-            if (existingSeed.isBlank() && res.keypairSeedJson.isNotBlank()) {
-                seedStore.saveSeedJson(res.keypairSeedJson)
-            }
-            securitySummary = res.security
-            isEngineReady = true
+        if (isEngineReady) {
+            uploadQueueManager.onEngineReady()
+            return
         }
+        initMutex.withLock {
+            if (!isEngineReady) {
+                val seedStore = KeystoreSeedStore(this)
+                val existingSeed = runCatching { seedStore.loadSeedJsonOrEmpty() }.getOrDefault("")
+                val vaultFile = File(noBackupFilesDir, "rclone.pqvault")
+                val defaultLocalRoot = runCatching {
+                    Environment.getExternalStorageDirectory()?.absolutePath
+                }.getOrNull()?.takeIf { it.isNotBlank() } ?: filesDir.absolutePath
+
+                val res = backend.init(
+                    vaultPath = vaultFile.absolutePath,
+                    keypairSeedJson = existingSeed,
+                    defaultLocalRoot = defaultLocalRoot
+                )
+                if (existingSeed.isBlank() && res.keypairSeedJson.isNotBlank()) {
+                    seedStore.saveSeedJson(res.keypairSeedJson)
+                }
+                securitySummary = res.security
+                isEngineReady = true
+            }
+        }
+        uploadQueueManager.onEngineReady()
     }
 
     fun ensureEngineInitializedBlocking() {

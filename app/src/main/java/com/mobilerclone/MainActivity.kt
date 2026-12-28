@@ -2,14 +2,11 @@ package com.mobilerclone
 
 import android.Manifest
 import android.content.ActivityNotFoundException
-import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
-import android.provider.DocumentsContract
-import android.provider.OpenableColumns
 import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
@@ -115,7 +112,8 @@ class MainActivity : ComponentActivity() {
                 prefs.edit()
                     .putString(KEY_MEDIA_CACHE_CONFIG_JSON, prefsJson.encodeToString(cfg))
                     .apply()
-            }
+            },
+            uploadQueueManager = app.uploadQueueManager
         )
         controller.start()
 
@@ -304,56 +302,6 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-private data class SafTreeFile(
-    val uri: Uri,
-    val relativePath: String,
-    val isDir: Boolean
-)
-
-private fun collectSafTreeEntries(context: Context, treeUri: Uri): Pair<String, List<SafTreeFile>> {
-    val rootDocId = DocumentsContract.getTreeDocumentId(treeUri)
-    val rootUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, rootDocId)
-    val rootName = queryDisplayName(context, rootUri) ?: rootDocId.substringAfterLast('/').substringAfterLast(':')
-    val collected = mutableListOf<SafTreeFile>()
-
-    fun walk(parentDocId: String, relPrefix: String) {
-        val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId)
-        val projection = arrayOf(
-            DocumentsContract.Document.COLUMN_DOCUMENT_ID,
-            DocumentsContract.Document.COLUMN_DISPLAY_NAME,
-            DocumentsContract.Document.COLUMN_MIME_TYPE
-        )
-        context.contentResolver.query(childrenUri, projection, null, null, null)?.use { cursor ->
-            val idCol = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
-            val nameCol = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
-            val mimeCol = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_MIME_TYPE)
-            while (cursor.moveToNext()) {
-                val docId = cursor.getString(idCol) ?: continue
-                val name = cursor.getString(nameCol) ?: continue
-                val mime = cursor.getString(mimeCol).orEmpty()
-                val rel = RcloneConfigHelper.joinPath(relPrefix, name)
-                val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
-                if (mime == DocumentsContract.Document.MIME_TYPE_DIR) {
-                    collected += SafTreeFile(docUri, rel, isDir = true)
-                    walk(docId, rel)
-                } else {
-                    collected += SafTreeFile(docUri, rel, isDir = false)
-                }
-            }
-        }
-    }
-
-    walk(rootDocId, "")
-    return rootName to collected
-}
-
-private fun queryDisplayName(context: Context, uri: Uri): String? {
-    return runCatching {
-        context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
-            ?.use { cursor -> if (cursor.moveToFirst()) cursor.getString(0) else null }
-    }.getOrNull()
-}
-
 @Composable
 private fun MobileRcloneRoot(
     controller: MainController,
@@ -395,113 +343,17 @@ private fun MobileRcloneRoot(
         }
     }
 
-    // Multi-file system picker for uploading one or more files into the current remote folder
+    // Multi-file system picker: staged & uploaded via process-scoped resumable UploadQueueManager
     val uploadFilesLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
         if (uris.isNotEmpty()) {
-            val dstRemote = state.currentRemote
-            val dstDir = state.currentPath
-            scope.launch(Dispatchers.IO) {
-                var uploaded = 0
-                var firstErr: String? = null
-                withContext(Dispatchers.Main) {
-                    controller.postStatus("Uploading ${uris.size} file(s)…")
-                    onTransfersStarted()
-                }
-                val pollJob = scope.launch {
-                    while (true) {
-                        controller.refreshTransfers()
-                        kotlinx.coroutines.delay(500)
-                    }
-                }
-                try {
-                    for (uri in uris) {
-                        val displayName = queryDisplayName(context, uri) ?: "upload_${System.currentTimeMillis()}"
-                        val tmp = File(context.cacheDir, "upload_${System.currentTimeMillis()}_${displayName.replace(Regex("[^A-Za-z0-9._-]"), "_")}")
-                        runCatching {
-                            context.contentResolver.openInputStream(uri)?.use { input ->
-                                tmp.outputStream().use { output -> input.copyTo(output) }
-                            } ?: throw IllegalStateException("Could not open selected file")
-                            val targetPath = RcloneConfigHelper.joinPath(dstDir, displayName)
-                            controller.backend.uploadLocalTracked(tmp.absolutePath, dstRemote, targetPath)
-                            uploaded++
-                        }.onFailure { err ->
-                            if (firstErr == null) firstErr = err.message
-                        }
-                        tmp.delete()
-                    }
-                } finally {
-                    pollJob.cancel()
-                }
-                withContext(Dispatchers.Main) {
-                    controller.refreshTransfers()
-                    if (firstErr != null) {
-                        controller.postError("Uploaded $uploaded/${uris.size} file(s): $firstErr")
-                    } else {
-                        controller.postStatus("Uploaded $uploaded file(s) to $dstRemote")
-                    }
-                    controller.refreshCurrentDirectory()
-                }
-            }
+            controller.enqueueSafFiles(uris.map { it.toString() })
         }
     }
 
-    // System folder picker (OpenDocumentTree) for recursively uploading an entire folder
+    // System folder picker (OpenDocumentTree): prepared & uploaded via process-scoped resumable UploadQueueManager
     val uploadFolderLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { treeUri ->
         if (treeUri != null) {
-            val dstRemote = state.currentRemote
-            val dstDir = state.currentPath
-            scope.launch(Dispatchers.IO) {
-                val pollJob = scope.launch {
-                    while (true) {
-                        controller.refreshTransfers()
-                        kotlinx.coroutines.delay(500)
-                    }
-                }
-                try {
-                    runCatching {
-                        val (folderName, entries) = collectSafTreeEntries(context, treeUri)
-                        val remoteRoot = RcloneConfigHelper.joinPath(dstDir, folderName)
-                        withContext(Dispatchers.Main) {
-                            controller.postStatus("Uploading folder \"$folderName\" (${entries.count { !it.isDir }} files)…")
-                            onTransfersStarted()
-                        }
-                        controller.backend.mkdir(dstRemote, remoteRoot)
-                        var uploadedFiles = 0
-                        for (item in entries) {
-                            val targetPath = RcloneConfigHelper.joinPath(remoteRoot, item.relativePath)
-                            if (item.isDir) {
-                                controller.backend.mkdir(dstRemote, targetPath)
-                            } else {
-                                val safeTmpName = item.relativePath.substringAfterLast('/').replace(Regex("[^A-Za-z0-9._-]"), "_")
-                                val tmp = File(context.cacheDir, "upload_${System.currentTimeMillis()}_$safeTmpName")
-                                try {
-                                    context.contentResolver.openInputStream(item.uri)?.use { input ->
-                                        tmp.outputStream().use { output -> input.copyTo(output) }
-                                    } ?: continue
-                                    controller.backend.uploadLocalTracked(tmp.absolutePath, dstRemote, targetPath)
-                                    uploadedFiles++
-                                } finally {
-                                    tmp.delete()
-                                }
-                            }
-                        }
-                        folderName to uploadedFiles
-                    }.onSuccess { (folderName, count) ->
-                        withContext(Dispatchers.Main) {
-                            controller.refreshTransfers()
-                            controller.postStatus("Uploaded folder \"$folderName\" ($count files)")
-                            controller.refreshCurrentDirectory()
-                        }
-                    }.onFailure { err ->
-                        withContext(Dispatchers.Main) {
-                            controller.refreshTransfers()
-                            controller.postError("Folder upload failed: ${err.message}")
-                        }
-                    }
-                } finally {
-                    pollJob.cancel()
-                }
-            }
+            controller.enqueueSafFolder(treeUri.toString())
         }
     }
 
@@ -622,7 +474,8 @@ private fun MobileRcloneRoot(
                         onClick = { controller.selectTab(AppTab.TRANSFERS) },
                         icon = { Icon(Icons.Default.SwapHoriz, contentDescription = null) },
                         label = {
-                            val running = state.transfers.count { it.status == "running" }
+                            val running = state.transfers.count { it.status == "running" } +
+                                state.uploadBatches.count { it.isActive }
                             Text(if (running > 0) "Transfers ($running)" else "Transfers")
                         }
                     )

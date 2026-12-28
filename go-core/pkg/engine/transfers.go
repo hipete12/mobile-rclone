@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -43,6 +44,7 @@ type TransferJob struct {
 
 type managedJob struct {
 	job             TransferJob
+	hidden          bool
 	cancel          context.CancelFunc
 	done            chan struct{}
 	startedTime     time.Time
@@ -140,7 +142,21 @@ func (tm *TransferManager) registerTrackedJob(
 	totalBytes int64,
 	isDir bool,
 ) (context.Context, *managedJob) {
-	id := fmt.Sprintf("tx-%d-%d", time.Now().UnixMilli(), tm.seq.Add(1))
+	return tm.registerTrackedJobWithOptions(parentCtx, op, srcRemote, srcPath, dstRemote, dstPath, totalBytes, isDir, "", false)
+}
+
+func (tm *TransferManager) registerTrackedJobWithOptions(
+	parentCtx context.Context,
+	op, srcRemote, srcPath, dstRemote, dstPath string,
+	totalBytes int64,
+	isDir bool,
+	customID string,
+	hidden bool,
+) (context.Context, *managedJob) {
+	id := strings.TrimSpace(customID)
+	if id == "" {
+		id = fmt.Sprintf("tx-%d-%d", time.Now().UnixMilli(), tm.seq.Add(1))
+	}
 	ctx, cancel := context.WithCancel(parentCtx)
 	now := time.Now()
 	mj := &managedJob{
@@ -156,12 +172,24 @@ func (tm *TransferManager) registerTrackedJob(
 			TotalBytes: totalBytes,
 			StartedAt:  now.UnixMilli(),
 		},
+		hidden:         hidden,
 		cancel:         cancel,
 		done:           make(chan struct{}),
 		startedTime:    now,
 		lastSampleTime: now,
 	}
 	tm.mu.Lock()
+	// Prune finished hidden child jobs older than 30s so huge folder uploads do not accumulate map entries.
+	cutoffMillis := now.Add(-30 * time.Second).UnixMilli()
+	for oldID, oldJob := range tm.jobs {
+		if oldJob.hidden &&
+			oldJob.job.Status != TransferRunning &&
+			oldJob.job.Status != TransferPending &&
+			oldJob.job.FinishedAt > 0 &&
+			oldJob.job.FinishedAt < cutoffMillis {
+			delete(tm.jobs, oldID)
+		}
+	}
 	tm.jobs[id] = mj
 	tm.mu.Unlock()
 	return ctx, mj
@@ -359,12 +387,15 @@ func (e *Engine) CancelTransfer(id string) bool {
 	return true
 }
 
-// ListTransfers returns all transfer jobs sorted newest-first.
+// ListTransfers returns all non-hidden transfer jobs sorted newest-first.
 func (e *Engine) ListTransfers() []TransferJob {
 	e.transfers.mu.RLock()
 	defer e.transfers.mu.RUnlock()
 	out := make([]TransferJob, 0, len(e.transfers.jobs))
 	for _, mj := range e.transfers.jobs {
+		if mj.hidden {
+			continue
+		}
 		out = append(out, mj.job)
 	}
 	sort.Slice(out, func(i, j int) bool {

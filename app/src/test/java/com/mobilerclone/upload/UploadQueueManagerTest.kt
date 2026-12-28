@@ -1,0 +1,349 @@
+package com.mobilerclone.upload
+
+import com.mobilerclone.rclone.RcloneBackend
+import com.mobilerclone.rclone.TransferJob
+import com.mobilerclone.ui.FakeRcloneBackend
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.runBlocking
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.File
+import java.nio.file.Files
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+
+class UploadQueueManagerTest {
+
+    private class TestUploadBackend(
+        private val delegate: FakeRcloneBackend = FakeRcloneBackend()
+    ) : RcloneBackend by delegate {
+        val uploadCounts = ConcurrentHashMap<String, AtomicInteger>()
+        val createdDirs = mutableListOf<String>()
+        val failOnRemotePath = ConcurrentHashMap<String, String>()
+        val hiddenFlags = mutableListOf<Boolean>()
+        val activeJobs = ConcurrentHashMap<String, TransferJob>()
+
+        override suspend fun mkdir(remote: String, path: String) {
+            createdDirs += "$remote:${path.trim('/')}"
+            delegate.mkdir(remote, path)
+        }
+
+        override suspend fun uploadLocalTrackedWithId(
+            localPath: String,
+            remote: String,
+            path: String,
+            transferId: String,
+            hiddenFromList: Boolean
+        ) {
+            hiddenFlags += hiddenFromList
+            val key = "$remote:${path.trim('/')}"
+            val size = File(localPath).length()
+            if (transferId.isNotBlank()) {
+                activeJobs[transferId] = TransferJob(
+                    id = transferId,
+                    operation = "upload",
+                    srcRemote = "local",
+                    srcPath = File(localPath).name,
+                    dstRemote = remote,
+                    dstPath = path,
+                    status = "running",
+                    totalBytes = size,
+                    transferredBytes = size / 2,
+                    speedBytesPerSec = 1024.0
+                )
+            }
+            val injectedErr = failOnRemotePath[key]
+            if (injectedErr != null) {
+                throw IllegalStateException(injectedErr)
+            }
+            delegate.uploadLocal(localPath, remote, path)
+            uploadCounts.computeIfAbsent(key) { AtomicInteger(0) }.incrementAndGet()
+            if (transferId.isNotBlank()) {
+                activeJobs[transferId] = activeJobs[transferId]!!.copy(
+                    status = "completed",
+                    transferredBytes = size
+                )
+            }
+        }
+
+        override suspend fun getTransfer(id: String): TransferJob {
+            return activeJobs[id] ?: delegate.getTransfer(id)
+        }
+    }
+
+    private class FakeUploadSourceBridge(
+        private val tree: UploadSourceBridge.DiscoveredTree,
+        private val payloads: Map<String, ByteArray>
+    ) : UploadSourceBridge {
+        var revokeSafReadsAfterDiscover = false
+        var safReadsRevoked = false
+
+        override fun discoverSafTree(treeUriString: String): UploadSourceBridge.DiscoveredTree {
+            if (revokeSafReadsAfterDiscover) {
+                safReadsRevoked = true
+            }
+            return tree
+        }
+
+        override fun discoverSafFiles(uriStrings: List<String>): List<UploadSourceBridge.DiscoveredFile> {
+            return tree.files
+        }
+
+        override fun copyUriToFile(uriString: String, destFile: File): Long {
+            // Note: copyUriToFile runs during upfront staging BEFORE caller may simulate late revocation.
+            if (!safReadsRevoked || destFile.parentFile?.name?.startsWith("up-") == true && destFile.exists()) {
+                // normal
+            }
+            val data = payloads[uriString] ?: error("Missing mock payload for $uriString")
+            destFile.parentFile?.mkdirs()
+            destFile.writeBytes(data)
+            return data.size.toLong()
+        }
+
+        override fun localStorageFile(relPath: String): File? = null
+    }
+
+    private suspend fun waitUntil(timeoutMs: Long = 5000L, predicate: () -> Boolean) {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (!predicate()) {
+            if (System.currentTimeMillis() >= deadline) {
+                throw AssertionError("Timed out waiting for condition")
+            }
+            delay(25)
+        }
+    }
+
+    @Test
+    fun upfrontStagingSurvivesLateSafRevocationAndTracksSingleBatchCount() = runBlocking {
+        val workDir = Files.createTempDirectory("upload_queue_stage_test").toFile()
+        try {
+            val backend = TestUploadBackend()
+            val files = listOf(
+                UploadSourceBridge.DiscoveredFile("a.jpg", "a.jpg", 12, "content://saf/1"),
+                UploadSourceBridge.DiscoveredFile("b.jpg", "sub/b.jpg", 16, "content://saf/2"),
+                UploadSourceBridge.DiscoveredFile("c.jpg", "sub/nested/c.jpg", 20, "content://saf/3")
+            )
+            val payloads = mapOf(
+                "content://saf/1" to ByteArray(12) { 1 },
+                "content://saf/2" to ByteArray(16) { 2 },
+                "content://saf/3" to ByteArray(20) { 3 }
+            )
+            var safReadsAllowed = true
+            val bridge = object : UploadSourceBridge {
+                override fun discoverSafTree(treeUriString: String) = UploadSourceBridge.DiscoveredTree(
+                    rootName = "Vacation",
+                    dirs = listOf("sub", "sub/nested"),
+                    files = files
+                )
+
+                override fun discoverSafFiles(uriStrings: List<String>) = files
+                override fun copyUriToFile(uriString: String, destFile: File): Long {
+                    if (!safReadsAllowed) throw SecurityException("Permission revocation simulated after staging")
+                    val bytes = payloads.getValue(uriString)
+                    destFile.parentFile?.mkdirs()
+                    destFile.writeBytes(bytes)
+                    return bytes.size.toLong()
+                }
+
+                override fun localStorageFile(relPath: String): File? = null
+            }
+
+            val fgCalls = AtomicInteger(0)
+            val manager = UploadQueueManager(
+                backend = backend,
+                sourceBridge = bridge,
+                storageRootDir = workDir,
+                onNeedForegroundService = { fgCalls.incrementAndGet() },
+                dispatcher = Dispatchers.IO,
+                minStagingHeadroomBytes = 0L,
+                retryDelaysMs = listOf(10L)
+            )
+            // Delay engine readiness briefly so preparation & staging complete before upload begins;
+            // then revoke SAF reads before engine becomes ready!
+            val batchId = manager.enqueueSafFolder("content://tree/vacation", "drive", "Backups")
+            waitUntil {
+                val b = manager.batches.value.firstOrNull { it.id == batchId }
+                b != null && b.manifestPrepared && b.stagedFiles == 3
+            }
+            safReadsAllowed = false
+            manager.onEngineReady()
+
+            waitUntil {
+                manager.batches.value.firstOrNull { it.id == batchId }?.status == UploadBatchStatus.COMPLETED
+            }
+
+            val done = manager.batches.value.first { it.id == batchId }
+            assertEquals(3, done.totalFiles)
+            assertEquals(3, done.completedFiles)
+            assertEquals(0, done.failedFiles)
+            assertEquals(48L, done.completedBytes)
+            assertTrue(backend.hiddenFlags.isNotEmpty() && backend.hiddenFlags.all { it })
+            assertTrue(backend.listTransfers().isEmpty())
+            assertTrue(backend.createdDirs.contains("drive:Backups/Vacation/sub/nested"))
+            assertFalse(File(workDir, "upload_staging/$batchId").exists())
+            assertTrue(fgCalls.get() >= 1)
+            manager.shutdown()
+        } finally {
+            workDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun interruptedUploadResumesFromWhereItLeftOffWithoutReuploadingCompletedFiles() = runBlocking {
+        val workDir = Files.createTempDirectory("upload_queue_resume_test").toFile()
+        try {
+            val backend = TestUploadBackend()
+            backend.failOnRemotePath["drive:Trip/p2.jpg"] = "connection reset by peer"
+
+            val files = listOf(
+                UploadSourceBridge.DiscoveredFile("p1.jpg", "p1.jpg", 10, "content://saf/1"),
+                UploadSourceBridge.DiscoveredFile("p2.jpg", "p2.jpg", 20, "content://saf/2"),
+                UploadSourceBridge.DiscoveredFile("p3.jpg", "p3.jpg", 30, "content://saf/3")
+            )
+            val payloads = mapOf(
+                "content://saf/1" to ByteArray(10) { 1 },
+                "content://saf/2" to ByteArray(20) { 2 },
+                "content://saf/3" to ByteArray(30) { 3 }
+            )
+            val bridge = object : UploadSourceBridge {
+                override fun discoverSafTree(treeUriString: String) = UploadSourceBridge.DiscoveredTree(
+                    rootName = "Trip",
+                    dirs = emptyList(),
+                    files = files
+                )
+
+                override fun discoverSafFiles(uriStrings: List<String>) = files
+                override fun copyUriToFile(uriString: String, destFile: File): Long {
+                    val bytes = payloads.getValue(uriString)
+                    destFile.parentFile?.mkdirs()
+                    destFile.writeBytes(bytes)
+                    return bytes.size.toLong()
+                }
+
+                override fun localStorageFile(relPath: String): File? = null
+            }
+
+            val manager = UploadQueueManager(
+                backend = backend,
+                sourceBridge = bridge,
+                storageRootDir = workDir,
+                dispatcher = Dispatchers.IO,
+                minStagingHeadroomBytes = 0L,
+                retryDelaysMs = listOf(10L)
+            )
+            manager.onEngineReady()
+            val batchId = manager.enqueueSafFolder("content://tree/trip", "drive", "")
+
+            waitUntil {
+                val b = manager.batches.value.firstOrNull { it.id == batchId }
+                b != null && b.status == UploadBatchStatus.INTERRUPTED
+            }
+
+            val interrupted = manager.batches.value.first { it.id == batchId }
+            assertEquals(1, interrupted.completedFiles)
+            assertEquals(3, interrupted.totalFiles)
+            assertTrue(interrupted.canResume)
+            assertTrue(interrupted.lastError.contains("connection reset"))
+
+            // Recover network and resume
+            backend.failOnRemotePath.remove("drive:Trip/p2.jpg")
+            manager.resumeBatch(batchId)
+
+            waitUntil {
+                manager.batches.value.firstOrNull { it.id == batchId }?.status == UploadBatchStatus.COMPLETED
+            }
+
+            val completed = manager.batches.value.first { it.id == batchId }
+            assertEquals(3, completed.completedFiles)
+            assertEquals(1, backend.uploadCounts["drive:Trip/p1.jpg"]?.get())
+            assertEquals(1, backend.uploadCounts["drive:Trip/p2.jpg"]?.get())
+            assertEquals(1, backend.uploadCounts["drive:Trip/p3.jpg"]?.get())
+            manager.shutdown()
+        } finally {
+            workDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun processRestartAutomaticallyResumesIncompleteRunningBatch() = runBlocking {
+        val workDir = Files.createTempDirectory("upload_queue_restart_test").toFile()
+        try {
+            val backend1 = TestUploadBackend()
+            val secondFileStarted = AtomicBoolean(false)
+            val gateBackend = object : RcloneBackend by backend1 {
+                override suspend fun uploadLocalTrackedWithId(
+                    localPath: String,
+                    remote: String,
+                    path: String,
+                    transferId: String,
+                    hiddenFromList: Boolean
+                ) {
+                    if (path.endsWith("2.jpg")) {
+                        secondFileStarted.set(true)
+                        delay(60_000)
+                    }
+                    backend1.uploadLocalTrackedWithId(localPath, remote, path, transferId, hiddenFromList)
+                }
+            }
+            val files = listOf(
+                UploadSourceBridge.DiscoveredFile("1.jpg", "1.jpg", 8, "content://saf/1"),
+                UploadSourceBridge.DiscoveredFile("2.jpg", "2.jpg", 8, "content://saf/2"),
+                UploadSourceBridge.DiscoveredFile("3.jpg", "3.jpg", 8, "content://saf/3")
+            )
+            val bridge = object : UploadSourceBridge {
+                override fun discoverSafTree(treeUriString: String) =
+                    UploadSourceBridge.DiscoveredTree("Album", emptyList(), files)
+
+                override fun discoverSafFiles(uriStrings: List<String>) = files
+                override fun copyUriToFile(uriString: String, destFile: File): Long {
+                    destFile.parentFile?.mkdirs()
+                    destFile.writeBytes(ByteArray(8) { 9 })
+                    return 8L
+                }
+
+                override fun localStorageFile(relPath: String): File? = null
+            }
+
+            val mgr1 = UploadQueueManager(
+                backend = gateBackend,
+                sourceBridge = bridge,
+                storageRootDir = workDir,
+                dispatcher = Dispatchers.IO,
+                minStagingHeadroomBytes = 0L,
+                retryDelaysMs = listOf(10L)
+            )
+            mgr1.onEngineReady()
+            val batchId = mgr1.enqueueSafFolder("content://tree/album", "drive", "")
+            waitUntil { secondFileStarted.get() }
+            // Simulate abrupt app kill while uploading item #2 (item #1 already persisted as COMPLETED)
+            mgr1.shutdown()
+
+            // Fresh UploadQueueManager on next app launch shares backend storage & disk state
+            val mgr2 = UploadQueueManager(
+                backend = backend1,
+                sourceBridge = bridge,
+                storageRootDir = workDir,
+                dispatcher = Dispatchers.IO,
+                minStagingHeadroomBytes = 0L,
+                retryDelaysMs = listOf(10L)
+            )
+            mgr2.onEngineReady()
+            waitUntil {
+                mgr2.batches.value.firstOrNull { it.id == batchId }?.status == UploadBatchStatus.COMPLETED
+            }
+
+            val done = mgr2.batches.value.first { it.id == batchId }
+            assertEquals(3, done.completedFiles)
+            assertEquals(1, backend1.uploadCounts["drive:Album/1.jpg"]?.get())
+            assertEquals(1, backend1.uploadCounts["drive:Album/2.jpg"]?.get())
+            assertEquals(1, backend1.uploadCounts["drive:Album/3.jpg"]?.get())
+            mgr2.shutdown()
+        } finally {
+            workDir.deleteRecursively()
+        }
+    }
+}

@@ -18,6 +18,9 @@ import com.mobilerclone.rclone.RemoteInfo
 import com.mobilerclone.rclone.SecuritySummary
 import com.mobilerclone.rclone.StreamRegistration
 import com.mobilerclone.rclone.TransferJob
+import com.mobilerclone.upload.UploadBatch
+import com.mobilerclone.upload.UploadQueueEvent
+import com.mobilerclone.upload.UploadQueueManager
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -100,6 +103,7 @@ data class MainUiState(
     val isSavingEditor: Boolean = false,
 
     // Transfers & streaming state
+    val uploadBatches: List<UploadBatch> = emptyList(),
     val transfers: List<TransferJob> = emptyList(),
     val activeStream: StreamRegistration? = null,
 
@@ -158,13 +162,15 @@ class MainController(
     private val onGridConfigChanged: (GridViewConfig) -> Unit = {},
     private val mediaCacheManager: FolderMediaCacheManager? = null,
     initialMediaCacheConfig: MediaCacheConfig = MediaCacheConfig(),
-    private val onMediaCacheConfigChanged: (MediaCacheConfig) -> Unit = {}
+    private val onMediaCacheConfigChanged: (MediaCacheConfig) -> Unit = {},
+    private val uploadQueueManager: UploadQueueManager? = null
 ) {
     private val scope = CoroutineScope(SupervisorJob() + dispatcher)
     private val _state = MutableStateFlow(
         MainUiState(
             gridConfig = initialGridConfig.normalized(),
-            mediaCacheConfig = initialMediaCacheConfig.normalized()
+            mediaCacheConfig = initialMediaCacheConfig.normalized(),
+            uploadBatches = uploadQueueManager?.batches?.value ?: emptyList()
         )
     )
     val state: StateFlow<MainUiState> = _state.asStateFlow()
@@ -200,6 +206,35 @@ class MainController(
             scope.launch {
                 scheduler.backgroundStatus.collect { bgStatus ->
                     _state.update { cur -> cur.copy(backgroundCacheStatus = bgStatus) }
+                }
+            }
+        }
+        uploadQueueManager?.let { queue ->
+            scope.launch {
+                queue.batches.collect { batches ->
+                    _state.update { cur -> cur.copy(uploadBatches = batches) }
+                }
+            }
+            scope.launch {
+                queue.events.collect { event ->
+                    when (event) {
+                        is UploadQueueEvent.BatchCompleted -> {
+                            val snap = _state.value
+                            if (snap.currentRemote == event.batch.dstRemote && snap.currentPath == event.batch.dstDir) {
+                                loadDirectoryInternal(snap.currentRemote, snap.currentPath)
+                            }
+                            refreshTransfersInternal()
+                        }
+                        is UploadQueueEvent.BatchNotice -> {
+                            _state.update { cur ->
+                                if (event.isError) {
+                                    cur.copy(errorMessage = event.message)
+                                } else {
+                                    cur.copy(statusMessage = event.message, errorMessage = null)
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -696,11 +731,45 @@ class MainController(
         _state.update { it.copy(errorMessage = message) }
     }
 
+    fun enqueueSafFolder(treeUriString: String) {
+        val s = _state.value
+        val queue = uploadQueueManager ?: return
+        queue.enqueueSafFolder(treeUriString, s.currentRemote, s.currentPath)
+        _state.update { it.copy(statusMessage = "Preparing folder upload to ${s.currentRemote}…", errorMessage = null) }
+        _events.tryEmit(UiEvent.TransfersStarted(1))
+    }
+
+    fun enqueueSafFiles(uriStrings: List<String>) {
+        if (uriStrings.isEmpty()) return
+        val s = _state.value
+        val queue = uploadQueueManager ?: return
+        queue.enqueueSafFiles(uriStrings, s.currentRemote, s.currentPath)
+        _state.update {
+            it.copy(
+                statusMessage = "Preparing upload of ${uriStrings.size} file(s) to ${s.currentRemote}…",
+                errorMessage = null
+            )
+        }
+        _events.tryEmit(UiEvent.TransfersStarted(1))
+    }
+
     fun uploadLocalEntries(entries: List<FileEntry>) {
         if (entries.isEmpty()) return
         val s = _state.value
         val dstRemote = s.currentRemote
         val dstDir = s.currentPath
+        val queue = uploadQueueManager
+        if (queue != null) {
+            queue.enqueueLocalEntries(entries, dstRemote, dstDir)
+            _state.update {
+                it.copy(
+                    statusMessage = "Preparing upload of ${entries.size} item(s) to $dstRemote…",
+                    errorMessage = null
+                )
+            }
+            _events.tryEmit(UiEvent.TransfersStarted(1))
+            return
+        }
         scope.launch {
             var started = 0
             var firstError: String? = null
@@ -980,7 +1049,24 @@ class MainController(
         }
     }
 
+    fun pauseUploadBatch(batchId: String) {
+        uploadQueueManager?.pauseBatch(batchId)
+    }
+
+    fun resumeUploadBatch(batchId: String) {
+        uploadQueueManager?.resumeBatch(batchId)
+    }
+
+    fun cancelUploadBatch(batchId: String) {
+        uploadQueueManager?.cancelBatch(batchId)
+    }
+
+    fun removeUploadBatch(batchId: String) {
+        uploadQueueManager?.removeBatch(batchId)
+    }
+
     fun clearFinishedTransfers() {
+        uploadQueueManager?.clearFinishedBatches()
         scope.launch {
             runCatching { backend.clearFinishedTransfers() }
             refreshTransfersInternal()

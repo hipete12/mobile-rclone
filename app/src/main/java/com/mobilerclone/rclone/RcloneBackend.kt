@@ -46,6 +46,13 @@ interface RcloneBackend {
     suspend fun uploadLocal(localPath: String, remote: String, path: String)
     suspend fun uploadLocalTracked(localPath: String, remote: String, path: String) =
         uploadLocal(localPath, remote, path)
+    suspend fun uploadLocalTrackedWithId(
+        localPath: String,
+        remote: String,
+        path: String,
+        transferId: String = "",
+        hiddenFromList: Boolean = false
+    ) = uploadLocalTracked(localPath, remote, path)
 
     suspend fun registerStream(remote: String, path: String): StreamRegistration
     suspend fun revokeStream(token: String)
