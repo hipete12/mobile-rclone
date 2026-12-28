@@ -51,6 +51,16 @@ impl ExplorerDialogState {
         self.show_media_cache = true;
         self.draft_media_cache = current.clone();
     }
+
+    pub fn any_open(&self) -> bool {
+        self.show_grid_config
+            || self.show_media_cache
+            || self.show_new_folder
+            || self.show_new_file
+            || self.rename_target.is_some()
+            || self.delete_targets.is_some()
+            || self.show_local_upload_picker
+    }
 }
 
 pub fn render_grid_config_modal(

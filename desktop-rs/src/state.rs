@@ -100,6 +100,28 @@ pub enum AppMessage {
     Error(String),
     RefreshDirectory,
     RefreshRemotesAndTransfers,
+    PushUndo(UndoAction),
+}
+
+/// Reversible file-explorer operations supported by `Ctrl+Z` Undo.
+#[derive(Debug, Clone)]
+pub enum UndoAction {
+    Moved {
+        items: Vec<(String, String, String, String, bool)>,
+    },
+    Copied {
+        items: Vec<(String, String, bool)>,
+    },
+    Renamed {
+        remote: String,
+        old_path: String,
+        new_path: String,
+        is_dir: bool,
+    },
+    CreatedFolder {
+        remote: String,
+        path: String,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -144,7 +166,10 @@ pub struct DesktopAppState {
     pub grid_config: GridViewConfig,
     pub is_grid_full_screen: bool,
     pub selected_paths: HashSet<String>,
+    pub selection_anchor: Option<String>,
+    pub dragging_entries: Option<Vec<FileEntry>>,
     pub clipboard: Option<ClipboardState>,
+    pub undo_stack: Vec<UndoAction>,
     pub is_loading_files: bool,
 
     // Media cache (.img) state
@@ -225,7 +250,10 @@ impl DesktopAppState {
             grid_config: settings.grid_config.normalized(),
             is_grid_full_screen: false,
             selected_paths: HashSet::new(),
+            selection_anchor: None,
+            dragging_entries: None,
             clipboard: None,
+            undo_stack: Vec::new(),
             is_loading_files: false,
             media_cache_config: settings.media_cache_config.normalized(),
             folder_cache_status: None,
@@ -571,6 +599,12 @@ impl DesktopAppState {
                     self.refresh_remotes();
                     self.refresh_transfers();
                 }
+                AppMessage::PushUndo(action) => {
+                    self.undo_stack.push(action);
+                    if self.undo_stack.len() > 50 {
+                        self.undo_stack.remove(0);
+                    }
+                }
             }
         }
         changed
@@ -848,22 +882,99 @@ impl DesktopAppState {
         key
     }
 
+    pub fn select_single(&mut self, entry: &FileEntry) {
+        self.selected_paths.clear();
+        self.selected_paths.insert(entry.path.clone());
+        self.selection_anchor = Some(entry.path.clone());
+    }
+
     pub fn toggle_selection(&mut self, entry: &FileEntry) {
         if !self.selected_paths.insert(entry.path.clone()) {
             self.selected_paths.remove(&entry.path);
         }
+        self.selection_anchor = Some(entry.path.clone());
+    }
+
+    pub fn select_range_to(&mut self, visible: &[FileEntry], target_path: &str) {
+        let Some(target_idx) = visible.iter().position(|e| e.path == target_path) else {
+            return;
+        };
+        let anchor_idx = self
+            .selection_anchor
+            .as_deref()
+            .and_then(|a| visible.iter().position(|e| e.path == a))
+            .unwrap_or(target_idx);
+        let (start, end) = if anchor_idx <= target_idx {
+            (anchor_idx, target_idx)
+        } else {
+            (target_idx, anchor_idx)
+        };
+        self.selected_paths.clear();
+        for entry in &visible[start..=end] {
+            self.selected_paths.insert(entry.path.clone());
+        }
+        if self.selection_anchor.is_none() {
+            self.selection_anchor = Some(target_path.to_string());
+        }
+    }
+
+    pub fn move_selection_by(&mut self, delta: isize) {
+        let visible = self.visible_entries();
+        if visible.is_empty() {
+            return;
+        }
+        let current_idx = self
+            .selection_anchor
+            .as_deref()
+            .and_then(|a| visible.iter().position(|e| e.path == a))
+            .or_else(|| {
+                visible
+                    .iter()
+                    .position(|e| self.selected_paths.contains(&e.path))
+            });
+        let next_idx = match current_idx {
+            Some(idx) => {
+                let target = idx as isize + delta;
+                target.clamp(0, (visible.len() as isize) - 1) as usize
+            }
+            None => {
+                if delta >= 0 {
+                    0
+                } else {
+                    visible.len() - 1
+                }
+            }
+        };
+        let entry = visible[next_idx].clone();
+        self.select_single(&entry);
+    }
+
+    pub fn selected_entries(&self) -> Vec<FileEntry> {
+        self.visible_entries()
+            .into_iter()
+            .filter(|e| self.selected_paths.contains(&e.path))
+            .collect()
     }
 
     pub fn select_all_visible(&mut self) {
-        self.selected_paths = self
-            .visible_entries()
-            .into_iter()
-            .map(|e| e.path)
-            .collect();
+        let vis = self.visible_entries();
+        self.selected_paths = vis.iter().map(|e| e.path.clone()).collect();
+        self.selection_anchor = vis.first().map(|e| e.path.clone());
     }
 
     pub fn clear_selection(&mut self) {
         self.selected_paths.clear();
+        self.selection_anchor = None;
+    }
+
+    pub fn is_path_cut(&self, path: &str) -> bool {
+        self.clipboard.as_ref().is_some_and(|cb| {
+            cb.mode == ClipboardMode::Cut
+                && cb
+                    .items
+                    .iter()
+                    .any(|it| it.remote == self.current_remote && it.entry.path == path)
+        })
     }
 
     pub fn copy_selection_to_clipboard(&mut self, mode: ClipboardMode, single: Option<FileEntry>) {
@@ -890,9 +1001,8 @@ impl DesktopAppState {
                 })
                 .collect(),
         });
-        self.selected_paths.clear();
         self.status_message = Some(format!(
-            "{} item(s) ready to {}",
+            "{} item(s) ready to {} (Ctrl+V to paste)",
             count,
             if mode == ClipboardMode::Copy {
                 "copy"
@@ -906,31 +1016,215 @@ impl DesktopAppState {
         self.clipboard = None;
     }
 
+    /// Moves one or more entries into `dst_folder_path` on the current remote (used by Drag-and-Drop).
+    /// Records an `UndoAction::Moved` entry so `Ctrl+Z` moves them cleanly back.
+    pub fn move_entries_to_folder(&mut self, entries: Vec<FileEntry>, dst_folder_path: &str) {
+        if entries.is_empty() {
+            return;
+        }
+        let remote = self.current_remote.clone();
+        let clean_dst = dst_folder_path.trim().trim_matches('/').to_string();
+        let mut moves: Vec<(FileEntry, String)> = Vec::new();
+        for entry in entries {
+            let clean_src = entry.path.trim().trim_matches('/');
+            // Prevent moving a folder into itself or a descendant, or moving into its own parent.
+            if entry.is_dir
+                && (clean_dst == clean_src
+                    || clean_dst.starts_with(&format!("{}/", clean_src)))
+            {
+                continue;
+            }
+            let new_path = join_path(&clean_dst, &entry.name);
+            if new_path == clean_src {
+                continue;
+            }
+            moves.push((entry, new_path));
+        }
+        if moves.is_empty() {
+            return;
+        }
+
+        self.selected_paths.clear();
+        self.selection_anchor = None;
+        let backend = Arc::clone(&self.backend);
+        let tx = self.tx.clone();
+        let notify = self.on_notify.clone();
+        let dst_label = if clean_dst.is_empty() {
+            format!("{}:/", remote)
+        } else {
+            clean_dst
+                .rsplit('/')
+                .next()
+                .unwrap_or(&clean_dst)
+                .to_string()
+        };
+
+        self.rt.spawn(async move {
+            let mut moved_records: Vec<(String, String, String, String, bool)> = Vec::new();
+            let mut first_err = None;
+            for (entry, new_path) in moves {
+                match backend
+                    .move_item(&remote, &entry.path, &remote, &new_path, entry.is_dir)
+                    .await
+                {
+                    Ok(()) => {
+                        moved_records.push((
+                            remote.clone(),
+                            entry.path.clone(),
+                            remote.clone(),
+                            new_path,
+                            entry.is_dir,
+                        ));
+                    }
+                    Err(err) => {
+                        if first_err.is_none() {
+                            first_err = Some(err.to_string());
+                        }
+                    }
+                }
+            }
+            if !moved_records.is_empty() {
+                let count = moved_records.len();
+                Self::emit_from(
+                    &tx,
+                    &notify,
+                    AppMessage::PushUndo(UndoAction::Moved {
+                        items: moved_records,
+                    }),
+                );
+                if first_err.is_none() {
+                    Self::emit_from(
+                        &tx,
+                        &notify,
+                        AppMessage::Status(format!(
+                            "Moved {} item(s) into {} (Ctrl+Z to undo)",
+                            count, dst_label
+                        )),
+                    );
+                }
+            }
+            if let Some(err) = first_err {
+                Self::emit_from(&tx, &notify, AppMessage::Error(err));
+            }
+            Self::emit_from(&tx, &notify, AppMessage::RefreshDirectory);
+        });
+    }
+
+    /// Reverses the most recent reversible explorer operation (`Ctrl+Z`).
+    pub fn undo_last_action(&mut self) {
+        let Some(action) = self.undo_stack.pop() else {
+            self.status_message = Some("Nothing to undo".to_string());
+            return;
+        };
+        let backend = Arc::clone(&self.backend);
+        let tx = self.tx.clone();
+        let notify = self.on_notify.clone();
+
+        self.rt.spawn(async move {
+            let res: Result<String, String> = match action {
+                UndoAction::Moved { items } => {
+                    let mut restored = 0usize;
+                    let mut first_err = None;
+                    for (src_remote, src_path, dst_remote, dst_path, is_dir) in items.into_iter().rev() {
+                        match backend
+                            .move_item(&dst_remote, &dst_path, &src_remote, &src_path, is_dir)
+                            .await
+                        {
+                            Ok(()) => restored += 1,
+                            Err(err) => {
+                                if first_err.is_none() {
+                                    first_err = Some(err.to_string());
+                                }
+                            }
+                        }
+                    }
+                    if let Some(err) = first_err {
+                        Err(format!("Undo move failed: {}", err))
+                    } else {
+                        Ok(format!("Undid move of {} item(s)", restored))
+                    }
+                }
+                UndoAction::Copied { items } => {
+                    let mut removed = 0usize;
+                    let mut first_err = None;
+                    for (dst_remote, dst_path, is_dir) in items.into_iter().rev() {
+                        match backend.delete(&dst_remote, &dst_path, is_dir).await {
+                            Ok(()) => removed += 1,
+                            Err(err) => {
+                                if first_err.is_none() {
+                                    first_err = Some(err.to_string());
+                                }
+                            }
+                        }
+                    }
+                    if let Some(err) = first_err {
+                        Err(format!("Undo copy failed: {}", err))
+                    } else {
+                        Ok(format!("Undid copy ({} item(s) removed)", removed))
+                    }
+                }
+                UndoAction::Renamed {
+                    remote,
+                    old_path,
+                    new_path,
+                    is_dir,
+                } => match backend.rename(&remote, &new_path, &old_path, is_dir).await {
+                    Ok(()) => {
+                        let restored_name = old_path.rsplit('/').next().unwrap_or(&old_path);
+                        Ok(format!("Undid rename -> {}", restored_name))
+                    }
+                    Err(err) => Err(format!("Undo rename failed: {}", err)),
+                },
+                UndoAction::CreatedFolder { remote, path } => {
+                    match backend.delete(&remote, &path, true).await {
+                        Ok(()) => Ok(format!("Undid new folder {}", path)),
+                        Err(err) => Err(format!("Undo new folder failed: {}", err)),
+                    }
+                }
+            };
+
+            match res {
+                Ok(msg) => Self::emit_from(&tx, &notify, AppMessage::Status(msg)),
+                Err(err) => Self::emit_from(&tx, &notify, AppMessage::Error(err)),
+            }
+            Self::emit_from(&tx, &notify, AppMessage::RefreshDirectory);
+        });
+    }
+
     pub fn paste_clipboard_here(&mut self) {
         let Some(cb) = self.clipboard.clone() else {
             return;
         };
-        let op = if cb.mode == ClipboardMode::Copy {
-            "copy"
-        } else {
-            "move"
-        };
+        let is_cut = cb.mode == ClipboardMode::Cut;
+        let op = if is_cut { "move" } else { "copy" };
         let dst_remote = self.current_remote.clone();
         let dst_dir = self.current_path.clone();
         let backend = Arc::clone(&self.backend);
         let tx = self.tx.clone();
         let notify = self.on_notify.clone();
-        if cb.mode == ClipboardMode::Cut {
+        if is_cut {
             self.clipboard = None;
         }
 
         self.rt.spawn(async move {
             let mut started = 0usize;
             let mut first_err = None;
+            let mut moved_undo: Vec<(String, String, String, String, bool)> = Vec::new();
+            let mut copied_undo: Vec<(String, String, bool)> = Vec::new();
             for item in cb.items {
-                let dst_path = join_path(&dst_dir, &item.entry.name);
+                let mut dst_path = join_path(&dst_dir, &item.entry.name);
                 if item.remote == dst_remote && item.entry.path == dst_path {
-                    continue;
+                    if is_cut {
+                        continue;
+                    }
+                    // Copying into the same folder creates a "Copy of <name>" just like File Explorer.
+                    let copy_name = match item.entry.name.rsplit_once('.') {
+                        Some((stem, ext)) if !item.entry.is_dir && !stem.is_empty() => {
+                            format!("{} - Copy.{}", stem, ext)
+                        }
+                        _ => format!("{} - Copy", item.entry.name),
+                    };
+                    dst_path = join_path(&dst_dir, &copy_name);
                 }
                 match backend
                     .start_transfer(
@@ -943,13 +1237,39 @@ impl DesktopAppState {
                     )
                     .await
                 {
-                    Ok(_) => started += 1,
+                    Ok(_) => {
+                        started += 1;
+                        if is_cut {
+                            moved_undo.push((
+                                item.remote.clone(),
+                                item.entry.path.clone(),
+                                dst_remote.clone(),
+                                dst_path,
+                                item.entry.is_dir,
+                            ));
+                        } else {
+                            copied_undo.push((dst_remote.clone(), dst_path, item.entry.is_dir));
+                        }
+                    }
                     Err(err) => {
                         if first_err.is_none() {
                             first_err = Some(err.to_string());
                         }
                     }
                 }
+            }
+            if !moved_undo.is_empty() {
+                Self::emit_from(
+                    &tx,
+                    &notify,
+                    AppMessage::PushUndo(UndoAction::Moved { items: moved_undo }),
+                );
+            } else if !copied_undo.is_empty() {
+                Self::emit_from(
+                    &tx,
+                    &notify,
+                    AppMessage::PushUndo(UndoAction::Copied { items: copied_undo }),
+                );
             }
             if let Some(err) = first_err {
                 Self::emit_from(&tx, &notify, AppMessage::Error(err));
@@ -983,6 +1303,14 @@ impl DesktopAppState {
         self.rt.spawn(async move {
             match backend.mkdir(&remote, &full_path).await {
                 Ok(()) => {
+                    Self::emit_from(
+                        &tx,
+                        &notify,
+                        AppMessage::PushUndo(UndoAction::CreatedFolder {
+                            remote,
+                            path: full_path,
+                        }),
+                    );
                     Self::emit_from(
                         &tx,
                         &notify,
@@ -1070,7 +1398,11 @@ impl DesktopAppState {
             return;
         }
         let remote = self.current_remote.clone();
+        let old_path = entry.path.clone();
         let new_path = join_path(&parent_path(&entry.path), trimmed);
+        if new_path == old_path {
+            return;
+        }
         let label = trimmed.to_string();
         let backend = Arc::clone(&self.backend);
         let tx = self.tx.clone();
@@ -1078,14 +1410,24 @@ impl DesktopAppState {
 
         self.rt.spawn(async move {
             match backend
-                .rename(&remote, &entry.path, &new_path, entry.is_dir)
+                .rename(&remote, &old_path, &new_path, entry.is_dir)
                 .await
             {
                 Ok(()) => {
                     Self::emit_from(
                         &tx,
                         &notify,
-                        AppMessage::Status(format!("Renamed to {}", label)),
+                        AppMessage::PushUndo(UndoAction::Renamed {
+                            remote,
+                            old_path,
+                            new_path,
+                            is_dir: entry.is_dir,
+                        }),
+                    );
+                    Self::emit_from(
+                        &tx,
+                        &notify,
+                        AppMessage::Status(format!("Renamed to {} (Ctrl+Z to undo)", label)),
                     );
                     Self::emit_from(&tx, &notify, AppMessage::RefreshDirectory);
                 }
@@ -1099,6 +1441,7 @@ impl DesktopAppState {
             return;
         }
         self.selected_paths.clear();
+        self.selection_anchor = None;
         let remote = self.current_remote.clone();
         let backend = Arc::clone(&self.backend);
         let tx = self.tx.clone();
@@ -1169,7 +1512,7 @@ impl DesktopAppState {
                             let _ = backend.mkdir(&dst_remote, &target).await;
                         } else {
                             match backend
-                                .upload_local(&p.to_string_lossy(), &dst_remote, &target)
+                                .upload_local_tracked(&p.to_string_lossy(), &dst_remote, &target)
                                 .await
                             {
                                 Ok(()) => uploaded += 1,
@@ -1184,7 +1527,7 @@ impl DesktopAppState {
                 } else {
                     let target = join_path(&dst_dir, root_name);
                     match backend
-                        .upload_local(&root_path.to_string_lossy(), &dst_remote, &target)
+                        .upload_local_tracked(&root_path.to_string_lossy(), &dst_remote, &target)
                         .await
                     {
                         Ok(()) => uploaded += 1,
@@ -1195,6 +1538,9 @@ impl DesktopAppState {
                         }
                     }
                 }
+            }
+            if let Ok(jobs) = backend.list_transfers().await {
+                Self::emit_from(&tx, &notify, AppMessage::TransfersLoaded(jobs));
             }
             if let Some(err) = first_err {
                 Self::emit_from(
@@ -1244,6 +1590,7 @@ impl DesktopAppState {
         let backend = Arc::clone(&self.backend);
         let tx = self.tx.clone();
         let notify = self.on_notify.clone();
+        let op = if dst_remote != "local" { "upload" } else { "copy" };
 
         self.rt.spawn(async move {
             let mut started = 0usize;
@@ -1255,7 +1602,7 @@ impl DesktopAppState {
                 }
                 match backend
                     .start_transfer(
-                        "copy",
+                        op,
                         "local",
                         &entry.path,
                         &dst_remote,
@@ -1299,10 +1646,13 @@ impl DesktopAppState {
         self.status_message = Some(format!("Downloading {}…", entry.name));
 
         self.rt.spawn(async move {
-            match backend
-                .download_local(&remote, &entry.path, &dest_path.to_string_lossy())
-                .await
-            {
+            let res = backend
+                .download_local_tracked(&remote, &entry.path, &dest_path.to_string_lossy())
+                .await;
+            if let Ok(jobs) = backend.list_transfers().await {
+                Self::emit_from(&tx, &notify, AppMessage::TransfersLoaded(jobs));
+            }
+            match res {
                 Ok(bytes) => Self::emit_from(
                     &tx,
                     &notify,

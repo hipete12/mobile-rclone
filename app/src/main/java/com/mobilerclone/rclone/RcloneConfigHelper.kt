@@ -211,6 +211,23 @@ object RcloneConfigHelper {
         return String.format(java.util.Locale.US, "%.1f %s", value, units[exp])
     }
 
+    fun formatSpeed(bytesPerSec: Double): String {
+        if (!bytesPerSec.isFinite() || bytesPerSec <= 0.0) return ""
+        return "${formatBytes(bytesPerSec.toLong())}/s"
+    }
+
+    fun formatDuration(seconds: Long): String {
+        if (seconds <= 0L) return "<1s"
+        val h = seconds / 3600
+        val m = (seconds % 3600) / 60
+        val s = seconds % 60
+        return when {
+            h > 0 -> "${h}h ${m}m"
+            m > 0 -> "${m}m ${s}s"
+            else -> "${s}s"
+        }
+    }
+
     /**
      * Encodes/decodes Android DocumentsProvider document IDs cleanly as "remote::relPath".
      */

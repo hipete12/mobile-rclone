@@ -298,7 +298,7 @@ async fn live_ffi_bridge_full_end_to_end_suite() {
         .await
         .expect("close_handle");
 
-    // 10. Background Transfer Queue
+    // 10. Background Transfer Queue + Tracked Upload/Download with Live Progress & Speed
     let job = backend
         .start_transfer("copy", "local_crypt", "notes/hello.txt", "local", "queued_copy.txt", false)
         .await
@@ -307,12 +307,44 @@ async fn live_ffi_bridge_full_end_to_end_suite() {
     for _ in 0..50 {
         let cur = backend.get_transfer(&job.id).await.expect("get_transfer");
         final_status = cur.status.clone();
-        if matches!(final_status.as_str(), "completed" | "failed" | "canceled") {
+        if matches!(final_status.as_str(), "completed" | "failed" | "canceled" | "cancelled") {
             break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
     assert_eq!(final_status, "completed");
+
+    // Verify tracked upload & download register as "upload" / "download" jobs with speed > 0!
+    let track_src = tmp_data.path().join("tracked_upload_payload.bin");
+    std::fs::write(&track_src, vec![0xABu8; 256 * 1024]).unwrap();
+    backend
+        .upload_local_tracked(&track_src.to_string_lossy(), "local_crypt", "tracked_up.bin")
+        .await
+        .expect("upload_local_tracked");
+    let track_dst = tmp_data.path().join("tracked_download_payload.bin");
+    let dl_bytes = backend
+        .download_local_tracked("local_crypt", "tracked_up.bin", &track_dst.to_string_lossy())
+        .await
+        .expect("download_local_tracked");
+    assert_eq!(dl_bytes, 256 * 1024);
+
+    let all_jobs = backend.list_transfers().await.expect("list_transfers");
+    let up_job = all_jobs
+        .iter()
+        .find(|j| j.operation == "upload" && j.dst_path == "tracked_up.bin")
+        .expect("tracked upload must appear in list_transfers");
+    assert_eq!(up_job.status, "completed");
+    assert_eq!(up_job.transferred_bytes, 256 * 1024);
+    assert!(up_job.speed_bytes_per_sec > 0.0, "upload speed must be > 0");
+
+    let dl_job = all_jobs
+        .iter()
+        .find(|j| j.operation == "download" && j.src_path == "tracked_up.bin")
+        .expect("tracked download must appear in list_transfers");
+    assert_eq!(dl_job.status, "completed");
+    assert_eq!(dl_job.transferred_bytes, 256 * 1024);
+    assert!(dl_job.speed_bytes_per_sec > 0.0, "download speed must be > 0");
+
     backend
         .clear_finished_transfers()
         .await

@@ -34,6 +34,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.mobilerclone.rclone.RcloneConfigHelper
 import kotlinx.coroutines.delay
+import kotlin.math.roundToInt
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -41,11 +42,12 @@ fun TransfersScreen(
     state: MainUiState,
     controller: MainController
 ) {
-    // Poll transfer queue every 1.5s while any transfer is active.
+    // Poll transfer queue every 750ms while any transfer is active for smooth progress & speed updates.
     val hasActive = state.transfers.any { it.status == "running" || it.status == "pending" }
     LaunchedEffect(hasActive) {
+        controller.refreshTransfers()
         while (hasActive) {
-            delay(1500)
+            delay(750)
             controller.refreshTransfers()
         }
     }
@@ -75,7 +77,7 @@ fun TransfersScreen(
                 contentAlignment = Alignment.Center
             ) {
                 Text(
-                    "No transfers yet. Copy or move files between remotes to track progress here.",
+                    "No transfers yet. Upload, download, copy, or move files to track live progress and speed here.",
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.padding(24.dp)
                 )
@@ -116,18 +118,52 @@ fun TransfersScreen(
                                 text = "To: ${job.dstRemote}:${job.dstPath}",
                                 style = MaterialTheme.typography.bodySmall
                             )
-                            if (job.totalBytes > 0) {
+
+                            val speedText = RcloneConfigHelper.formatSpeed(job.speedBytesPerSec)
+                            val frac = job.progressFraction
+                            val etaText = job.etaSeconds?.let { "~${RcloneConfigHelper.formatDuration(it)} left" }
+                            val metricsParts = buildList {
+                                if (job.totalBytes > 0L) {
+                                    add("${RcloneConfigHelper.formatBytes(job.transferredBytes)} / ${RcloneConfigHelper.formatBytes(job.totalBytes)}")
+                                    if (frac != null) {
+                                        add("${(frac * 100f).roundToInt()}%")
+                                    }
+                                } else if (job.transferredBytes > 0L) {
+                                    add(RcloneConfigHelper.formatBytes(job.transferredBytes))
+                                }
+                                if (speedText.isNotEmpty()) {
+                                    add(if (job.status == "completed") "Avg $speedText" else speedText)
+                                }
+                                if (etaText != null) {
+                                    add(etaText)
+                                }
+                            }
+
+                            if (metricsParts.isNotEmpty()) {
                                 Spacer(Modifier.height(6.dp))
                                 Text(
-                                    text = "${RcloneConfigHelper.formatBytes(job.transferredBytes)} / ${RcloneConfigHelper.formatBytes(job.totalBytes)}",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    text = metricsParts.joinToString(" • "),
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = if (job.status == "running") {
+                                        MaterialTheme.colorScheme.primary
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                    }
                                 )
                             }
-                            if (job.status == "running") {
+
+                            if (job.status == "running" || job.status == "pending") {
                                 Spacer(Modifier.height(6.dp))
-                                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                                if (frac != null && job.status == "running") {
+                                    LinearProgressIndicator(
+                                        progress = { frac },
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+                                } else {
+                                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                                }
                             }
+
                             if (job.error.isNotBlank()) {
                                 Spacer(Modifier.height(4.dp))
                                 Text(

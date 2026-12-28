@@ -246,6 +246,8 @@ pub struct TransferJob {
     #[serde(default)]
     pub transferred_bytes: i64,
     #[serde(default)]
+    pub speed_bytes_per_sec: f64,
+    #[serde(default)]
     pub started_at_millis: i64,
     #[serde(default)]
     pub finished_at_millis: i64,

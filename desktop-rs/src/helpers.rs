@@ -288,6 +288,29 @@ pub fn format_bytes(bytes: i64) -> String {
     format!("{:.1} {}", value, UNITS[idx])
 }
 
+pub fn format_speed(bytes_per_sec: f64) -> String {
+    if !bytes_per_sec.is_finite() || bytes_per_sec <= 0.0 {
+        return String::new();
+    }
+    format!("{}/s", format_bytes(bytes_per_sec as i64))
+}
+
+pub fn format_duration(seconds: u64) -> String {
+    if seconds == 0 {
+        return "<1s".to_string();
+    }
+    let h = seconds / 3600;
+    let m = (seconds % 3600) / 60;
+    let s = seconds % 60;
+    if h > 0 {
+        format!("{}h {}m", h, m)
+    } else if m > 0 {
+        format!("{}m {}s", m, s)
+    } else {
+        format!("{}s", s)
+    }
+}
+
 /// Computes masonry column assignments (shortest-column-first) for a list of tile heights.
 /// Pure helper so both the Grid Viewer and unit tests verify balanced masonry layout.
 pub fn assign_masonry_columns(item_heights: &[f32], columns: usize, spacing: f32) -> Vec<Vec<usize>> {

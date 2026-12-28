@@ -136,12 +136,16 @@ impl DesktopApp {
             self.state.toggle_grid_full_screen();
         }
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-            if self.state.editor_doc.is_some() {
+            if self.state.dragging_entries.is_some() {
+                self.state.dragging_entries = None;
+            } else if self.state.editor_doc.is_some() {
                 self.state.close_editor();
             } else if self.state.is_grid_full_screen {
                 self.state.set_grid_full_screen(false);
             } else if !self.state.selected_paths.is_empty() {
                 self.state.clear_selection();
+            } else if self.state.clipboard.is_some() {
+                self.state.clear_clipboard();
             }
         }
     }
@@ -360,12 +364,20 @@ impl eframe::App for DesktopApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(want_fs));
         }
 
-        // Poll active transfers every 1.5s when viewing Transfers tab
-        if self.state.active_tab == AppTab::Transfers
-            && self.last_transfer_poll.elapsed() >= Duration::from_millis(1500)
+        // Poll active transfers every 750ms when viewing Transfers tab or while any transfer is running
+        let has_active_transfers = self
+            .state
+            .transfers
+            .iter()
+            .any(|t| t.status == "running" || t.status == "pending");
+        if (self.state.active_tab == AppTab::Transfers || has_active_transfers)
+            && self.last_transfer_poll.elapsed() >= Duration::from_millis(750)
         {
             self.last_transfer_poll = Instant::now();
             self.state.refresh_transfers();
+            if has_active_transfers {
+                ctx.request_repaint_after(Duration::from_millis(750));
+            }
         }
 
         if self.state.is_initializing {

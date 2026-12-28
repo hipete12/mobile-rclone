@@ -41,7 +41,11 @@ interface RcloneBackend {
     suspend fun copy(srcRemote: String, srcPath: String, dstRemote: String, dstPath: String, isDir: Boolean)
     suspend fun move(srcRemote: String, srcPath: String, dstRemote: String, dstPath: String, isDir: Boolean)
     suspend fun downloadLocal(remote: String, path: String, destLocalPath: String): Long
+    suspend fun downloadLocalTracked(remote: String, path: String, destLocalPath: String): Long =
+        downloadLocal(remote, path, destLocalPath)
     suspend fun uploadLocal(localPath: String, remote: String, path: String)
+    suspend fun uploadLocalTracked(localPath: String, remote: String, path: String) =
+        uploadLocal(localPath, remote, path)
 
     suspend fun registerStream(remote: String, path: String): StreamRegistration
     suspend fun revokeStream(token: String)

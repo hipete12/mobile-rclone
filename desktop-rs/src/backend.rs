@@ -119,7 +119,23 @@ pub trait RcloneBackend: Send + Sync {
         path: &str,
         dest_local_path: &str,
     ) -> BackendResult<i64>;
+    async fn download_local_tracked(
+        &self,
+        remote: &str,
+        path: &str,
+        dest_local_path: &str,
+    ) -> BackendResult<i64> {
+        self.download_local(remote, path, dest_local_path).await
+    }
     async fn upload_local(&self, local_path: &str, remote: &str, path: &str) -> BackendResult<()>;
+    async fn upload_local_tracked(
+        &self,
+        local_path: &str,
+        remote: &str,
+        path: &str,
+    ) -> BackendResult<()> {
+        self.upload_local(local_path, remote, path).await
+    }
 
     async fn register_stream(&self, remote: &str, path: &str) -> BackendResult<StreamRegistration>;
     async fn revoke_stream(&self, token: &str) -> BackendResult<()>;
@@ -627,6 +643,26 @@ impl RcloneBackend for FfiRcloneBackend {
         Ok(val.get("bytes").and_then(Value::as_i64).unwrap_or(0))
     }
 
+    async fn download_local_tracked(
+        &self,
+        remote: &str,
+        path: &str,
+        dest_local_path: &str,
+    ) -> BackendResult<i64> {
+        let val = self
+            .call_raw(
+                "download_local",
+                json!({
+                    "remote": remote,
+                    "path": path,
+                    "dest_local_path": dest_local_path,
+                    "track_transfer": true
+                }),
+            )
+            .await?;
+        Ok(val.get("bytes").and_then(Value::as_i64).unwrap_or(0))
+    }
+
     async fn upload_local(&self, local_path: &str, remote: &str, path: &str) -> BackendResult<()> {
         self.call_raw(
             "upload_local",
@@ -634,6 +670,25 @@ impl RcloneBackend for FfiRcloneBackend {
                 "local_path": local_path,
                 "remote": remote,
                 "path": path
+            }),
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn upload_local_tracked(
+        &self,
+        local_path: &str,
+        remote: &str,
+        path: &str,
+    ) -> BackendResult<()> {
+        self.call_raw(
+            "upload_local",
+            json!({
+                "local_path": local_path,
+                "remote": remote,
+                "path": path,
+                "track_transfer": true
             }),
         )
         .await?;

@@ -143,10 +143,25 @@ data class TransferJob(
     val status: String,
     @SerialName("total_bytes") val totalBytes: Long = 0,
     @SerialName("transferred_bytes") val transferredBytes: Long = 0,
+    @SerialName("speed_bytes_per_sec") val speedBytesPerSec: Double = 0.0,
     @SerialName("started_at_millis") val startedAtMillis: Long = 0,
     @SerialName("finished_at_millis") val finishedAtMillis: Long = 0,
     val error: String = ""
-)
+) {
+    val progressFraction: Float?
+        get() = if (totalBytes > 0L) {
+            (transferredBytes.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f)
+        } else {
+            null
+        }
+
+    val etaSeconds: Long?
+        get() = if (status == "running" && totalBytes > transferredBytes && speedBytesPerSec > 1.0) {
+            ((totalBytes - transferredBytes) / speedBytesPerSec).toLong().coerceAtLeast(1L)
+        } else {
+            null
+        }
+}
 
 @Serializable
 data class GeneratedSecret(

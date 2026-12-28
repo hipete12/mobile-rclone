@@ -469,11 +469,12 @@ func (d *Dispatcher) dispatchInner(method string, payload []byte) (any, error) {
 			Remote        string `json:"remote"`
 			Path          string `json:"path"`
 			DestLocalPath string `json:"dest_local_path"`
+			TrackTransfer bool   `json:"track_transfer"`
 		}
 		if err := unmarshalPayload(payload, &req); err != nil {
 			return nil, err
 		}
-		n, err := eng.DownloadToLocalFile(ctx, req.Remote, req.Path, req.DestLocalPath)
+		n, err := eng.DownloadToLocalFileTracked(ctx, req.Remote, req.Path, req.DestLocalPath, req.TrackTransfer)
 		if err != nil {
 			return nil, err
 		}
@@ -481,14 +482,15 @@ func (d *Dispatcher) dispatchInner(method string, payload []byte) (any, error) {
 
 	case "upload_local":
 		var req struct {
-			LocalPath string `json:"local_path"`
-			Remote    string `json:"remote"`
-			Path      string `json:"path"`
+			LocalPath     string `json:"local_path"`
+			Remote        string `json:"remote"`
+			Path          string `json:"path"`
+			TrackTransfer bool   `json:"track_transfer"`
 		}
 		if err := unmarshalPayload(payload, &req); err != nil {
 			return nil, err
 		}
-		return map[string]any{"uploaded": true}, eng.UploadFromLocalFile(ctx, req.LocalPath, req.Remote, req.Path)
+		return map[string]any{"uploaded": true}, eng.UploadFromLocalFileTracked(ctx, req.LocalPath, req.Remote, req.Path, req.TrackTransfer)
 
 	case "register_stream":
 		var req struct {

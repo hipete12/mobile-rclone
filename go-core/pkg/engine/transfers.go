@@ -4,10 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"sort"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/rclone/rclone/fs/accounting"
 )
 
 type TransferStatus string
@@ -20,30 +23,99 @@ const (
 	TransferCancelled TransferStatus = "cancelled"
 )
 
-// TransferJob represents a background copy or move operation between remotes.
+// TransferJob represents a background or tracked upload, download, copy, or move operation.
 type TransferJob struct {
-	ID            string         `json:"id"`
-	Operation     string         `json:"operation"` // "copy" or "move"
-	SrcRemote     string         `json:"src_remote"`
-	SrcPath       string         `json:"src_path"`
-	DstRemote     string         `json:"dst_remote"`
-	DstPath       string         `json:"dst_path"`
-	IsDir         bool           `json:"is_dir"`
-	Status        TransferStatus `json:"status"`
-	TotalBytes    int64          `json:"total_bytes"`
-	Transferred   int64          `json:"transferred_bytes"`
-	StartedAt     int64          `json:"started_at_millis"`
-	FinishedAt    int64          `json:"finished_at_millis,omitempty"`
-	Error         string         `json:"error,omitempty"`
+	ID               string         `json:"id"`
+	Operation        string         `json:"operation"` // "copy", "move", "upload", or "download"
+	SrcRemote        string         `json:"src_remote"`
+	SrcPath          string         `json:"src_path"`
+	DstRemote        string         `json:"dst_remote"`
+	DstPath          string         `json:"dst_path"`
+	IsDir            bool           `json:"is_dir"`
+	Status           TransferStatus `json:"status"`
+	TotalBytes       int64          `json:"total_bytes"`
+	Transferred      int64          `json:"transferred_bytes"`
+	SpeedBytesPerSec float64        `json:"speed_bytes_per_sec"`
+	StartedAt        int64          `json:"started_at_millis"`
+	FinishedAt       int64          `json:"finished_at_millis,omitempty"`
+	Error            string         `json:"error,omitempty"`
 }
 
 type managedJob struct {
-	job    TransferJob
-	cancel context.CancelFunc
-	done   chan struct{}
+	job             TransferJob
+	cancel          context.CancelFunc
+	done            chan struct{}
+	startedTime     time.Time
+	lastSampleTime  time.Time
+	lastSampleBytes int64
 }
 
-// TransferManager runs asynchronous cross-remote transfers with status tracking and cancellation.
+func (mj *managedJob) updateProgressLocked(transferred, total int64, rcloneSpeed float64) {
+	now := time.Now()
+	if total > 0 && total > mj.job.TotalBytes {
+		mj.job.TotalBytes = total
+	}
+	if transferred > mj.job.Transferred {
+		mj.job.Transferred = transferred
+	}
+
+	if rcloneSpeed > 0 {
+		mj.job.SpeedBytesPerSec = rcloneSpeed
+		mj.lastSampleTime = now
+		mj.lastSampleBytes = mj.job.Transferred
+		return
+	}
+
+	dt := now.Sub(mj.lastSampleTime).Seconds()
+	if dt >= 0.2 {
+		deltaBytes := mj.job.Transferred - mj.lastSampleBytes
+		instSpeed := float64(deltaBytes) / dt
+		if instSpeed < 0 {
+			instSpeed = 0
+		}
+		if mj.job.SpeedBytesPerSec <= 0 {
+			mj.job.SpeedBytesPerSec = instSpeed
+		} else {
+			// Smooth EWMA throughput to prevent jittery UI spikes.
+			mj.job.SpeedBytesPerSec = 0.4*instSpeed + 0.6*mj.job.SpeedBytesPerSec
+		}
+		mj.lastSampleTime = now
+		mj.lastSampleBytes = mj.job.Transferred
+	} else if mj.job.SpeedBytesPerSec <= 0 && mj.job.Transferred > 0 {
+		elapsed := now.Sub(mj.startedTime).Seconds()
+		if elapsed > 0.001 {
+			mj.job.SpeedBytesPerSec = float64(mj.job.Transferred) / elapsed
+		}
+	}
+}
+
+func (mj *managedJob) finishLocked(err error, ctxErr error) {
+	now := time.Now()
+	mj.job.FinishedAt = now.UnixMilli()
+	if err != nil {
+		if errors.Is(err, context.Canceled) || ctxErr == context.Canceled {
+			mj.job.Status = TransferCancelled
+			mj.job.Error = "cancelled"
+		} else {
+			mj.job.Status = TransferFailed
+			mj.job.Error = err.Error()
+		}
+		mj.job.SpeedBytesPerSec = 0
+		return
+	}
+	mj.job.Status = TransferCompleted
+	if mj.job.TotalBytes > 0 && mj.job.Transferred < mj.job.TotalBytes {
+		mj.job.Transferred = mj.job.TotalBytes
+	}
+	if mj.job.Transferred > 0 && mj.job.SpeedBytesPerSec <= 0 {
+		elapsed := now.Sub(mj.startedTime).Seconds()
+		if elapsed > 0.0005 {
+			mj.job.SpeedBytesPerSec = float64(mj.job.Transferred) / elapsed
+		}
+	}
+}
+
+// TransferManager runs asynchronous cross-remote transfers and tracks live upload/download progress.
 type TransferManager struct {
 	engine *Engine
 	seq    atomic.Int64
@@ -59,21 +131,17 @@ func NewTransferManager(eng *Engine) *TransferManager {
 	}
 }
 
-// StartTransfer schedules a background copy or move between any two remotes.
-func (e *Engine) StartTransfer(op, srcRemote, srcPath, dstRemote, dstPath string, isDir bool) (*TransferJob, error) {
-	if op != "copy" && op != "move" {
-		return nil, fmt.Errorf("engine: unsupported transfer op %q (expected copy or move)", op)
-	}
-	id := fmt.Sprintf("tx-%d-%d", time.Now().UnixMilli(), e.transfers.seq.Add(1))
-	ctx, cancel := context.WithCancel(context.Background())
-
-	var totalBytes int64
-	if !isDir {
-		if st, err := e.Stat(ctx, srcRemote, srcPath); err == nil && st != nil {
-			totalBytes = st.Size
-		}
-	}
-
+// registerTrackedJob registers a live tracked job (for synchronous upload/download calls that want
+// real-time progress, speed, and cancellation inside the Transfers queue).
+func (tm *TransferManager) registerTrackedJob(
+	parentCtx context.Context,
+	op, srcRemote, srcPath, dstRemote, dstPath string,
+	totalBytes int64,
+	isDir bool,
+) (context.Context, *managedJob) {
+	id := fmt.Sprintf("tx-%d-%d", time.Now().UnixMilli(), tm.seq.Add(1))
+	ctx, cancel := context.WithCancel(parentCtx)
+	now := time.Now()
 	mj := &managedJob{
 		job: TransferJob{
 			ID:         id,
@@ -85,47 +153,165 @@ func (e *Engine) StartTransfer(op, srcRemote, srcPath, dstRemote, dstPath string
 			IsDir:      isDir,
 			Status:     TransferRunning,
 			TotalBytes: totalBytes,
-			StartedAt:  time.Now().UnixMilli(),
+			StartedAt:  now.UnixMilli(),
 		},
-		cancel: cancel,
-		done:   make(chan struct{}),
+		cancel:         cancel,
+		done:           make(chan struct{}),
+		startedTime:    now,
+		lastSampleTime: now,
+	}
+	tm.mu.Lock()
+	tm.jobs[id] = mj
+	tm.mu.Unlock()
+	return ctx, mj
+}
+
+func (tm *TransferManager) updateJobProgress(mj *managedJob, transferred, total int64, rcloneSpeed float64) {
+	tm.mu.Lock()
+	mj.updateProgressLocked(transferred, total, rcloneSpeed)
+	tm.mu.Unlock()
+}
+
+func (tm *TransferManager) finishTrackedJob(mj *managedJob, err error, ctxErr error) {
+	tm.mu.Lock()
+	mj.finishLocked(err, ctxErr)
+	tm.mu.Unlock()
+	close(mj.done)
+}
+
+// progressReader wraps an io.Reader to report live bytes transferred and speed to TransferManager.
+type progressReader struct {
+	r            io.Reader
+	tm           *TransferManager
+	mj           *managedJob
+	totalBytes   int64
+	readBytes    int64
+	lastReportAt time.Time
+}
+
+func newProgressReader(r io.Reader, tm *TransferManager, mj *managedJob, totalBytes int64) *progressReader {
+	return &progressReader{
+		r:            r,
+		tm:           tm,
+		mj:           mj,
+		totalBytes:   totalBytes,
+		lastReportAt: time.Now(),
+	}
+}
+
+func (p *progressReader) Read(buf []byte) (int, error) {
+	n, err := p.r.Read(buf)
+	if n > 0 {
+		p.readBytes += int64(n)
+		now := time.Now()
+		if now.Sub(p.lastReportAt) >= 120*time.Millisecond || err == io.EOF {
+			p.tm.updateJobProgress(p.mj, p.readBytes, p.totalBytes, 0)
+			p.lastReportAt = now
+		}
+	}
+	if err == io.EOF {
+		p.tm.updateJobProgress(p.mj, p.readBytes, p.totalBytes, 0)
+	}
+	return n, err
+}
+
+func (p *progressReader) Close() error {
+	if c, ok := p.r.(io.Closer); ok {
+		return c.Close()
+	}
+	return nil
+}
+
+// StartTransfer schedules a background copy, move, upload, or download between any two remotes
+// with live byte progress and transfer speed reported via rclone's per-job accounting group.
+func (e *Engine) StartTransfer(op, srcRemote, srcPath, dstRemote, dstPath string, isDir bool) (*TransferJob, error) {
+	if op != "copy" && op != "move" && op != "upload" && op != "download" {
+		return nil, fmt.Errorf("engine: unsupported transfer op %q (expected copy, move, upload, or download)", op)
+	}
+	var totalBytes int64
+	if !isDir {
+		if st, err := e.Stat(context.Background(), srcRemote, srcPath); err == nil && st != nil {
+			totalBytes = st.Size
+		}
 	}
 
-	e.transfers.mu.Lock()
-	e.transfers.jobs[id] = mj
-	e.transfers.mu.Unlock()
+	ctx, mj := e.transfers.registerTrackedJob(
+		context.Background(),
+		op,
+		srcRemote,
+		srcPath,
+		dstRemote,
+		dstPath,
+		totalBytes,
+		isDir,
+	)
 
 	go func() {
-		defer close(mj.done)
-		defer cancel()
+		defer mj.cancel()
+
+		jobCtx := accounting.WithStatsGroup(ctx, mj.job.ID)
+		stats := accounting.StatsGroup(jobCtx, mj.job.ID)
+		stats.ResetCounters()
+
+		stopPoll := make(chan struct{})
+		pollDone := make(chan struct{})
+		go func() {
+			defer close(pollDone)
+			ticker := time.NewTicker(200 * time.Millisecond)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-ticker.C:
+					transferred := stats.GetBytes()
+					var rcloneTotal int64
+					var rcloneSpeed float64
+					if rs, err := stats.RemoteStats(); err == nil {
+						if tb, ok := rs["totalBytes"].(int64); ok && tb > 0 {
+							rcloneTotal = tb
+						}
+						if sp, ok := rs["speed"].(float64); ok && sp > 0 {
+							rcloneSpeed = sp
+						}
+					}
+					e.transfers.updateJobProgress(mj, transferred, rcloneTotal, rcloneSpeed)
+				case <-stopPoll:
+					return
+				}
+			}
+		}()
 
 		var err error
-		if op == "copy" {
-			err = e.Copy(ctx, srcRemote, srcPath, dstRemote, dstPath, isDir)
+		if op == "move" {
+			err = e.Move(jobCtx, srcRemote, srcPath, dstRemote, dstPath, isDir)
 		} else {
-			err = e.Move(ctx, srcRemote, srcPath, dstRemote, dstPath, isDir)
+			// "copy", "upload", and "download" perform a copy operation across remotes.
+			err = e.Copy(jobCtx, srcRemote, srcPath, dstRemote, dstPath, isDir)
 		}
 
-		e.transfers.mu.Lock()
-		defer e.transfers.mu.Unlock()
-		mj.job.FinishedAt = time.Now().UnixMilli()
-		if err != nil {
-			if errors.Is(err, context.Canceled) || ctx.Err() == context.Canceled {
-				mj.job.Status = TransferCancelled
-				mj.job.Error = "cancelled"
-			} else {
-				mj.job.Status = TransferFailed
-				mj.job.Error = err.Error()
+		close(stopPoll)
+		<-pollDone
+
+		// Capture final accounted byte count before finishing.
+		finalBytes := stats.GetBytes()
+		var finalTotal int64
+		var finalSpeed float64
+		if rs, rErr := stats.RemoteStats(); rErr == nil {
+			if tb, ok := rs["totalBytes"].(int64); ok && tb > 0 {
+				finalTotal = tb
 			}
-			return
+			if sp, ok := rs["speed"].(float64); ok && sp > 0 {
+				finalSpeed = sp
+			}
 		}
-		mj.job.Status = TransferCompleted
-		if mj.job.TotalBytes > 0 {
-			mj.job.Transferred = mj.job.TotalBytes
+		if finalBytes > 0 || finalTotal > 0 {
+			e.transfers.updateJobProgress(mj, finalBytes, finalTotal, finalSpeed)
 		}
+		e.transfers.finishTrackedJob(mj, err, ctx.Err())
 	}()
 
+	e.transfers.mu.RLock()
 	cp := mj.job
+	e.transfers.mu.RUnlock()
 	return &cp, nil
 }
 

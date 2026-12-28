@@ -746,8 +746,14 @@ func (e *Engine) Move(ctx context.Context, srcRemote, srcPath, dstRemote, dstPat
 	return nil
 }
 
-// DownloadToLocalFile streams a remote file directly to a local file path (used for cache fallback / open-with).
+// DownloadToLocalFile streams a remote file directly to a local file path (untracked internal helper).
 func (e *Engine) DownloadToLocalFile(ctx context.Context, remote, relPath, destLocalPath string) (int64, error) {
+	return e.DownloadToLocalFileTracked(ctx, remote, relPath, destLocalPath, false)
+}
+
+// DownloadToLocalFileTracked streams a remote file to a local path and optionally registers a live
+// "download" job in TransferManager reporting real-time bytes, speed, and cancellation.
+func (e *Engine) DownloadToLocalFileTracked(ctx context.Context, remote, relPath, destLocalPath string, trackTransfer bool) (int64, error) {
 	obj, err := e.getObject(ctx, remote, relPath)
 	if err != nil {
 		return 0, err
@@ -755,36 +761,83 @@ func (e *Engine) DownloadToLocalFile(ctx context.Context, remote, relPath, destL
 	if err := os.MkdirAll(filepath.Dir(destLocalPath), 0o700); err != nil {
 		return 0, fmt.Errorf("engine: create dest dir: %w", err)
 	}
-	rc, err := obj.Open(ctx)
+
+	var mj *managedJob
+	workCtx := ctx
+	totalBytes := obj.Size()
+	if trackTransfer {
+		workCtx, mj = e.transfers.registerTrackedJob(
+			ctx,
+			"download",
+			remote,
+			relPath,
+			"local",
+			filepath.Base(destLocalPath),
+			totalBytes,
+			false,
+		)
+	}
+
+	finishJob := func(opErr error) {
+		if mj != nil {
+			e.transfers.finishTrackedJob(mj, opErr, workCtx.Err())
+			mj.cancel()
+		}
+	}
+
+	rc, err := obj.Open(workCtx)
 	if err != nil {
-		return 0, fmt.Errorf("engine: open %s:%s: %w", remote, relPath, err)
+		outErr := fmt.Errorf("engine: open %s:%s: %w", remote, relPath, err)
+		finishJob(outErr)
+		return 0, outErr
 	}
 	defer func() { _ = rc.Close() }()
 
 	tmpPath := destLocalPath + ".part"
 	outFile, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 	if err != nil {
-		return 0, fmt.Errorf("engine: create local file: %w", err)
+		outErr := fmt.Errorf("engine: create local file: %w", err)
+		finishJob(outErr)
+		return 0, outErr
 	}
-	n, copyErr := io.Copy(outFile, rc)
+
+	var reader io.Reader = rc
+	if mj != nil {
+		reader = newProgressReader(rc, e.transfers, mj, totalBytes)
+	}
+	n, copyErr := io.Copy(outFile, reader)
 	closeErr := outFile.Close()
 	if copyErr != nil {
 		_ = os.Remove(tmpPath)
-		return n, fmt.Errorf("engine: download %s:%s: %w", remote, relPath, copyErr)
+		outErr := fmt.Errorf("engine: download %s:%s: %w", remote, relPath, copyErr)
+		finishJob(outErr)
+		return n, outErr
 	}
 	if closeErr != nil {
 		_ = os.Remove(tmpPath)
+		finishJob(closeErr)
 		return n, closeErr
 	}
 	if err := os.Rename(tmpPath, destLocalPath); err != nil {
 		_ = os.Remove(tmpPath)
+		finishJob(err)
 		return n, err
 	}
+	if mj != nil {
+		e.transfers.updateJobProgress(mj, n, totalBytes, 0)
+	}
+	finishJob(nil)
 	return n, nil
 }
 
-// UploadFromLocalFile uploads a local file path to a remote path.
+// UploadFromLocalFile uploads a local file path to a remote path (untracked internal helper).
 func (e *Engine) UploadFromLocalFile(ctx context.Context, localPath, remote, relPath string) error {
+	return e.UploadFromLocalFileTracked(ctx, localPath, remote, relPath, false)
+}
+
+// UploadFromLocalFileTracked uploads a local file to a remote path and optionally registers a live
+// "upload" job in TransferManager reporting real-time bytes, speed, and cancellation.
+func (e *Engine) UploadFromLocalFileTracked(ctx context.Context, localPath, remote, relPath string, trackTransfer bool) error {
 	f, err := e.getFs(ctx, remote)
 	if err != nil {
 		return err
@@ -803,9 +856,40 @@ func (e *Engine) UploadFromLocalFile(ctx context.Context, localPath, remote, rel
 	if err != nil {
 		return err
 	}
-	_, err = operations.RcatSize(ctx, f, clean, in, st.Size(), st.ModTime(), nil)
+
+	var mj *managedJob
+	workCtx := ctx
+	totalBytes := st.Size()
+	if trackTransfer {
+		workCtx, mj = e.transfers.registerTrackedJob(
+			ctx,
+			"upload",
+			"local",
+			filepath.Base(clean),
+			remote,
+			clean,
+			totalBytes,
+			false,
+		)
+	}
+
+	var reader io.ReadCloser = in
+	if mj != nil {
+		reader = newProgressReader(in, e.transfers, mj, totalBytes)
+	}
+	_, err = operations.RcatSize(workCtx, f, clean, reader, totalBytes, st.ModTime(), nil)
 	if err != nil {
-		return fmt.Errorf("engine: upload %s -> %s:%s: %w", localPath, remote, clean, err)
+		outErr := fmt.Errorf("engine: upload %s -> %s:%s: %w", localPath, remote, clean, err)
+		if mj != nil {
+			e.transfers.finishTrackedJob(mj, outErr, workCtx.Err())
+			mj.cancel()
+		}
+		return outErr
+	}
+	if mj != nil {
+		e.transfers.updateJobProgress(mj, totalBytes, totalBytes, 0)
+		e.transfers.finishTrackedJob(mj, nil, nil)
+		mj.cancel()
 	}
 	return nil
 }
