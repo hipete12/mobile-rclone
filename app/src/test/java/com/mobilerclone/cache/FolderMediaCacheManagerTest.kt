@@ -8,6 +8,7 @@ import com.mobilerclone.rclone.StreamRegistration
 import com.mobilerclone.ui.FakeRcloneBackend
 import com.mobilerclone.ui.ThumbnailCacheCore
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -373,5 +374,117 @@ class FolderMediaCacheManagerTest {
         // Caps 1080p landscape (1920x1080 -> height 720) & portrait (1080x1920 -> 720x1280 -> height 1280)
         assertEquals(720, AndroidMediaCompressor.computeTargetHeight(1920, 1080, 720))
         assertEquals(1280, AndroidMediaCompressor.computeTargetHeight(1080, 1920, 720))
+    }
+
+    @Test
+    fun prioritySchedulerPreemptsForOpenFolderResumesVisitedAndCrawlsSubfolders() = runBlocking {
+        val workRoot = Files.createTempDirectory("priority_scheduler_test").toFile()
+        try {
+            val backend = MockMediaBackend()
+            val sawFirstSlow = java.util.concurrent.atomic.AtomicBoolean(false)
+            val firstStarted = kotlinx.coroutines.CompletableDeferred<Unit>()
+            val slowCompressor = object : MediaCompressionEngine {
+                override suspend fun compressImage(
+                    sourceFile: File,
+                    destFile: File,
+                    algorithm: ImageCompressionAlgorithm,
+                    qualityPercent: Int,
+                    maxDimensionPx: Int
+                ): CompressedOutput {
+                    if (sourceFile.length() == 4000L) {
+                        if (sawFirstSlow.compareAndSet(false, true)) {
+                            firstStarted.complete(Unit)
+                            kotlinx.coroutines.delay(60)
+                        } else {
+                            kotlinx.coroutines.delay(15)
+                        }
+                    }
+                    destFile.parentFile?.mkdirs()
+                    destFile.writeBytes(byteArrayOf(1, 2, 3))
+                    return CompressedOutput(destFile, 3L, algorithm.mimeType)
+                }
+
+                override suspend fun compressVideo(
+                    sourceFile: File,
+                    destFile: File,
+                    algorithm: VideoCompressionAlgorithm,
+                    qualityPercent: Int,
+                    maxWidthPx: Int
+                ): CompressedOutput {
+                    destFile.parentFile?.mkdirs()
+                    destFile.writeBytes(byteArrayOf(4, 5))
+                    return CompressedOutput(destFile, 2L, algorithm.mimeType)
+                }
+
+                override suspend fun extractVideoPoster(
+                    sourceFileOrUrl: String,
+                    isHttpUrl: Boolean,
+                    destFile: File,
+                    imageAlgorithm: ImageCompressionAlgorithm,
+                    qualityPercent: Int,
+                    maxDimensionPx: Int
+                ): CompressedOutput? = null
+            }
+
+            backend.putDir("cloud", "album_slow")
+            backend.putFile("cloud", "album_slow/slow_1.jpg", ByteArray(4000))
+            backend.putFile("cloud", "album_slow/slow_2.jpg", ByteArray(4000))
+            backend.putFile("cloud", "album_slow/slow_3.jpg", ByteArray(4000))
+            backend.putDir("cloud", "album_slow/nested")
+            backend.putFile("cloud", "album_slow/nested/deep.png", ByteArray(3000))
+            backend.putDir("cloud", "album_slow/.git")
+            backend.putFile("cloud", "album_slow/.git/ignored.png", ByteArray(2000))
+            backend.putDir("cloud", "album_slow/node_modules")
+            backend.putFile("cloud", "album_slow/node_modules/ignored.png", ByteArray(2000))
+
+            backend.putDir("cloud", "album_priority")
+            backend.putFile("cloud", "album_priority/fast_1.jpg", ByteArray(2000))
+            backend.putFile("cloud", "album_priority/fast_2.jpg", ByteArray(2000))
+
+            val manager = FolderMediaCacheManager(backend, slowCompressor, workRoot, ioDispatcher = Dispatchers.IO)
+            val completionOrder = java.util.Collections.synchronizedList(mutableListOf<String>())
+            val cfg = MediaCacheConfig(enabled = true, backgroundCrawlEnabled = true)
+            manager.backgroundScheduler.updateConfig(cfg)
+
+            val collectJob = launch(Dispatchers.Default) {
+                manager.backgroundScheduler.folderStatusUpdates.collect { (_, path, st) ->
+                    val expected = when (path) {
+                        "album_priority" -> 2
+                        "album_slow" -> 3
+                        "album_slow/nested" -> 1
+                        else -> null
+                    }
+                    if (expected != null && !st.isSyncing && st.cachedItemCount == expected && path !in completionOrder) {
+                        completionOrder += path
+                    }
+                }
+            }
+
+            try {
+                manager.backgroundScheduler.openFolder("cloud", "album_slow", backend.list("cloud", "album_slow"))
+                firstStarted.await()
+                manager.backgroundScheduler.openFolder("cloud", "album_priority", backend.list("cloud", "album_priority"))
+
+                val startMs = System.currentTimeMillis()
+                while (completionOrder.size < 3 && System.currentTimeMillis() - startMs < 5_000L) {
+                    kotlinx.coroutines.delay(25)
+                }
+
+                assertEquals(
+                    "Currently open folder must finish FIRST ahead of preempted folder: $completionOrder",
+                    "album_priority",
+                    completionOrder.firstOrNull()
+                )
+                assertTrue("Preempted visited folder must auto-resume: $completionOrder", "album_slow" in completionOrder)
+                assertTrue("Nested subfolder must be crawled & cached: $completionOrder", "album_slow/nested" in completionOrder)
+                assertFalse(backend.list("cloud", "album_slow/.git").any { it.name == ".img" })
+                assertFalse(backend.list("cloud", "album_slow/node_modules").any { it.name == ".img" })
+            } finally {
+                collectJob.cancel()
+                manager.backgroundScheduler.shutdown()
+            }
+        } finally {
+            workRoot.deleteRecursively()
+        }
     }
 }

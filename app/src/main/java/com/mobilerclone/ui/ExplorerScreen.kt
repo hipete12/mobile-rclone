@@ -716,6 +716,51 @@ fun ExplorerScreen(
                             }
                         }
                     }
+                    val bgStatus = state.backgroundCacheStatus
+                    val openSyncing = state.folderCacheStatus?.isSyncing == true
+                    val showOpenCard = state.folderCacheStatus != null &&
+                        (openSyncing || (state.folderCacheStatus?.cachedItemCount ?: 0) > 0 || state.folderCacheStatus?.readOnlySkipped == true)
+                    if (!openSyncing && state.mediaCacheConfig.enabled && bgStatus.isRunning && !showOpenCard) {
+                        Surface(
+                            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                            shape = RoundedCornerShape(8.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 10.dp, vertical = 2.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 8.dp, vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                CircularProgressIndicator(
+                                    strokeWidth = 2.dp,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                                Spacer(Modifier.width(6.dp))
+                                val target = if (bgStatus.activePath.isBlank()) {
+                                    "${bgStatus.activeRemote}:/"
+                                } else {
+                                    "${bgStatus.activeRemote}:/${bgStatus.activePath}"
+                                }
+                                val fileSuffix = if (bgStatus.activeFileName.isNotBlank()) " • ${bgStatus.activeFileName}" else ""
+                                Text(
+                                    text = "BG .img: $target$fileSuffix (${bgStatus.queuedFolders} queued)",
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                IconButton(
+                                    onClick = { controller.cancelCurrentFolderCacheSync() },
+                                    modifier = Modifier.size(24.dp)
+                                ) {
+                                    Icon(Icons.Default.Stop, contentDescription = "Stop background caching", modifier = Modifier.size(14.dp))
+                                }
+                            }
+                        }
+                    }
                 }
 
                 if (state.isLoadingFiles) {
@@ -888,6 +933,7 @@ fun ExplorerScreen(
         MediaCacheSettingsDialog(
             initialConfig = state.mediaCacheConfig,
             currentFolderStatus = state.folderCacheStatus,
+            backgroundStatus = state.backgroundCacheStatus,
             currentFolderLabel = "${state.currentRemote}:/${state.currentPath}",
             onDismiss = { showMediaCacheDialog = false },
             onSave = { newCfg ->

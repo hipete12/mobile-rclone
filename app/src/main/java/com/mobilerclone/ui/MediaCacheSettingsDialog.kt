@@ -32,6 +32,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.mobilerclone.cache.BackgroundCacheStatus
 import com.mobilerclone.cache.FolderCacheStatus
 import com.mobilerclone.cache.ImageCompressionAlgorithm
 import com.mobilerclone.cache.MediaCacheConfig
@@ -43,6 +44,7 @@ import kotlin.math.roundToInt
 fun MediaCacheSettingsDialog(
     initialConfig: MediaCacheConfig,
     currentFolderStatus: FolderCacheStatus?,
+    backgroundStatus: BackgroundCacheStatus = BackgroundCacheStatus(),
     currentFolderLabel: String,
     onDismiss: () -> Unit,
     onSave: (MediaCacheConfig) -> Unit,
@@ -50,6 +52,7 @@ fun MediaCacheSettingsDialog(
     onClearCurrentFolder: () -> Unit
 ) {
     var enabled by remember(initialConfig) { mutableStateOf(initialConfig.enabled) }
+    var backgroundCrawl by remember(initialConfig) { mutableStateOf(initialConfig.backgroundCrawlEnabled) }
     var imageAlgorithm by remember(initialConfig) { mutableStateOf(initialConfig.imageAlgorithm) }
     var imageQuality by remember(initialConfig) { mutableIntStateOf(initialConfig.imageQualityPercent) }
     var imageMaxDim by remember(initialConfig) { mutableIntStateOf(initialConfig.imageMaxDimensionPx) }
@@ -94,6 +97,36 @@ fun MediaCacheSettingsDialog(
                     }
                     Spacer(Modifier.width(8.dp))
                     Switch(checked = enabled, onCheckedChange = { enabled = it })
+                }
+
+                // Background queue switch
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Cache visited folders & subfolders in background",
+                            style = MaterialTheme.typography.bodyMedium
+                        )
+                        Text(
+                            text = if (backgroundStatus.isRunning) {
+                                val target = if (backgroundStatus.activePath.isBlank()) {
+                                    "${backgroundStatus.activeRemote}:/"
+                                } else {
+                                    "${backgroundStatus.activeRemote}:/${backgroundStatus.activePath}"
+                                }
+                                "Running while app is open: $target (${backgroundStatus.queuedFolders} queued)"
+                            } else {
+                                "Runs while app is open; currently open folder is always prioritized"
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    Switch(checked = backgroundCrawl, onCheckedChange = { backgroundCrawl = it })
                 }
 
                 // Current folder stats card
@@ -331,7 +364,8 @@ fun MediaCacheSettingsDialog(
                                     videoMaxWidthPx = videoMaxWidth,
                                     maxVideoSourceSizeMb = maxVideoMb,
                                     preferCachedWhenOpening = preferCached,
-                                    showHiddenCacheFolders = showHidden
+                                    showHiddenCacheFolders = showHidden,
+                                    backgroundCrawlEnabled = backgroundCrawl
                                 ).normalized()
                             )
                             onSyncNow()
@@ -367,7 +401,8 @@ fun MediaCacheSettingsDialog(
                             videoMaxWidthPx = videoMaxWidth,
                             maxVideoSourceSizeMb = maxVideoMb,
                             preferCachedWhenOpening = preferCached,
-                            showHiddenCacheFolders = showHidden
+                            showHiddenCacheFolders = showHidden,
+                            backgroundCrawlEnabled = backgroundCrawl
                         ).normalized()
                     )
                 }

@@ -714,7 +714,11 @@ fn render_explorer_banners(
             });
     }
 
-    // Live .img cache status / progress banner
+    // Live .img cache status / progress banner (open folder prioritized, background crawl when idle)
+    let open_syncing = state
+        .folder_cache_status
+        .as_ref()
+        .is_some_and(|s| s.is_syncing);
     if let Some(status) = state.folder_cache_status.clone() {
         if state.media_cache_config.enabled
             && (status.is_syncing || status.cached_item_count > 0 || status.read_only_skipped)
@@ -750,11 +754,29 @@ fn render_explorer_banners(
                                     .color(ACCENT_DANGER),
                             );
                         } else {
+                            let bg_suffix = if state.background_cache_status.is_running {
+                                let target = if state.background_cache_status.active_path.is_empty() {
+                                    format!("{}:/", state.background_cache_status.active_remote)
+                                } else {
+                                    format!(
+                                        "{}:/{}",
+                                        state.background_cache_status.active_remote,
+                                        state.background_cache_status.active_path
+                                    )
+                                };
+                                format!(
+                                    " • BG caching {} ({} queued)",
+                                    target, state.background_cache_status.queued_folders
+                                )
+                            } else {
+                                String::new()
+                            };
                             ui.label(
                                 RichText::new(format!(
-                                    "• .img cached {} item(s) • saved {}",
+                                    "• .img cached {} item(s) • saved {}{}",
                                     status.cached_item_count,
-                                    format_bytes(status.saved_bytes())
+                                    format_bytes(status.saved_bytes()),
+                                    bg_suffix
                                 ))
                                 .small()
                                 .color(ACCENT_TEAL),
@@ -773,6 +795,51 @@ fn render_explorer_banners(
                     });
                 });
         }
+    }
+    if !open_syncing
+        && state.media_cache_config.enabled
+        && state.background_cache_status.is_running
+        && state
+            .folder_cache_status
+            .as_ref()
+            .is_none_or(|s| !s.is_syncing && s.cached_item_count == 0 && !s.read_only_skipped)
+    {
+        let bg_target = if state.background_cache_status.active_path.is_empty() {
+            format!("{}:/", state.background_cache_status.active_remote)
+        } else {
+            format!(
+                "{}:/{}",
+                state.background_cache_status.active_remote,
+                state.background_cache_status.active_path
+            )
+        };
+        let bg_file_part = if state.background_cache_status.active_file_name.is_empty() {
+            String::new()
+        } else {
+            format!(" • {}", state.background_cache_status.active_file_name)
+        };
+        let bg_queued = state.background_cache_status.queued_folders;
+        egui::Frame::new()
+            .fill(BG_CARD)
+            .inner_margin(egui::Margin::symmetric(10, 4))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(
+                        RichText::new(format!(
+                            "Background .img: {}{} ({} queued)",
+                            bg_target, bg_file_part, bg_queued
+                        ))
+                        .small()
+                        .color(TEXT_MUTED),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.small_button("Stop").clicked() {
+                            state.cancel_current_folder_cache_sync();
+                        }
+                    });
+                });
+            });
     }
 }
 

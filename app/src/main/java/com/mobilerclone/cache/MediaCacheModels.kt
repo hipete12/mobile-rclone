@@ -49,7 +49,8 @@ data class MediaCacheConfig(
     val videoMaxWidthPx: Int = DEFAULT_VIDEO_MAX_WIDTH,
     val maxVideoSourceSizeMb: Int = DEFAULT_MAX_VIDEO_SOURCE_MB,
     val preferCachedWhenOpening: Boolean = false,
-    val showHiddenCacheFolders: Boolean = false
+    val showHiddenCacheFolders: Boolean = false,
+    val backgroundCrawlEnabled: Boolean = true
 ) {
     fun normalized(): MediaCacheConfig = copy(
         imageQualityPercent = imageQualityPercent.coerceIn(MIN_QUALITY_PERCENT, MAX_QUALITY_PERCENT),
@@ -187,3 +188,16 @@ data class FolderCacheStatus(
     val savedBytes: Long
         get() = (totalOriginalBytes - totalCachedBytes).coerceAtLeast(0L)
 }
+
+/**
+ * Live status for continuous background `.img` caching across visited folders & subfolders
+ * while the app is open.
+ */
+data class BackgroundCacheStatus(
+    val isRunning: Boolean = false,
+    val activeRemote: String = "",
+    val activePath: String = "",
+    val activeFileName: String = "",
+    val queuedFolders: Int = 0,
+    val completedFolders: Int = 0
+)

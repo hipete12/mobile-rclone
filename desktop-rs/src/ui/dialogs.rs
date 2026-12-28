@@ -252,10 +252,10 @@ pub fn render_media_cache_modal(
         .resizable(true)
         .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
         .min_width(530.0)
-        .default_size(Vec2::new(540.0, 560.0))
+        .default_size(Vec2::new(545.0, 600.0))
         .open(&mut open)
         .show(ctx, |ui| {
-            egui::ScrollArea::vertical().max_height(490.0).show(ui, |ui| {
+            egui::ScrollArea::vertical().max_height(535.0).show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.checkbox(
                         &mut dialogs.draft_media_cache.enabled,
@@ -267,6 +267,33 @@ pub fn render_media_cache_modal(
                         .small()
                         .color(TEXT_MUTED),
                 );
+                ui.checkbox(
+                    &mut dialogs.draft_media_cache.background_crawl_enabled,
+                    "Continue caching visited folders & subfolders in background (open folder prioritized)",
+                );
+                let bg = &state.background_cache_status;
+                if bg.is_running || bg.completed_folders > 0 {
+                    ui.label(
+                        RichText::new(if bg.is_running {
+                            let target = if bg.active_path.is_empty() {
+                                format!("{}:/", bg.active_remote)
+                            } else {
+                                format!("{}:/{}", bg.active_remote, bg.active_path)
+                            };
+                            format!(
+                                "Background queue: {} ({} folder(s) queued, {} done)",
+                                target, bg.queued_folders, bg.completed_folders
+                            )
+                        } else {
+                            format!(
+                                "Background queue idle • {} folder(s) completed this session",
+                                bg.completed_folders
+                            )
+                        })
+                        .small()
+                        .color(ACCENT_PRIMARY),
+                    );
+                }
 
                 if let Some(status) = &status_snap {
                     if status.cached_item_count > 0 || status.read_only_skipped {

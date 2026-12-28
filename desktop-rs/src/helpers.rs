@@ -192,6 +192,27 @@ pub fn is_inside_media_cache_path(path: &str) -> bool {
     clean.split('/').any(|seg| seg == MEDIA_CACHE_DIR_NAME)
 }
 
+pub const MAX_BG_CRAWL_DEPTH: usize = 6;
+
+pub fn should_background_crawl_dir(entry: &FileEntry, depth: usize) -> bool {
+    if !entry.is_dir || depth > MAX_BG_CRAWL_DEPTH {
+        return false;
+    }
+    let name = entry.name.trim();
+    if name.is_empty() || name.starts_with('.') || is_inside_media_cache_path(&entry.path) {
+        return false;
+    }
+    !matches!(
+        name.to_ascii_lowercase().as_str(),
+        "android"
+            | "node_modules"
+            | "$recycle.bin"
+            | "system volume information"
+            | "lost+found"
+            | "__pycache__"
+    )
+}
+
 pub fn media_cache_dir_path(folder_path: &str) -> String {
     join_path(folder_path, MEDIA_CACHE_DIR_NAME)
 }

@@ -5,20 +5,19 @@ use crate::helpers::{
     is_image_entry, is_inside_media_cache_path, is_valid_remote_name, is_video_entry, join_path,
     media_cache_dir_path, parent_path, validate_endpoint_url,
 };
-use crate::media_cache::FolderMediaCacheManager;
+use crate::media_cache::{FolderMediaCacheManager, PriorityMediaCacheScheduler};
 use crate::models::{
-    AppTab, BackendSchema, BackendTemplate, ClipboardEntry, ClipboardMode, ClipboardState,
-    CryptSetupRequest, DesktopSettings, EditorDocument, EntropyEstimate, ExplorerViewMode,
-    FileEntry, FolderCacheStatus, GeneratedSecret, GridViewConfig, MediaCacheConfig,
-    MediaCacheManifest, OpenStrategy, RemoteInfo, SecuritySummary, SortOrder, StreamRegistration,
-    TransferJob, ValidationResult,
+    AppTab, BackendSchema, BackendTemplate, BackgroundCacheStatus, ClipboardEntry, ClipboardMode,
+    ClipboardState, CryptSetupRequest, DesktopSettings, EditorDocument, EntropyEstimate,
+    ExplorerViewMode, FileEntry, FolderCacheStatus, GeneratedSecret, GridViewConfig,
+    MediaCacheConfig, MediaCacheManifest, OpenStrategy, RemoteInfo, SecuritySummary, SortOrder,
+    StreamRegistration, TransferJob, ValidationResult,
 };
 use crate::thumbnail_cache::{DecodedThumb, ThumbnailCache};
 use crate::vault_seed::DesktopPaths;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use tokio::runtime::Handle;
 use tokio::sync::mpsc;
 
@@ -92,6 +91,7 @@ pub enum AppMessage {
         path: String,
         status: FolderCacheStatus,
     },
+    BackgroundCacheStatusUpdated(BackgroundCacheStatus),
     LocalPickerLoaded {
         path: String,
         entries: Result<Vec<FileEntry>, String>,
@@ -175,8 +175,9 @@ pub struct DesktopAppState {
     // Media cache (.img) state
     pub media_cache_config: MediaCacheConfig,
     pub folder_cache_status: Option<FolderCacheStatus>,
+    pub background_cache_status: BackgroundCacheStatus,
     pub current_folder_cache_manifest: MediaCacheManifest,
-    folder_cache_cancel: Option<Arc<AtomicBool>>,
+    pub media_cache_scheduler: Arc<PriorityMediaCacheScheduler>,
 
     // Default apps ("Always use this app" per extension)
     pub default_apps_by_ext: HashMap<String, String>,
@@ -216,6 +217,7 @@ pub struct DesktopAppState {
 
     // Repaint hook for GUI mode
     pub on_notify: Option<Arc<dyn Fn() + Send + Sync>>,
+    notify_slot: Arc<StdMutex<Option<Arc<dyn Fn() + Send + Sync>>>>,
 }
 
 impl DesktopAppState {
@@ -227,7 +229,61 @@ impl DesktopAppState {
         media_cache_manager: Arc<FolderMediaCacheManager>,
     ) -> Self {
         let settings = paths.load_settings();
+        let initial_media_cfg = settings.media_cache_config.normalized();
         let (tx, rx) = mpsc::unbounded_channel();
+        let notify_slot: Arc<StdMutex<Option<Arc<dyn Fn() + Send + Sync>>>> =
+            Arc::new(StdMutex::new(None));
+
+        let tx_m = tx.clone();
+        let slot_m = Arc::clone(&notify_slot);
+        let on_manifest = Arc::new(move |remote: String, path: String, manifest: MediaCacheManifest| {
+            let _ = tx_m.send(AppMessage::FolderCacheManifestUpdated {
+                remote,
+                path,
+                manifest,
+            });
+            if let Ok(guard) = slot_m.lock() {
+                if let Some(cb) = guard.as_ref() {
+                    cb();
+                }
+            }
+        });
+
+        let tx_s = tx.clone();
+        let slot_s = Arc::clone(&notify_slot);
+        let on_folder_status = Arc::new(move |remote: String, path: String, status: FolderCacheStatus| {
+            let _ = tx_s.send(AppMessage::FolderCacheStatusUpdated {
+                remote,
+                path,
+                status,
+            });
+            if let Ok(guard) = slot_s.lock() {
+                if let Some(cb) = guard.as_ref() {
+                    cb();
+                }
+            }
+        });
+
+        let tx_bg = tx.clone();
+        let slot_bg = Arc::clone(&notify_slot);
+        let on_bg_status = Arc::new(move |status: BackgroundCacheStatus| {
+            let _ = tx_bg.send(AppMessage::BackgroundCacheStatusUpdated(status));
+            if let Ok(guard) = slot_bg.lock() {
+                if let Some(cb) = guard.as_ref() {
+                    cb();
+                }
+            }
+        });
+
+        let media_cache_scheduler = Arc::new(PriorityMediaCacheScheduler::new(
+            Arc::clone(&media_cache_manager),
+            rt.clone(),
+            initial_media_cfg.clone(),
+            on_manifest,
+            on_folder_status,
+            on_bg_status,
+        ));
+
         Self {
             backend,
             paths,
@@ -255,10 +311,11 @@ impl DesktopAppState {
             clipboard: None,
             undo_stack: Vec::new(),
             is_loading_files: false,
-            media_cache_config: settings.media_cache_config.normalized(),
+            media_cache_config: initial_media_cfg,
             folder_cache_status: None,
+            background_cache_status: BackgroundCacheStatus::default(),
             current_folder_cache_manifest: MediaCacheManifest::default(),
-            folder_cache_cancel: None,
+            media_cache_scheduler,
             default_apps_by_ext: settings.default_apps_by_ext,
             pending_open_with: None,
             editor_doc: None,
@@ -282,6 +339,7 @@ impl DesktopAppState {
             status_message: None,
             error_message: None,
             on_notify: None,
+            notify_slot,
         }
     }
 
@@ -429,6 +487,13 @@ impl DesktopAppState {
 
     /// Drains all pending background worker messages into UI state. Returns true if anything changed.
     pub fn poll_messages(&mut self) -> bool {
+        if let Some(cb) = &self.on_notify {
+            if let Ok(mut guard) = self.notify_slot.lock() {
+                if guard.is_none() {
+                    *guard = Some(Arc::clone(cb));
+                }
+            }
+        }
         let mut changed = false;
         while let Ok(msg) = self.rx.try_recv() {
             changed = true;
@@ -600,6 +665,9 @@ impl DesktopAppState {
                         self.folder_cache_status = Some(status);
                     }
                 }
+                AppMessage::BackgroundCacheStatusUpdated(status) => {
+                    self.background_cache_status = status;
+                }
                 AppMessage::LocalPickerLoaded { path, entries } => {
                     if path == self.local_picker_path {
                         self.local_picker_loading = false;
@@ -683,14 +751,11 @@ impl DesktopAppState {
     }
 
     fn cancel_active_folder_cache(&mut self) {
-        if let Some(flag) = self.folder_cache_cancel.take() {
-            flag.store(true, Ordering::Relaxed);
-        }
+        self.media_cache_scheduler.stop_all();
     }
 
     fn load_directory(&mut self, remote: &str, path: &str, skip_cache_reset: bool) {
         if !skip_cache_reset {
-            self.cancel_active_folder_cache();
             self.folder_cache_status = None;
             self.current_folder_cache_manifest = MediaCacheManifest::default();
         }
@@ -746,15 +811,17 @@ impl DesktopAppState {
     pub fn update_media_cache_config(&mut self, config: MediaCacheConfig) {
         self.media_cache_config = config.normalized();
         self.persist_settings();
+        self.media_cache_scheduler
+            .update_config(self.media_cache_config.clone());
         if self.media_cache_config.enabled {
             let remote = self.current_remote.clone();
             let path = self.current_path.clone();
             let entries = self.entries.clone();
             self.trigger_folder_cache_sync(&remote, &path, &entries, true);
         } else {
-            self.cancel_active_folder_cache();
             self.folder_cache_status = None;
             self.current_folder_cache_manifest = MediaCacheManifest::default();
+            self.background_cache_status = BackgroundCacheStatus::default();
         }
     }
 
@@ -775,14 +842,15 @@ impl DesktopAppState {
             status.is_syncing = false;
             status.current_file_name.clear();
         }
+        self.background_cache_status.is_running = false;
         self.status_message = Some("Stopped .img cache sync".to_string());
     }
 
     pub fn clear_current_folder_cache(&mut self) {
-        self.cancel_active_folder_cache();
-        let manager = Arc::clone(&self.media_cache_manager);
         let remote = self.current_remote.clone();
         let path = self.current_path.clone();
+        self.media_cache_scheduler.clear_folder_state(&remote, &path);
+        let manager = Arc::clone(&self.media_cache_manager);
         let tx = self.tx.clone();
         let notify = self.on_notify.clone();
         self.folder_cache_status = None;
@@ -810,65 +878,11 @@ impl DesktopAppState {
         entries: &[FileEntry],
         force_retry_ro: bool,
     ) {
-        self.cancel_active_folder_cache();
         if !self.media_cache_config.enabled || is_inside_media_cache_path(path) {
             return;
         }
-        let cancel_flag = Arc::new(AtomicBool::new(false));
-        self.folder_cache_cancel = Some(Arc::clone(&cancel_flag));
-
-        let manager = Arc::clone(&self.media_cache_manager);
-        let remote_s = remote.to_string();
-        let path_s = path.to_string();
-        let entries_vec = entries.to_vec();
-        let cfg = self.media_cache_config.clone();
-        let tx = self.tx.clone();
-        let notify = self.on_notify.clone();
-
-        self.rt.spawn(async move {
-            let r_m = remote_s.clone();
-            let p_m = path_s.clone();
-            let tx_m = tx.clone();
-            let notify_m = notify.clone();
-
-            let r_p = remote_s.clone();
-            let p_p = path_s.clone();
-            let tx_p = tx.clone();
-            let notify_p = notify.clone();
-
-            manager
-                .sync_folder(
-                    &remote_s,
-                    &path_s,
-                    &entries_vec,
-                    &cfg,
-                    force_retry_ro,
-                    cancel_flag,
-                    move |manifest| {
-                        Self::emit_from(
-                            &tx_m,
-                            &notify_m,
-                            AppMessage::FolderCacheManifestUpdated {
-                                remote: r_m.clone(),
-                                path: p_m.clone(),
-                                manifest,
-                            },
-                        );
-                    },
-                    move |status| {
-                        Self::emit_from(
-                            &tx_p,
-                            &notify_p,
-                            AppMessage::FolderCacheStatusUpdated {
-                                remote: r_p.clone(),
-                                path: p_p.clone(),
-                                status,
-                            },
-                        );
-                    },
-                )
-                .await;
-        });
+        self.media_cache_scheduler
+            .open_folder(remote, path, entries, force_retry_ro);
     }
 
     /// Checks L1 memory / already-decoded cache synchronously without spawning an async load.
