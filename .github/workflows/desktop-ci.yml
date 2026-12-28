@@ -4,10 +4,15 @@ on:
   push:
     branches:
       - dev-pc
+    tags:
+      - 'v*'
   pull_request:
     branches:
       - dev-pc
   workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   linux-appimage:
@@ -86,6 +91,7 @@ jobs:
         uses: actions/setup-go@v5
         with:
           go-version-file: go-core/go.mod
+          cache-dependency-path: go-core/go.sum
 
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
@@ -120,3 +126,41 @@ jobs:
           name: mobile-rclone-windows-installer
           path: dist-desktop/mobile-rclone-desktop-setup-x64.exe
           if-no-files-found: error
+
+  publish-desktop-release-assets:
+    name: Upload Desktop AppImage & Windows Installer to GitHub Release
+    runs-on: ubuntu-24.04
+    needs: [linux-appimage, windows-installer]
+    if: startsWith(github.ref, 'refs/tags/v')
+    steps:
+      - name: Download Linux AppImage artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: mobile-rclone-linux-appimage
+          path: release-assets
+
+      - name: Download Windows Installer artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: mobile-rclone-windows-installer
+          path: release-assets
+
+      - name: Prepare versioned desktop release assets & upload
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          mkdir -p upload-assets
+          cp release-assets/mobile-rclone-x86_64.AppImage "upload-assets/mobile-rclone-${TAG}-x86_64.AppImage"
+          cp release-assets/mobile-rclone-desktop-setup-x64.exe "upload-assets/mobile-rclone-${TAG}-windows-x64-setup.exe"
+          (cd upload-assets && sha256sum "mobile-rclone-${TAG}-x86_64.AppImage" "mobile-rclone-${TAG}-windows-x64-setup.exe" > SHA256SUMS-desktop.txt)
+          ls -lh upload-assets/
+          if gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" upload-assets/* --repo "${GITHUB_REPOSITORY}" --clobber
+          else
+            gh release create "${TAG}" upload-assets/* \
+              --repo "${GITHUB_REPOSITORY}" \
+              --title "mobile-rclone ${TAG}" \
+              --prerelease \
+              --generate-notes
+          fi
