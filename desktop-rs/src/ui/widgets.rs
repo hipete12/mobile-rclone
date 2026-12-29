@@ -15,7 +15,7 @@ use crate::theme::{
     SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS,
 };
 use crate::ui::icons;
-use egui::menu::BarState;
+use egui::menu::{BarState, MenuRoot};
 use egui::{
     pos2, vec2, Align, Align2, Color32, Context, CornerRadius, FontId, Frame, Galley, Id,
     InnerResponse, Layout, Margin, Rect, Response, Sense, Stroke, StrokeKind, Ui, UiBuilder, Vec2,
@@ -324,17 +324,37 @@ impl<'a> Btn<'a> {
         let mut bar = BarState::load(ui.ctx(), open_id);
         let is_open = bar.is_some();
         let mut response = this.show_impl(ui, is_open);
-        let inner = bar.bar_menu(&response, |ui| {
+        MenuRoot::stationary_click_interaction(&response, &mut bar);
+        let size_id = open_id.with("size");
+        if let Some(root) = bar.as_ref() {
+            // A menu that would touch the window edge lines up with the right end of its button.
+            let size = ui.data(|d| d.get_temp::<Vec2>(size_id)).unwrap_or(Vec2::ZERO);
+            let screen = ui.ctx().screen_rect().shrink(SPACE_SM);
+            let mut menu = root.menu_state.write();
+            let mut pos = menu.rect.min;
+            if pos.x + size.x > screen.right() {
+                pos.x = response.rect.right().min(screen.right()) - size.x;
+            }
+            pos.y = pos.y.min(screen.bottom() - size.y);
+            menu.rect = Rect::from_min_size(pos.max(screen.min), size);
+        }
+        // egui only hands back the contents' result when the menu closes.
+        let mut inner = None;
+        bar.show(&response, |ui| {
             menu_style(ui);
-            add_contents(ui)
+            inner = Some(add_contents(ui));
         });
+        if let Some(root) = bar.as_ref() {
+            let size = root.menu_state.read().rect.size();
+            ui.data_mut(|d| d.insert_temp(size_id, size));
+        }
         bar.store(ui.ctx(), open_id);
         if !is_open {
             if let Some(t) = tooltip {
                 response = response.on_hover_text(t.as_ref());
             }
         }
-        InnerResponse::new(inner.map(|r| r.inner), response)
+        InnerResponse::new(inner, response)
     }
 
     fn show_impl(self, ui: &mut Ui, open: bool) -> Response {
