@@ -87,6 +87,9 @@ impl DesktopApp {
         tour_cfg: Option<ScreenshotTourConfig>,
     ) -> Self {
         let initial_theme = state.theme_mode;
+        // Must run before the first frame: without the OS fallback fonts every CJK file name
+        // (and any symbol missing from egui's Latin fonts) renders as an empty `□` box.
+        crate::fonts::install_multilingual_fonts(&cc.egui_ctx);
         crate::theme::apply_theme(&cc.egui_ctx, initial_theme);
         let brand_icon = image::load_from_memory(include_bytes!("../../assets/icon.png"))
             .ok()

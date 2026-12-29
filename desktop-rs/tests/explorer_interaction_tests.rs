@@ -7,12 +7,13 @@ use mobile_rclone_desktop::media_cache::{FolderMediaCacheManager, RustMediaCompr
 use mobile_rclone_desktop::models::{
     BackendSchema, BackendTemplate, CryptSetupRequest, EntropyEstimate, ExplorerViewMode,
     FileEntry, GeneratedSecret, HandleInfo, InitResult, OAuthStartResult, OAuthWaitResult,
-    RemoteInfo, SecuritySummary, StreamRegistration, TransferJob, ValidationResult,
+    RemoteInfo, SecuritySummary, StreamRegistration, ThemeMode, TransferJob, ValidationResult,
 };
 use mobile_rclone_desktop::state::DesktopAppState;
 use mobile_rclone_desktop::thumbnail_cache::ThumbnailCache;
 use mobile_rclone_desktop::ui::dialogs::ExplorerDialogState;
 use mobile_rclone_desktop::ui::explorer::render_explorer_screen;
+use mobile_rclone_desktop::ui::DesktopApp;
 use mobile_rclone_desktop::vault_seed::DesktopPaths;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -842,4 +843,34 @@ fn grid_button_enters_immediately_and_locks_loaded_tile_keys() {
         Some(orig_key.as_str()),
         "Already-rendered grid tile key must stay locked instead of swapping when .img manifest arrives"
     );
+}
+
+/// Regression test: v0.2.5 stopped installing the multilingual fallback fonts at startup, so
+/// Chinese file names rendered as `□` even though the font loader itself was still correct.
+/// Exercises the real `DesktopApp::new` startup path instead of calling the loader directly.
+#[test]
+fn desktop_app_startup_installs_fonts_that_render_chinese_file_names() {
+    let harness = Harness::new();
+    let ctx = Context::default();
+    let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+    let _guard = harness.rt.enter();
+    let mut app = DesktopApp::new(&cc, harness.state, None);
+
+    for mode in [ThemeMode::Dark, ThemeMode::Light] {
+        app.state.set_theme_mode(mode);
+        mobile_rclone_desktop::theme::apply_theme(&ctx, mode);
+        let _ = ctx.run(RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.label("中文资料库");
+            });
+        });
+        for sample in ["中文资料库", "繁體中文", "日本語フォルダ", "한국어"] {
+            for font_id in [egui::FontId::proportional(14.0), egui::FontId::monospace(14.0)] {
+                assert!(
+                    ctx.fonts(|f| f.has_glyphs(&font_id, sample)),
+                    "{sample:?} would render as empty boxes with {font_id:?} in {mode:?} mode"
+                );
+            }
+        }
+    }
 }
