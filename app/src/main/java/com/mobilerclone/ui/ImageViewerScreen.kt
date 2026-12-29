@@ -169,7 +169,7 @@ private fun ViewerContent(
             } else if (cachedThumbPath != null) {
                 val bmp = thumbnailCache.loadThumbnail(viewer.remote, item, 180, cachedThumbPath)
                 if (bmp != null) stripThumbnails[item.path] = bmp
-            } else if (controller.state.value.mediaCacheConfig.enabled) {
+            } else if (controller.state.value.mediaCacheConfig.caches(viewer.remote, viewer.folderPath)) {
                 // Download once into open_cache (or read local) -> decode thumbnail AND cache to `.img`
                 val resolved = thumbnailCache.resolveOriginalSourceFile(viewer.remote, item)
                 val sourceFile = resolved?.first
@@ -269,7 +269,7 @@ private fun ViewerContent(
                 val (bmp, srcFile) = loaded
                 fullBitmaps[memKey] = bmp
                 failedPaths.remove(memKey)
-                if (cachedPath == null && srcFile != null && controller.state.value.mediaCacheConfig.enabled) {
+                if (cachedPath == null && srcFile != null) {
                     controller.cacheImageEntryOnDemand(
                         remote = viewer.remote,
                         folderPath = viewer.folderPath,

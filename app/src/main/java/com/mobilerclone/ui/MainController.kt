@@ -144,6 +144,15 @@ data class MainUiState(
     val statusMessage: String? = null,
     val errorMessage: String? = null
 ) {
+    /** The open storage keeps its files on this device, so its previews are never cached. */
+    val isOnThisDevice: Boolean
+        get() = currentRemote == MediaCacheConfig.LOCAL_REMOTE ||
+            remotes.any { it.name == currentRemote && it.isLocalStorage }
+
+    /** Small copies are made for the open folder. */
+    val cachesCurrentFolder: Boolean
+        get() = !isOnThisDevice && mediaCacheConfig.caches(currentRemote, currentPath)
+
     val visibleEntries: List<FileEntry> by lazy(LazyThreadSafetyMode.PUBLICATION) {
         val nonHidden = if (mediaCacheConfig.showHiddenCacheFolders) {
             entries
@@ -403,6 +412,7 @@ class MainController(
         mediaCacheManager?.backgroundScheduler?.updateConfig(normalized)
         val s = _state.value
         if (normalized.enabled) {
+            if (!s.cachesCurrentFolder) _state.update { it.copy(folderCacheStatus = null) }
             triggerFolderCacheSync(s.currentRemote, s.currentPath, s.entries, forceRetryReadOnly = true)
         } else {
             _state.update {
@@ -419,6 +429,11 @@ class MainController(
         val s = _state.value
         if (!s.mediaCacheConfig.enabled) {
             _state.update { it.copy(statusMessage = "Enable .img media caching first") }
+            return
+        }
+        if (!s.cachesCurrentFolder) {
+            val reason = if (s.isOnThisDevice) "Files on this device are never cached" else "This folder is not chosen for caching"
+            _state.update { it.copy(statusMessage = reason) }
             return
         }
         triggerFolderCacheSync(s.currentRemote, s.currentPath, s.entries, forceRetryReadOnly = true)
@@ -817,22 +832,25 @@ class MainController(
         _state.update { it.copy(errorMessage = message) }
     }
 
-    fun enqueueSafFolder(treeUriString: String) {
+    /** With [onlyChanged], files that are the same on the remote are skipped. Nothing is ever deleted. */
+    fun enqueueSafFolder(treeUriString: String, onlyChanged: Boolean = false) {
         val s = _state.value
         val queue = uploadQueueManager ?: return
-        queue.enqueueSafFolder(treeUriString, s.currentRemote, s.currentPath)
-        _state.update { it.copy(statusMessage = "Preparing folder upload to ${s.currentRemote}…", errorMessage = null) }
+        queue.enqueueSafFolder(treeUriString, s.currentRemote, s.currentPath, onlyChanged)
+        val what = if (onlyChanged) "update" else "upload"
+        _state.update { it.copy(statusMessage = "Preparing folder $what to ${s.currentRemote}…", errorMessage = null) }
         _events.tryEmit(UiEvent.TransfersStarted(1))
     }
 
-    fun enqueueSafFiles(uriStrings: List<String>) {
+    fun enqueueSafFiles(uriStrings: List<String>, onlyChanged: Boolean = false) {
         if (uriStrings.isEmpty()) return
         val s = _state.value
         val queue = uploadQueueManager ?: return
-        queue.enqueueSafFiles(uriStrings, s.currentRemote, s.currentPath)
+        queue.enqueueSafFiles(uriStrings, s.currentRemote, s.currentPath, onlyChanged)
+        val what = if (onlyChanged) "update" else "upload"
         _state.update {
             it.copy(
-                statusMessage = "Preparing upload of ${uriStrings.size} file(s) to ${s.currentRemote}…",
+                statusMessage = "Preparing $what of ${uriStrings.size} file(s) to ${s.currentRemote}…",
                 errorMessage = null
             )
         }

@@ -4,6 +4,7 @@ import com.mobilerclone.rclone.FileEntry
 import com.mobilerclone.rclone.RcloneBackend
 import com.mobilerclone.rclone.RcloneConfigHelper
 import com.mobilerclone.rclone.RcloneException
+import com.mobilerclone.rclone.RemoteInfo
 import com.mobilerclone.rclone.StreamRegistration
 import com.mobilerclone.ui.FakeRcloneBackend
 import com.mobilerclone.ui.ThumbnailCacheCore
@@ -256,18 +257,18 @@ class FolderMediaCacheManagerTest {
             val compressor = FakeCompressionEngine()
             val manager = FolderMediaCacheManager(backend, compressor, workRoot, ioDispatcher = Dispatchers.IO)
 
-            backend.putDir("local", "Docs")
-            backend.putFile("local", "Docs/readme.txt", "hello".toByteArray())
-            backend.putDir("local", "Photos/.img")
-            backend.putFile("local", "Photos/.img/nested.jpg", ByteArray(1024))
+            backend.putDir("cloud", "Docs")
+            backend.putFile("cloud", "Docs/readme.txt", "hello".toByteArray())
+            backend.putDir("cloud", "Photos/.img")
+            backend.putFile("cloud", "Photos/.img/nested.jpg", ByteArray(1024))
 
             val cfg = MediaCacheConfig(enabled = true)
-            manager.syncFolder("local", "Docs", backend.list("local", "Docs"), cfg)
-            assertFalse(backend.list("local", "Docs").any { it.name == ".img" })
+            manager.syncFolder("cloud", "Docs", backend.list("cloud", "Docs"), cfg)
+            assertFalse(backend.list("cloud", "Docs").any { it.name == ".img" })
 
             // Opening .img itself must NEVER create .img/.img
-            manager.syncFolder("local", "Photos/.img", backend.list("local", "Photos/.img"), cfg)
-            assertFalse(backend.list("local", "Photos/.img").any { it.name == ".img" })
+            manager.syncFolder("cloud", "Photos/.img", backend.list("cloud", "Photos/.img"), cfg)
+            assertFalse(backend.list("cloud", "Photos/.img").any { it.name == ".img" })
             assertEquals(0, compressor.imageCompressCount.get())
         } finally {
             workRoot.deleteRecursively()
@@ -349,14 +350,119 @@ class FolderMediaCacheManagerTest {
             assertTrue(status2.readOnlySkipped)
 
             // Clear folder cache on a writable remote removes .img cleanly
-            backend.putDir("local", "Gallery")
-            backend.putFile("local", "Gallery/a.jpg", ByteArray(4096))
-            manager.syncFolder("local", "Gallery", backend.list("local", "Gallery"), cfg)
-            assertNotNull(manager.getCachedEntry("local", "Gallery", "a.jpg"))
+            backend.putDir("cloud", "Gallery")
+            backend.putFile("cloud", "Gallery/a.jpg", ByteArray(4096))
+            manager.syncFolder("cloud", "Gallery", backend.list("cloud", "Gallery"), cfg)
+            assertNotNull(manager.getCachedEntry("cloud", "Gallery", "a.jpg"))
 
-            assertTrue(manager.clearFolderCache("local", "Gallery"))
-            assertNull(manager.getCachedEntry("local", "Gallery", "a.jpg"))
-            assertFalse(backend.list("local", "Gallery").any { it.name == ".img" })
+            assertTrue(manager.clearFolderCache("cloud", "Gallery"))
+            assertNull(manager.getCachedEntry("cloud", "Gallery", "a.jpg"))
+            assertFalse(backend.list("cloud", "Gallery").any { it.name == ".img" })
+        } finally {
+            workRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun filesOnThisDeviceAreNeverCachedAndTheirOldCopiesAreIgnored() = runBlocking {
+        val workRoot = Files.createTempDirectory("folder_cache_local_test").toFile()
+        try {
+            val media = MockMediaBackend()
+            val backend = object : RcloneBackend by media {
+                override suspend fun listRemotes() = listOf(
+                    RemoteInfo("local", "alias", isLocalStorage = true),
+                    RemoteInfo("sneaky", "crypt", isLocalStorage = true),
+                    RemoteInfo("cloud", "s3")
+                )
+            }
+            val compressor = FakeCompressionEngine()
+            val manager = FolderMediaCacheManager(backend, compressor, workRoot, ioDispatcher = Dispatchers.IO)
+            val cfg = MediaCacheConfig(
+                enabled = true, locations = listOf(CacheLocation("local"), CacheLocation("sneaky"), CacheLocation("cloud"))
+            )
+            for (config in listOf(cfg, cfg.copy(allRemotes = false))) {
+                for (remote in listOf("local", "sneaky")) {
+                    media.putDir(remote, "Album")
+                    media.putFile(remote, "Album/a.jpg", ByteArray(4096))
+                    val entries = media.list(remote, "Album")
+                    manager.syncFolder(remote, "Album", entries, config, forceRetryReadOnly = true)
+                    assertNull(manager.cacheSingleImageIfNeeded(remote, "Album", entries.single(), config))
+                    assertEquals(listOf("a.jpg"), media.list(remote, "Album").map { it.name })
+                }
+            }
+            assertEquals(0, compressor.imageCompressCount.get())
+
+            // Copies made by an older version are not used
+            media.putDir("local", "Album/.img")
+            media.putFile(
+                "local", "Album/.img/.manifest.json",
+                """{"entries":{"a.jpg":{"source_name":"a.jpg","source_size":4096,"source_mod_time_millis":0,"media_kind":"IMAGE"}}}"""
+                    .toByteArray()
+            )
+            val old = manager.loadExistingManifestFast("local", "Album", media.list("local", "Album"))
+            assertTrue(old.entries.isEmpty())
+
+            media.putDir("cloud", "Album")
+            media.putFile("cloud", "Album/a.jpg", ByteArray(4096))
+            manager.syncFolder("cloud", "Album", media.list("cloud", "Album"), cfg)
+            assertNotNull(manager.getCachedEntry("cloud", "Album", "a.jpg"))
+        } finally {
+            workRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun placesCoverWholeRemotesOrFolders() {
+        val everywhere = MediaCacheConfig(enabled = true)
+        assertTrue(everywhere.caches("cloud", "") && everywhere.caches("cloud", "a/b"))
+        assertFalse(everywhere.caches("local", "") || everywhere.copy(enabled = false).caches("cloud", ""))
+
+        val chosen = MediaCacheConfig(
+            enabled = true,
+            allRemotes = false,
+            locations = listOf(
+                CacheLocation("photos"), CacheLocation("cloud", "/Albums/2025/"),
+                CacheLocation("cloud", "Albums/2025"), CacheLocation("local", "DCIM")
+            )
+        ).normalized()
+        assertEquals(listOf(CacheLocation("photos"), CacheLocation("cloud", "Albums/2025")), chosen.locations)
+        assertTrue(chosen.caches("photos", "x/y") && chosen.caches("cloud", "Albums/2025/May"))
+        assertFalse(chosen.caches("cloud", "Albums") || chosen.caches("cloud", "Albums/2025-old"))
+        assertFalse(chosen.caches("local", "DCIM") || chosen.caches("other", ""))
+    }
+
+    @Test
+    fun schedulerCachesOnlyTheChosenFolderBelowTheOpenOne() = runBlocking {
+        val workRoot = Files.createTempDirectory("folder_cache_places_test").toFile()
+        try {
+            val backend = MockMediaBackend()
+            for (dir in listOf("yes", "yes/sub", "no")) backend.putDir("cloud", dir)
+            for (file in listOf("top.jpg", "yes/a.jpg", "yes/sub/b.jpg", "no/c.jpg")) {
+                backend.putFile("cloud", file, ByteArray(4096))
+            }
+            val manager = FolderMediaCacheManager(backend, FakeCompressionEngine(), workRoot, ioDispatcher = Dispatchers.IO)
+            val scheduler = manager.backgroundScheduler
+            val cfg = MediaCacheConfig(enabled = true, allRemotes = false, locations = listOf(CacheLocation("cloud", "yes")))
+            suspend fun waitFor(folder: String, file: String) {
+                val deadline = System.currentTimeMillis() + 5000L
+                while (manager.getCachedEntry("cloud", folder, file) == null) {
+                    assertTrue("$folder/$file was not cached", System.currentTimeMillis() < deadline)
+                    kotlinx.coroutines.delay(20)
+                }
+            }
+            val root = backend.list("cloud", "")
+            scheduler.updateConfig(cfg)
+            scheduler.openFolder("cloud", "", root)
+            waitFor("yes", "a.jpg")
+            waitFor("yes/sub", "b.jpg")
+            assertNull(manager.getCachedEntry("cloud", "", "top.jpg"))
+            assertNull(manager.getCachedEntry("cloud", "no", "c.jpg"))
+
+            scheduler.updateConfig(cfg.copy(allRemotes = true))
+            scheduler.openFolder("cloud", "", root)
+            waitFor("", "top.jpg")
+            waitFor("no", "c.jpg")
+            scheduler.shutdown()
         } finally {
             workRoot.deleteRecursively()
         }

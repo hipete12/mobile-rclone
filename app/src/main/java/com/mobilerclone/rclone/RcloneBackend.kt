@@ -61,6 +61,18 @@ interface RcloneBackend {
         hiddenFromList: Boolean = false
     ) = uploadLocalTracked(localPath, remote, path)
 
+    /** Uploads unless the remote already has the same file. Returns whether it was uploaded. */
+    suspend fun uploadLocalIfDifferentWithId(
+        localPath: String,
+        remote: String,
+        path: String,
+        transferId: String = "",
+        hiddenFromList: Boolean = false
+    ): Boolean {
+        uploadLocalTrackedWithId(localPath, remote, path, transferId, hiddenFromList)
+        return true
+    }
+
     suspend fun registerStream(remote: String, path: String): StreamRegistration
     suspend fun revokeStream(token: String)
 

@@ -449,4 +449,71 @@ class UploadQueueManagerTest {
             destDir.deleteRecursively()
         }
     }
+
+    @Test
+    fun updateSkipsFilesThatAreTheSameOnTheRemoteAndKeepsDates() = runBlocking {
+        val root = Files.createTempDirectory("upload_update_test").toFile()
+        try {
+            val fake = FakeRcloneBackend()
+            val fakeDate = 1_700_000_000_000L // the date every file has in FakeRcloneBackend
+            fake.files["cloud"] = linkedMapOf(
+                "Notes" to null,
+                "Notes/same.txt" to "same".toByteArray(),
+                "Notes/touched.txt" to "touched".toByteArray(),
+                "Notes/changed.txt" to "old!".toByteArray(),
+                "Notes/only-remote.txt" to "keep me".toByteArray()
+            )
+            val compared = ConcurrentHashMap<String, Long>()
+            val backend = object : RcloneBackend by fake {
+                override suspend fun uploadLocalIfDifferentWithId(
+                    localPath: String, remote: String, path: String, transferId: String, hiddenFromList: Boolean
+                ): Boolean {
+                    val file = File(localPath)
+                    compared[path] = file.lastModified()
+                    if (fake.files["cloud"]!![path]?.contentEquals(file.readBytes()) == true) return false
+                    fake.files["cloud"]!![path] = file.readBytes()
+                    return true
+                }
+            }
+            val payloads = mapOf(
+                "same.txt" to "same", "touched.txt" to "touched", "changed.txt" to "new!", "new.txt" to "new file"
+            )
+            val staged = mutableListOf<String>()
+            val bridge = object : UploadSourceBridge {
+                override fun discoverSafTree(treeUriString: String) = UploadSourceBridge.DiscoveredTree(
+                    "Notes", emptyList(),
+                    payloads.map { (name, text) ->
+                        val date = if (name == "same.txt") fakeDate + 400 else fakeDate + 60_000
+                        UploadSourceBridge.DiscoveredFile(name, name, text.length.toLong(), name, lastModifiedMillis = date)
+                    }
+                )
+                override fun discoverSafFiles(uriStrings: List<String>) = emptyList<UploadSourceBridge.DiscoveredFile>()
+                override fun copyUriToFile(uriString: String, destFile: File): Long {
+                    staged += uriString
+                    destFile.writeText(payloads.getValue(uriString))
+                    return destFile.length()
+                }
+                override fun localStorageFile(relPath: String): File? = null
+            }
+            val manager = UploadQueueManager(backend, bridge, root, dispatcher = Dispatchers.IO, minStagingHeadroomBytes = 0L)
+            manager.onEngineReady()
+            val id = manager.enqueueSafFolder("content://tree", "cloud", "", onlyChanged = true)
+            waitUntil { manager.batches.value.any { it.id == id && it.status == UploadBatchStatus.COMPLETED } }
+
+            val done = manager.batches.value.single { it.id == id }
+            assertEquals(4, done.completedFiles)
+            assertEquals(2, done.unchangedFiles)
+            assertEquals("2 files uploaded, 2 already up to date", done.updateSummary)
+            assertFalse("the same size and date is enough", "same.txt" in staged)
+            assertEquals(setOf("Notes/touched.txt", "Notes/changed.txt", "Notes/new.txt"), compared.keys.toSet())
+            assertTrue("the picked file's date is passed on", compared.values.all { it == fakeDate + 60_000 })
+            val remote = fake.files["cloud"]!!
+            assertEquals("new!", String(remote["Notes/changed.txt"]!!))
+            assertEquals("new file", String(remote["Notes/new.txt"]!!))
+            assertEquals("keep me", String(remote["Notes/only-remote.txt"]!!))
+            manager.shutdown()
+        } finally {
+            root.deleteRecursively()
+        }
+    }
 }

@@ -331,6 +331,25 @@ class NativeRcloneBackend : RcloneBackend {
         hiddenFromList = hiddenFromList
     )
 
+    override suspend fun uploadLocalIfDifferentWithId(
+        localPath: String,
+        remote: String,
+        path: String,
+        transferId: String,
+        hiddenFromList: Boolean
+    ): Boolean = call<UploadResult>(
+        "upload_local",
+        buildJsonObject {
+            put("local_path", localPath)
+            put("remote", remote)
+            put("path", path)
+            put("track_transfer", true)
+            put("only_if_different", true)
+            if (transferId.isNotBlank()) put("transfer_id", transferId)
+            if (hiddenFromList) put("hidden_from_list", true)
+        }
+    ).uploaded
+
     private suspend fun uploadLocalInternal(
         localPath: String,
         remote: String,

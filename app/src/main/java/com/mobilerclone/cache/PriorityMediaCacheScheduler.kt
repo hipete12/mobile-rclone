@@ -92,6 +92,7 @@ class PriorityMediaCacheScheduler(
         synchronized(lock) {
             val prevFingerprints = config.imageSettingsFingerprint() to config.videoSettingsFingerprint()
             val nextFingerprints = cfg.imageSettingsFingerprint() to cfg.videoSettingsFingerprint()
+            val placesChanged = config.allRemotes != cfg.allRemotes || config.locations != cfg.locations
             config = cfg
 
             if (!cfg.enabled) {
@@ -107,6 +108,12 @@ class PriorityMediaCacheScheduler(
                 stopped = false
                 if (prevFingerprints != nextFingerprints) {
                     completedKeys.clear()
+                }
+                if (placesChanged) {
+                    // Running work stops here; the worker drops queued folders that are no longer chosen.
+                    fgPending = fgPending?.takeIf { cfg.covers(it.remote, it.path) }
+                    fgActive?.third?.set(true)
+                    bgPreempt.set(true)
                 }
                 if (!cfg.backgroundCrawlEnabled) {
                     bgPreempt.set(true)
@@ -159,12 +166,16 @@ class PriorityMediaCacheScheduler(
                 enqueueChildDirsLocked(remote, entries, depth = 1)
             }
 
-            fgPending = ForegroundCacheRequest(
-                remote = remote,
-                path = cleanPath,
-                entries = entries.toList(),
-                forceRetryReadOnly = forceRetryReadOnly
-            )
+            fgPending = if (config.covers(remote, cleanPath)) {
+                ForegroundCacheRequest(
+                    remote = remote,
+                    path = cleanPath,
+                    entries = entries.toList(),
+                    forceRetryReadOnly = forceRetryReadOnly
+                )
+            } else {
+                null
+            }
             shouldWake = true
         }
 
@@ -227,7 +238,7 @@ class PriorityMediaCacheScheduler(
             .sortedBy { it.name.lowercase() }
         for (dir in dirs) {
             val k = key(remote, dir.path)
-            if (currentOpenKey == k) continue
+            if (currentOpenKey == k || !config.covers(remote, dir.path)) continue
             if (k in completedKeys || !bgQueuedKeys.add(k)) continue
             bgQueue.addLast(BgCrawlTask(remote = remote, path = dir.path, depth = depth))
         }
@@ -272,6 +283,7 @@ class PriorityMediaCacheScheduler(
                             val cand = bgQueue.removeFirst()
                             val k = key(cand.remote, cand.path)
                             bgQueuedKeys.remove(k)
+                            if (!config.covers(cand.remote, cand.path)) continue
                             if (k in completedKeys || manager.isRemoteReadOnly(cand.remote)) continue
                             chosen = cand
                             break
@@ -350,6 +362,7 @@ class PriorityMediaCacheScheduler(
                     val task = work.task
                     val preempt = work.preempt
                     val bgKey = key(task.remote, task.path)
+                    if (manager.isLocalStorage(task.remote)) continue
 
                     _backgroundStatus.value = BackgroundCacheStatus(
                         isRunning = true,

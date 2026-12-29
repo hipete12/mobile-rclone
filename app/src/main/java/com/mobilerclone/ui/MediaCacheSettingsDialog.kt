@@ -4,10 +4,15 @@ import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Add
+import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.DeleteSweep
 import androidx.compose.material.icons.outlined.Sync
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -16,6 +21,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.heading
@@ -23,11 +29,14 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.mobilerclone.cache.BackgroundCacheStatus
+import com.mobilerclone.cache.CacheLocation
 import com.mobilerclone.cache.FolderCacheStatus
 import com.mobilerclone.cache.ImageCompressionAlgorithm
 import com.mobilerclone.cache.MediaCacheConfig
 import com.mobilerclone.cache.VideoCompressionAlgorithm
 import com.mobilerclone.rclone.RcloneConfigHelper
+import com.mobilerclone.ui.components.AppIconButton
+import com.mobilerclone.ui.components.AppIcons
 import com.mobilerclone.ui.components.ChoiceChips
 import com.mobilerclone.ui.components.EqualGrid
 import com.mobilerclone.ui.components.FieldFrame
@@ -44,7 +53,10 @@ fun MediaCacheSettingsDialog(
     initialConfig: MediaCacheConfig,
     currentFolderStatus: FolderCacheStatus?,
     backgroundStatus: BackgroundCacheStatus = BackgroundCacheStatus(),
-    currentFolderLabel: String,
+    currentRemote: String,
+    currentPath: String,
+    isOnThisDevice: Boolean,
+    onlineRemotes: List<String>,
     onDismiss: () -> Unit,
     onSave: (MediaCacheConfig) -> Unit,
     onSyncNow: () -> Unit,
@@ -78,13 +90,27 @@ fun MediaCacheSettingsDialog(
             )
         }
 
+        val folderChosen = config.covers(currentRemote, currentPath)
+        fun withThisFolder(config: MediaCacheConfig) =
+            if (folderChosen) config else config.copy(locations = config.locations + CacheLocation(currentRemote, currentPath))
+
+        HorizontalDivider()
+        Section("Where to cache") {
+            CachePlaces(config, onlineRemotes, onChange = { config = it })
+            if (!folderChosen && !isOnThisDevice) {
+                TonalButton("Add the open folder", { config = withThisFolder(config) }, icon = Icons.Outlined.Add)
+            }
+        }
+
         HorizontalDivider()
         Section("This folder") {
             CurrentFolder(
-                label = currentFolderLabel,
+                label = "$currentRemote:/$currentPath",
                 status = currentFolderStatus,
+                isOnThisDevice = isOnThisDevice,
+                isChosen = folderChosen,
                 onSyncNow = {
-                    onSave(result().copy(enabled = true).normalized())
+                    onSave(withThisFolder(result()).copy(enabled = true).normalized())
                     onSyncNow()
                 },
                 onClear = {
@@ -150,6 +176,45 @@ fun MediaCacheSettingsDialog(
     }
 }
 
+/** Which remotes and folders get small copies. Files on this device never do. */
+@Composable
+private fun CachePlaces(config: MediaCacheConfig, onlineRemotes: List<String>, onChange: (MediaCacheConfig) -> Unit) {
+    ChoiceChips(
+        listOf(true, false), config.allRemotes, { onChange(config.copy(allRemotes = it)) },
+        { if (it) "All online remotes" else "Only chosen places" }
+    )
+    Text(
+        "Files on this device are never cached.",
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant
+    )
+    if (config.allRemotes) return
+    Column {
+        // Places on a remote that was removed or renamed stay visible, so they can be removed too.
+        val saved = config.locations.filter { it.path.isBlank() }.map { it.remote }
+        for (remote in (onlineRemotes + saved).distinct()) {
+            val whole = CacheLocation(remote)
+            SwitchRow(remote, whole in config.locations, { on ->
+                onChange(config.copy(locations = if (on) config.locations + whole else config.locations - whole))
+            })
+        }
+        for (place in config.locations.filter { it.path.isNotBlank() }) {
+            val label = "${place.remote}:/${place.path}"
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(AppIcons.Folder, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text(
+                    label,
+                    style = MaterialTheme.typography.bodyLarge,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f).padding(start = 12.dp)
+                )
+                AppIconButton(Icons.Outlined.Close, "Remove $label", { onChange(config.copy(locations = config.locations - place)) })
+            }
+        }
+    }
+}
+
 @Composable
 private fun Section(title: String, content: @Composable ColumnScope.() -> Unit) =
     Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
@@ -177,7 +242,14 @@ private fun QualitySlider(label: String, valueText: String, value: Int, onChange
 )
 
 @Composable
-private fun CurrentFolder(label: String, status: FolderCacheStatus?, onSyncNow: () -> Unit, onClear: () -> Unit) {
+private fun CurrentFolder(
+    label: String,
+    status: FolderCacheStatus?,
+    isOnThisDevice: Boolean,
+    isChosen: Boolean,
+    onSyncNow: () -> Unit,
+    onClear: () -> Unit
+) {
     val muted = MaterialTheme.colorScheme.onSurfaceVariant
     Column {
         Text(label, style = MaterialTheme.typography.bodyLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -197,12 +269,17 @@ private fun CurrentFolder(label: String, status: FolderCacheStatus?, onSyncNow: 
                 color = muted
             )
         } else {
-            Text("Nothing cached here yet.", style = MaterialTheme.typography.bodySmall, color = muted)
+            val text = when {
+                isOnThisDevice -> "This folder is on this device, so it is not cached. Clear removes copies made by older versions."
+                !isChosen -> "Not one of the chosen places. Cache now adds it."
+                else -> "Nothing cached here yet."
+            }
+            Text(text, style = MaterialTheme.typography.bodySmall, color = muted)
         }
     }
     EqualGrid(items = listOf(true, false), minCellWidth = 140.dp * LocalDensity.current.fontScale) { sync, modifier ->
         if (sync) {
-            TonalButton("Cache now", onSyncNow, modifier, icon = Icons.Outlined.Sync)
+            TonalButton("Cache now", onSyncNow, modifier, enabled = !isOnThisDevice, icon = Icons.Outlined.Sync)
         } else {
             TonalButton("Clear cache", onClear, modifier, icon = Icons.Outlined.DeleteSweep, danger = true)
         }
