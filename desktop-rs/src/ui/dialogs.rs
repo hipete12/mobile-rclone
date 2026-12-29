@@ -579,6 +579,9 @@ fn upload_picker_body(
                     }
                 }
             }
+            if state.local_picker_loading && !list.is_empty() {
+                ui.add(egui::Spinner::new().size(18.0).color(p.accent_primary));
+            }
         },
     );
     if let Some(err) = &state.local_picker_error {
@@ -594,7 +597,7 @@ fn upload_picker_body(
             if state.local_picker_loading {
                 let spinner = Rect::from_center_size(rect.center(), Vec2::splat(22.0));
                 ui.put(spinner, egui::Spinner::new().size(22.0).color(p.accent_primary));
-            } else {
+            } else if state.local_picker_error.is_none() {
                 let font = regular(FONT_BODY);
                 paint_text(ui, rect, "This folder is empty", font, p.text_muted, Align::Center);
             }

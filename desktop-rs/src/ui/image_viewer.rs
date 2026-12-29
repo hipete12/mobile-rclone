@@ -199,8 +199,8 @@ fn handle_canvas(ui: &Ui, full: Rect, area: Rect, view: &mut View) {
 
     if view.zoom > 1.05 {
         let drag = resp.drag_delta();
-        let max_x = area.width() * 0.5 * (view.zoom - 1.0);
-        let max_y = area.height() * 0.5 * (view.zoom - 1.0);
+        let max_x = (area.width() * 0.5 * (view.zoom - 1.0)).max(0.0);
+        let max_y = (area.height() * 0.5 * (view.zoom - 1.0)).max(0.0);
         view.pan[0] = (view.pan[0] + drag.x).clamp(-max_x, max_x);
         view.pan[1] = (view.pan[1] + drag.y).clamp(-max_y, max_y);
     } else {

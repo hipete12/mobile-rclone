@@ -1693,95 +1693,134 @@ pub fn dialog_with<C, R>(
 ) -> DialogOutput<R> {
     let id = Id::new("dialog").with(id);
     let p = ThemePalette::of_visuals(&ctx.style().visuals);
-    let screen = ctx.screen_rect().size();
-    let width = width.min(screen.x - SPACE_XL * 2.0);
-    let (header_h, footer_h) = (56.0, 64.0);
-    let max_body = (screen.y - SPACE_XL * 2.0 - header_h - footer_h).max(80.0);
-    let side = SPACE_XL;
-
-    let frame = Frame::new()
-        .fill(p.bg_card)
-        .corner_radius(RADIUS_DIALOG)
-        .shadow(ctx.style().visuals.window_shadow);
     egui::Modal::new(id)
         .backdrop_color(p.backdrop)
+        .frame(dialog_frame(ctx, &p))
+        .show(ctx, |ui| dialog_contents(ui, title, width, cx, body, footer))
+        .inner
+}
+
+/// Looks like [`dialog`] but floats: no backdrop, the app behind it stays usable, and it can be
+/// dragged aside. For things people keep open while they go on working.
+pub fn floating_dialog<R>(
+    ctx: &Context,
+    id: impl Hash,
+    title: &str,
+    width: f32,
+    body: impl FnOnce(&mut Ui) -> R,
+    footer: impl FnOnce(&mut Ui),
+) -> DialogOutput<R> {
+    let p = ThemePalette::of_visuals(&ctx.style().visuals);
+    let frame = dialog_frame(ctx, &p).stroke(Stroke::new(1.0_f32, p.border_subtle));
+    egui::Window::new(title)
+        .id(Id::new("floating_dialog").with(id))
+        .title_bar(false)
+        .resizable(false)
+        .collapsible(false)
+        .pivot(egui::Align2::CENTER_CENTER)
+        .default_pos(ctx.screen_rect().center())
         .frame(frame)
         .show(ctx, |ui| {
-            ui.set_width(width);
-            ui.spacing_mut().item_spacing.y = 0.0;
-
-            let mut close = false;
-            let (head, _) = ui.allocate_exact_size(vec2(width, header_h), Sense::hover());
-            let title_rect = Rect::from_min_max(
-                pos2(head.left() + side, head.top() + 4.0),
-                pos2(head.right() - 56.0, head.bottom()),
-            );
-            let mut head_ui = ui.new_child(
-                UiBuilder::new()
-                    .max_rect(title_rect)
-                    .layout(Layout::left_to_right(Align::Center))
-                    .id_salt("title"),
-            );
-            elided_label(
-                &mut head_ui,
-                title,
-                semibold(FONT_DIALOG_TITLE),
-                p.text_primary,
-            );
-            let close_rect = Rect::from_center_size(
-                pos2(head.right() - side - 6.0, title_rect.center().y),
-                Vec2::splat(CONTROL_H),
-            );
-            let mut close_ui = ui.new_child(
-                UiBuilder::new()
-                    .max_rect(close_rect)
-                    .layout(Layout::left_to_right(Align::Center))
-                    .id_salt("close"),
-            );
-            if icon_button(&mut close_ui, icons::CLOSE, "Close").clicked() {
-                close = true;
-            }
-
-            let scroll = egui::ScrollArea::vertical()
-                .id_salt("dialog_body")
-                .max_height(max_body)
-                .auto_shrink([false, true])
-                .show(ui, |ui| {
-                    Frame::new()
-                        .inner_margin(Margin {
-                            left: side as i8,
-                            right: side as i8,
-                            top: 4,
-                            bottom: 4,
-                        })
-                        .show(ui, |ui| {
-                            ui.set_width(width - side * 2.0);
-                            ui.spacing_mut().item_spacing.y = SPACE_SM;
-                            body(ui, cx)
-                        })
-                        .inner
-                });
-
-            let (foot, _) = ui.allocate_exact_size(vec2(width, footer_h), Sense::hover());
-            if scroll.content_size.y > scroll.inner_rect.height() + 1.0 {
-                ui.painter().hline(
-                    foot.x_range(),
-                    foot.top() + 0.5,
-                    Stroke::new(1.0_f32, p.border_subtle),
-                );
-            }
-            let mut foot_ui = ui.new_child(
-                UiBuilder::new()
-                    .max_rect(foot.shrink2(vec2(side, SPACE_LG)))
-                    .layout(Layout::right_to_left(Align::Center))
-                    .id_salt("footer"),
-            );
-            footer(&mut foot_ui, cx);
-
-            DialogOutput {
-                close,
-                body: scroll.inner,
-            }
+            dialog_contents(ui, title, width, &mut (), |ui, _| body(ui), |ui, _| footer(ui))
         })
-        .inner
+        .and_then(|r| r.inner)
+        .expect("a window that can't be closed or collapsed always shows its contents")
+}
+
+fn dialog_frame(ctx: &Context, p: &ThemePalette) -> Frame {
+    Frame::new()
+        .fill(p.bg_card)
+        .corner_radius(RADIUS_DIALOG)
+        .shadow(ctx.style().visuals.window_shadow)
+}
+
+fn dialog_contents<C, R>(
+    ui: &mut Ui,
+    title: &str,
+    width: f32,
+    cx: &mut C,
+    body: impl FnOnce(&mut Ui, &mut C) -> R,
+    footer: impl FnOnce(&mut Ui, &mut C),
+) -> DialogOutput<R> {
+    let p = ThemePalette::of(ui);
+    let screen = ui.ctx().screen_rect().size();
+    let side = SPACE_XL;
+    let width = width.min(screen.x - SPACE_XL * 2.0).max(side * 2.0 + 80.0);
+    let (header_h, footer_h) = (56.0, 64.0);
+    let max_body = (screen.y - SPACE_XL * 2.0 - header_h - footer_h).max(80.0);
+    ui.set_width(width);
+    ui.spacing_mut().item_spacing.y = 0.0;
+
+    let mut close = false;
+    let (head, _) = ui.allocate_exact_size(vec2(width, header_h), Sense::hover());
+    let title_rect = Rect::from_min_max(
+        pos2(head.left() + side, head.top() + 4.0),
+        pos2(head.right() - 56.0, head.bottom()),
+    );
+    let mut head_ui = ui.new_child(
+        UiBuilder::new()
+            .max_rect(title_rect)
+            .layout(Layout::left_to_right(Align::Center))
+            .id_salt("title"),
+    );
+    elided_label(
+        &mut head_ui,
+        title,
+        semibold(FONT_DIALOG_TITLE),
+        p.text_primary,
+    );
+    let close_rect = Rect::from_center_size(
+        pos2(head.right() - side - 6.0, title_rect.center().y),
+        Vec2::splat(CONTROL_H),
+    );
+    let mut close_ui = ui.new_child(
+        UiBuilder::new()
+            .max_rect(close_rect)
+            .layout(Layout::left_to_right(Align::Center))
+            .id_salt("close"),
+    );
+    if icon_button(&mut close_ui, icons::CLOSE, "Close").clicked() {
+        close = true;
+    }
+
+    let scroll = egui::ScrollArea::vertical()
+        .id_salt("dialog_body")
+        .max_height(max_body)
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            Frame::new()
+                .inner_margin(Margin {
+                    left: side as i8,
+                    right: side as i8,
+                    top: 4,
+                    bottom: 4,
+                })
+                .show(ui, |ui| {
+                    ui.set_width(width - side * 2.0);
+                    ui.spacing_mut().item_spacing.y = SPACE_SM;
+                    body(ui, cx)
+                })
+                .inner
+        });
+
+    let (foot, _) = ui.allocate_exact_size(vec2(width, footer_h), Sense::hover());
+    if scroll.content_size.y > scroll.inner_rect.height() + 1.0 {
+        ui.painter().hline(
+            foot.x_range(),
+            foot.top() + 0.5,
+            Stroke::new(1.0_f32, p.border_subtle),
+        );
+    }
+    let mut foot_ui = ui.new_child(
+        UiBuilder::new()
+            .max_rect(foot.shrink2(vec2(side, SPACE_LG)))
+            .layout(Layout::right_to_left(Align::Center))
+            .id_salt("footer"),
+    );
+    footer(&mut foot_ui, cx);
+
+    DialogOutput {
+        close,
+        body: scroll.inner,
+    }
 }

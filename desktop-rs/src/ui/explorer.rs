@@ -224,6 +224,7 @@ fn handle_explorer_shortcuts(
         || dialogs.any_open()
         || state.pending_open_with.is_some()
         || state.editor_doc.is_some()
+        || state.exported_text_modal.is_some()
     {
         return;
     }
@@ -824,6 +825,23 @@ fn folder_label(remote: &str, path: &str) -> String {
 }
 
 /// Transfers, streaming and media cache in progress, one line each.
+/// [`banner`] that also reacts to a click beside its buttons. The click area is registered before
+/// the buttons, so that it lies beneath them and doesn't take their clicks.
+fn clickable_banner<R>(
+    ui: &mut egui::Ui,
+    salt: &'static str,
+    tone: Tone,
+    icon: &str,
+    title: &str,
+    actions: impl FnOnce(&mut egui::Ui) -> R,
+) -> (R, bool) {
+    let scope = ui.scope_builder(
+        egui::UiBuilder::new().id_salt(("banner", salt)).sense(Sense::click()),
+        |ui| banner(ui, salt, tone, icon, title, None, actions).inner,
+    );
+    (scope.inner, scope.response.clicked())
+}
+
 fn render_explorer_banners(
     ctx: &egui::Context,
     ui: &mut egui::Ui,
@@ -882,7 +900,7 @@ fn render_explorer_banners(
                 _ if upload => (Tone::Neutral, icons::UPLOAD),
                 _ => (Tone::Neutral, icons::DOWNLOAD),
             };
-            let out = banner(ui, "batch", tone, icon, &title, None, |ui| {
+            let (details, clicked) = clickable_banner(ui, "batch", tone, icon, &title, |ui| {
                 ui.spacing_mut().item_spacing.x = SPACE_XS;
                 if batch.status.is_active() {
                     if Btn::ghost("Pause").small().show(ui).clicked() {
@@ -893,7 +911,7 @@ fn render_explorer_banners(
                 }
                 Btn::ghost("Details").small().show(ui).clicked()
             });
-            if out.inner || out.response.interact(Sense::click()).clicked() {
+            if details || clicked {
                 state.open_progress_detail(ProgressDetailTarget::Batch(batch.id));
             }
         }
@@ -943,7 +961,7 @@ fn render_explorer_banners(
                 }
                 (Tone::Neutral, icons::CACHE, title)
             };
-            let out = banner(ui, "cache", tone, icon, &title, None, |ui| {
+            let (details, clicked) = clickable_banner(ui, "cache", tone, icon, &title, |ui| {
                 ui.spacing_mut().item_spacing.x = SPACE_XS;
                 if status.is_syncing {
                     if Btn::ghost("Stop").small().show(ui).clicked() {
@@ -954,7 +972,7 @@ fn render_explorer_banners(
                 }
                 Btn::ghost("Details").small().show(ui).clicked()
             });
-            open_detail |= out.inner || out.response.interact(Sense::click()).clicked();
+            open_detail |= details || clicked;
         }
         if show_background {
             let mut title = format!(
@@ -965,14 +983,14 @@ fn render_explorer_banners(
             if !background.active_file_name.is_empty() {
                 title = format!("{title} – {}", background.active_file_name);
             }
-            let out = banner(ui, "background", Tone::Neutral, icons::CACHE, &title, None, |ui| {
+            let (details, clicked) = clickable_banner(ui, "background", Tone::Neutral, icons::CACHE, &title, |ui| {
                 ui.spacing_mut().item_spacing.x = SPACE_XS;
                 if Btn::ghost("Stop").small().show(ui).clicked() {
                     state.cancel_current_folder_cache_sync();
                 }
                 Btn::ghost("Details").small().show(ui).clicked()
             });
-            open_detail |= out.inner || out.response.interact(Sense::click()).clicked();
+            open_detail |= details || clicked;
         }
         if open_detail {
             state.open_progress_detail(ProgressDetailTarget::MediaCache);

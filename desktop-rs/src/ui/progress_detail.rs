@@ -14,7 +14,7 @@ use crate::ui::transfers::{
     job_status, job_title, route_line,
 };
 use crate::ui::widgets::{
-    badge, card_grid, dialog, divider, elided_label, help_text, note, paint_icon, paint_text,
+    badge, card_grid, floating_dialog, divider, elided_label, help_text, note, paint_icon, paint_text,
     progress_bar, section_title, split_row, Btn, Tone,
 };
 use egui::{pos2, vec2, Align, Layout, Rect, Sense, Ui, Vec2};
@@ -87,7 +87,7 @@ fn footer(ui: &mut Ui, buttons: Vec<(Btn<'_>, Action)>, left: Option<(Btn<'_>, A
 
 fn gone_dialog(ctx: &egui::Context) -> Option<Action> {
     let mut action = None;
-    let out = dialog(
+    let out = floating_dialog(
         ctx,
         "progress",
         "Transfer details",
@@ -204,7 +204,7 @@ fn error_box(ui: &mut Ui, text: &str) {
 fn batch_dialog(ctx: &egui::Context, batch: &DesktopTransferBatch) -> Option<Action> {
     let (icon, verb) = batch_direction(batch.direction);
     let mut action = None;
-    let out = dialog(
+    let out = floating_dialog(
         ctx,
         "progress",
         &format!("{verb} details"),
@@ -391,7 +391,7 @@ fn item_row(ui: &mut Ui, item: &DesktopBatchItem) {
 fn job_dialog(ctx: &egui::Context, job: &TransferJob) -> Option<Action> {
     let (icon, verb) = job_operation(job);
     let mut action = None;
-    let out = dialog(
+    let out = floating_dialog(
         ctx,
         "progress",
         &format!("{verb} details"),
@@ -476,7 +476,7 @@ fn cache_dialog(ctx: &egui::Context, state: &DesktopAppState) -> Option<Action> 
     let status = state.folder_cache_status.clone().unwrap_or_default();
     let bg = &state.background_cache_status;
     let mut action = None;
-    let out = dialog(
+    let out = floating_dialog(
         ctx,
         "progress",
         "Preview cache",

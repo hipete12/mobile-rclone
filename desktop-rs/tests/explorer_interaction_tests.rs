@@ -923,3 +923,65 @@ fn desktop_app_startup_installs_fonts_that_render_chinese_file_names() {
         }
     }
 }
+
+/// The banner reacts to clicks as a whole; that must not swallow the clicks on its own buttons.
+#[test]
+fn banner_buttons_act_themselves_and_the_rest_of_the_banner_opens_details() {
+    use mobile_rclone_desktop::models::{
+        DesktopTransferBatch, TransferBatchDirection, TransferBatchStatus,
+    };
+    let mut h = Harness::new();
+    h.state.media_cache_config.enabled = true;
+    h.state.folder_cache_status = Some(mobile_rclone_desktop::models::FolderCacheStatus {
+        cached_item_count: 6,
+        ..Default::default()
+    });
+    h.state.batches = vec![DesktopTransferBatch {
+        id: "b1".into(),
+        title: "Camera Roll".into(),
+        direction: TransferBatchDirection::Upload,
+        src_remote: String::new(),
+        src_dir: String::new(),
+        dst_remote: "local".into(),
+        dst_dir: String::new(),
+        status: TransferBatchStatus::Failed,
+        status_detail: String::new(),
+        last_error: "quota exceeded".into(),
+        created_at_ms: 0,
+        total_files: 4,
+        completed_files: 1,
+        failed_files: 0,
+        total_bytes: 400,
+        completed_bytes: 100,
+        active_file_name: String::new(),
+        active_file_transferred: 0,
+        active_file_total: 0,
+        speed_bytes_per_sec: 0.0,
+        items: Vec::new(),
+    }];
+
+    h.step(vec![], Modifiers::NONE, 0.2);
+    let out = h.step(vec![], Modifiers::NONE, 0.2);
+    let options = find_text_center(&out, "Options").expect("Options painted");
+    h.click_at(options, Modifiers::NONE);
+    assert!(h.dialogs.show_media_cache, "Options must open the media cache dialog");
+    assert!(h.state.progress_detail_target.is_none(), "Options must not open the details");
+    h.dialogs.show_media_cache = false;
+
+    let out = h.step(vec![], Modifiers::NONE, 1.0);
+    let resume = find_text_center(&out, "Resume").expect("Resume painted");
+    let (_, title) = collect_text_rects(&out)
+        .into_iter()
+        .find(|(text, _)| text.starts_with("Upload failed at"))
+        .expect("banner title painted");
+    let title = title.center();
+    h.click_at(title, Modifiers::NONE);
+    assert!(h.state.progress_detail_target.is_some(), "the banner itself opens the details");
+    h.state.progress_detail_target = None;
+
+    h.step(vec![], Modifiers::NONE, 1.0);
+    h.click_at(resume, Modifiers::NONE);
+    assert!(h.state.progress_detail_target.is_none(), "Resume must not open the details");
+    // Resuming clears the error right away; this batch has no items, so its run ends at once.
+    assert_eq!(h.state.batches[0].last_error, "", "Resume must resume the batch");
+}

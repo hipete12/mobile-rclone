@@ -884,8 +884,17 @@ fn type_field(
         select(ui, "remote_type", &selected, w, |ui| {
             wide_options(ui, |ui| {
                 let p = ThemePalette::of(ui);
-                let mut category = "";
+                // Templates of one category aren't always adjacent; group them under one heading.
+                let mut order: Vec<&str> = Vec::new();
                 for tpl in &state.templates {
+                    if !order.contains(&tpl.category.as_str()) {
+                        order.push(&tpl.category);
+                    }
+                }
+                let mut templates: Vec<_> = state.templates.iter().collect();
+                templates.sort_by_key(|t| order.iter().position(|c| *c == t.category));
+                let mut category = "";
+                for tpl in templates {
                     if tpl.category != category {
                         if !category.is_empty() {
                             ui.add_space(SPACE_SM);
@@ -1086,7 +1095,17 @@ fn input_with_presets(
         ui.allocate_ui_with_layout(
             vec2(ui.available_width() - CONTROL_H - SPACE_XS, CONTROL_H),
             Layout::left_to_right(Align::Center),
-            |ui| TextInput::new(val).hint(hint).password(secret).show(ui),
+            |ui| {
+                let input = TextInput::new(val).hint(hint).password(secret).show(ui);
+                // The list hangs off the whole row, so a click here doesn't count as outside it.
+                if input.clicked() || input.gained_focus() {
+                    ui.memory_mut(|m| {
+                        if m.is_popup_open(popup) {
+                            m.close_popup();
+                        }
+                    });
+                }
+            },
         );
         let open = ui.memory(|m| m.is_popup_open(popup));
         if Btn::icon_only(BtnKind::Tonal, icons::CARET_DOWN, "Presets")
