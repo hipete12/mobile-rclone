@@ -3,49 +3,23 @@ package com.mobilerclone
 import android.Manifest
 import android.content.ActivityNotFoundException
 import android.content.Intent
+import android.graphics.Color
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
 import android.provider.Settings
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.browser.customtabs.CustomTabsIntent
-import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.isSystemInDarkTheme
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.WindowInsets
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.navigationBars
-import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.windowInsetsPadding
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Cloud
-import androidx.compose.material.icons.filled.Folder
-import androidx.compose.material.icons.filled.SwapHoriz
-import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.Icon
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Scaffold
-import androidx.compose.material3.ScaffoldDefaults
-import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
-import androidx.compose.material3.Surface
-import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -55,15 +29,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
-import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.core.content.FileProvider
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -73,12 +39,14 @@ import com.mobilerclone.provider.RcloneStreamContentProvider
 import com.mobilerclone.rclone.FileEntry
 import com.mobilerclone.rclone.RcloneConfigHelper
 import com.mobilerclone.service.TransferAndStreamService
+import com.mobilerclone.ui.AppShell
 import com.mobilerclone.ui.AppTab
 import com.mobilerclone.ui.ExplorerScreen
 import com.mobilerclone.ui.ExplorerViewMode
 import com.mobilerclone.ui.GridViewConfig
 import com.mobilerclone.ui.ImageThumbnailCache
 import com.mobilerclone.ui.ImageViewerScreen
+import com.mobilerclone.ui.LoadingScreen
 import com.mobilerclone.ui.MainController
 import com.mobilerclone.ui.ProgressDetailDialog
 import com.mobilerclone.ui.RemotesScreen
@@ -186,10 +154,13 @@ class MainActivity : ComponentActivity() {
         setContent {
             val state by controller.state.collectAsState()
             val isDark = state.themeMode.resolveDark(isSystemInDarkTheme())
-            LaunchedEffect(isDark) {
-                WindowCompat.getInsetsController(window, window.decorView).apply {
-                    isAppearanceLightStatusBars = !isDark
-                    isAppearanceLightNavigationBars = !isDark
+            // The image viewer is black in both themes, so it always gets light system bar icons.
+            val darkBars = isDark || state.imageViewer != null
+            LaunchedEffect(darkBars) {
+                val style = SystemBarStyle.auto(Color.TRANSPARENT, Color.TRANSPARENT) { darkBars }
+                enableEdgeToEdge(statusBarStyle = style, navigationBarStyle = style)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    window.isNavigationBarContrastEnforced = false
                 }
             }
             MobileRcloneTheme(darkTheme = isDark) {
@@ -568,12 +539,7 @@ internal fun MobileRcloneRoot(
     }
 
     if (state.isInitializing) {
-        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                CircularProgressIndicator()
-                Text("Unlocking Post-Quantum rclone Vault…", modifier = Modifier.padding(top = 12.dp))
-            }
-        }
+        LoadingScreen()
         return
     }
 
@@ -608,49 +574,41 @@ internal fun MobileRcloneRoot(
         }
     }
 
-    Scaffold(
-        snackbarHost = { SnackbarHost(snackbarHostState) },
-        contentWindowInsets = if (isImmersiveGrid) WindowInsets(0, 0, 0, 0) else ScaffoldDefaults.contentWindowInsets,
-        bottomBar = {
-            if (!isImmersiveGrid) {
-                val activeTransfersCount = state.transfers.count { it.status == "running" || it.status == "pending" } +
-                    state.uploadBatches.count { it.isActive }
-                CompactBottomNavBar(
-                    activeTab = state.activeTab,
-                    activeTransfersCount = activeTransfersCount,
-                    onSelectTab = { controller.selectTab(it) }
-                )
-            }
-        }
-    ) { outerPadding ->
-        Box(modifier = Modifier.padding(outerPadding)) {
-            when (state.activeTab) {
-                AppTab.EXPLORER -> ExplorerScreen(
-                    state = state,
-                    controller = controller,
-                    thumbnailCache = thumbnailCache,
-                    needsStoragePermission = !hasAllFilesPermission(),
-                    onRequestStoragePermission = requestAllFilesPermission,
-                    onPickUploadFiles = { uploadFilesLauncher.launch(arrayOf("*/*")) },
-                    onPickUploadFolder = { uploadFolderLauncher.launch(null) },
-                    onPickDownloadFolder = { entries ->
-                        pendingDownloadEntries = entries
-                        downloadFolderLauncher.launch(null)
-                    }
-                )
-                AppTab.REMOTES -> RemotesScreen(
-                    state = state,
-                    controller = controller,
-                    importedConfText = importedConfText,
-                    onClearImportedConfText = { importedConfText = null },
-                    onPickRcloneConfFile = { confPickerLauncher.launch(arrayOf("*/*")) },
-                    onShareExportedText = onShareText
-                )
-                AppTab.TRANSFERS -> TransfersScreen(
-                    state = state,
-                    controller = controller
-                )
-            }
+    val activeTransfersCount = state.transfers.count { it.status == "running" || it.status == "pending" } +
+        state.uploadBatches.count { it.isActive }
+    AppShell(
+        activeTab = state.activeTab,
+        activeTransfersCount = activeTransfersCount,
+        immersive = isImmersiveGrid,
+        snackbarHostState = snackbarHostState,
+        onSelectTab = { controller.selectTab(it) }
+    ) {
+        when (state.activeTab) {
+            AppTab.EXPLORER -> ExplorerScreen(
+                state = state,
+                controller = controller,
+                thumbnailCache = thumbnailCache,
+                needsStoragePermission = !hasAllFilesPermission(),
+                onRequestStoragePermission = requestAllFilesPermission,
+                onPickUploadFiles = { uploadFilesLauncher.launch(arrayOf("*/*")) },
+                onPickUploadFolder = { uploadFolderLauncher.launch(null) },
+                onPickDownloadFolder = { entries ->
+                    pendingDownloadEntries = entries
+                    downloadFolderLauncher.launch(null)
+                }
+            )
+            AppTab.REMOTES -> RemotesScreen(
+                state = state,
+                controller = controller,
+                importedConfText = importedConfText,
+                onClearImportedConfText = { importedConfText = null },
+                onPickRcloneConfFile = { confPickerLauncher.launch(arrayOf("*/*")) },
+                onShareExportedText = onShareText
+            )
+            AppTab.TRANSFERS -> TransfersScreen(
+                state = state,
+                controller = controller
+            )
         }
     }
 
@@ -664,137 +622,6 @@ internal fun MobileRcloneRoot(
                 controller.selectTab(AppTab.EXPLORER)
             },
             onDismiss = { controller.closeProgressDetail() }
-        )
-    }
-}
-
-@Composable
-private fun CompactBottomNavBar(
-    activeTab: AppTab,
-    activeTransfersCount: Int,
-    onSelectTab: (AppTab) -> Unit
-) {
-    Surface(
-        tonalElevation = 2.dp,
-        shadowElevation = 4.dp,
-        color = MaterialTheme.colorScheme.surfaceContainerLow
-    ) {
-        Column(modifier = Modifier.fillMaxWidth()) {
-            HorizontalDivider(
-                thickness = 0.5.dp,
-                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f)
-            )
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .windowInsetsPadding(WindowInsets.navigationBars)
-                    .height(54.dp)
-                    .padding(horizontal = 8.dp),
-                horizontalArrangement = Arrangement.SpaceEvenly,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                CompactNavTabItem(
-                    selected = activeTab == AppTab.EXPLORER,
-                    label = "Files",
-                    icon = Icons.Default.Folder,
-                    badgeCount = 0,
-                    onClick = { onSelectTab(AppTab.EXPLORER) },
-                    modifier = Modifier.weight(1f)
-                )
-                CompactNavTabItem(
-                    selected = activeTab == AppTab.REMOTES,
-                    label = "Remotes",
-                    icon = Icons.Default.Cloud,
-                    badgeCount = 0,
-                    onClick = { onSelectTab(AppTab.REMOTES) },
-                    modifier = Modifier.weight(1f)
-                )
-                CompactNavTabItem(
-                    selected = activeTab == AppTab.TRANSFERS,
-                    label = "Transfers",
-                    icon = Icons.Default.SwapHoriz,
-                    badgeCount = activeTransfersCount,
-                    onClick = { onSelectTab(AppTab.TRANSFERS) },
-                    modifier = Modifier.weight(1f)
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun CompactNavTabItem(
-    selected: Boolean,
-    label: String,
-    icon: ImageVector,
-    badgeCount: Int,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier
-) {
-    val activeTint = MaterialTheme.colorScheme.onSecondaryContainer
-    val inactiveTint = MaterialTheme.colorScheme.onSurfaceVariant
-    val tint = if (selected) MaterialTheme.colorScheme.primary else inactiveTint
-
-    Column(
-        modifier = modifier
-            .height(48.dp)
-            .clip(RoundedCornerShape(10.dp))
-            .clickable(onClick = onClick)
-            .padding(horizontal = 4.dp, vertical = 3.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.Center
-    ) {
-        Box(
-            modifier = Modifier
-                .clip(RoundedCornerShape(12.dp))
-                .then(
-                    if (selected) {
-                        Modifier.background(MaterialTheme.colorScheme.secondaryContainer)
-                    } else {
-                        Modifier
-                    }
-                )
-                .padding(horizontal = 12.dp, vertical = 2.dp),
-            contentAlignment = Alignment.Center
-        ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Icon(
-                    imageVector = icon,
-                    contentDescription = label,
-                    modifier = Modifier.size(19.dp),
-                    tint = if (selected) activeTint else inactiveTint
-                )
-                if (badgeCount > 0) {
-                    Spacer(Modifier.width(4.dp))
-                    Surface(
-                        color = MaterialTheme.colorScheme.primary,
-                        shape = RoundedCornerShape(8.dp)
-                    ) {
-                        Text(
-                            text = if (badgeCount > 99) "99+" else badgeCount.toString(),
-                            style = MaterialTheme.typography.labelSmall.copy(
-                                fontSize = 10.sp,
-                                lineHeight = 11.sp
-                            ),
-                            fontWeight = FontWeight.Bold,
-                            color = MaterialTheme.colorScheme.onPrimary,
-                            maxLines = 1,
-                            softWrap = false,
-                            modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
-                        )
-                    }
-                }
-            }
-        }
-        Spacer(Modifier.height(1.dp))
-        Text(
-            text = label,
-            style = MaterialTheme.typography.labelSmall,
-            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-            color = tint,
-            maxLines = 1,
-            softWrap = false,
-            overflow = TextOverflow.Ellipsis
         )
     }
 }
