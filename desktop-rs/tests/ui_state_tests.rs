@@ -176,7 +176,6 @@ fn grid_view_orders_pictures_at_top_and_media_cache_diff_images_first() {
     use mobile_rclone_desktop::models::{ExplorerViewMode, MediaCacheManifest};
     use mobile_rclone_desktop::state::DesktopAppState;
     use mobile_rclone_desktop::thumbnail_cache::ThumbnailCache;
-    use std::collections::HashSet;
     use std::sync::Arc;
 
     let tmp = TempDir::new().unwrap();
@@ -268,11 +267,12 @@ fn grid_view_orders_pictures_at_top_and_media_cache_diff_images_first() {
     let diff = FolderMediaCacheManager::compute_folder_diff(
         &app.entries,
         &MediaCacheManifest::default(),
-        &HashSet::new(),
+        &[],
         &MediaCacheConfig {
             enabled: true,
             ..Default::default()
         },
+        None,
     );
     let diff_names: Vec<String> = diff.to_process.into_iter().map(|e| e.name).collect();
     assert_eq!(diff_names, vec!["a_photo.jpg", "z_photo.png", "clip.mp4"]);

@@ -384,6 +384,9 @@ class NativeRcloneBackend : RcloneBackend {
         callRaw("revoke_stream", buildJsonObject { put("token", token) })
     }
 
+    override suspend fun streamStatus(token: String): StreamStatus =
+        call("stream_status", buildJsonObject { put("token", token) })
+
     override suspend fun openHandle(remote: String, path: String): HandleInfo =
         call(
             "open_handle",

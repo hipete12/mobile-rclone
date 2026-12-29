@@ -1,5 +1,5 @@
 use crate::backend::RcloneBackend;
-use crate::external_open::{open_target, trim_open_cache};
+use crate::external_open::{open_target, remove_opened_media, trim_open_cache};
 use crate::helpers::{
     cache_key_file_name, choose_open_strategy, file_extension_lower, is_hidden_media_cache_folder,
     is_image_entry, is_inside_media_cache_path, is_valid_remote_name, is_video_entry, join_path,
@@ -7,7 +7,7 @@ use crate::helpers::{
 };
 use crate::media_cache::{FolderMediaCacheManager, PriorityMediaCacheScheduler};
 use crate::models::{
-    AppTab, BackendSchema, BackendTemplate, BackgroundCacheStatus, ClipboardEntry, ClipboardMode,
+    AppTab, BackendSchema, BackendTemplate, BackgroundCacheStatus, CachePause, ClipboardEntry, ClipboardMode,
     ClipboardState, CryptSetupRequest, DesktopBatchItem, DesktopSettings, DesktopTransferBatch,
     EditorDocument, EntropyEstimate, ExplorerViewMode, FileEntry, FolderCacheStatus,
     GeneratedSecret, GridViewConfig, ImageViewerState, MediaCacheConfig, MediaCacheManifest,
@@ -60,6 +60,7 @@ pub enum AppMessage {
     },
     StreamRegistered {
         registration: StreamRegistration,
+        local_file: PathBuf,
         always_choose: bool,
     },
     DownloadedForOpen {
@@ -106,6 +107,9 @@ pub enum AppMessage {
         status: FolderCacheStatus,
     },
     BackgroundCacheStatusUpdated(BackgroundCacheStatus),
+    StreamEnded {
+        token: String,
+    },
     LocalPickerLoaded {
         path: String,
         entries: Result<Vec<FileEntry>, String>,
@@ -136,6 +140,27 @@ pub enum UndoAction {
         remote: String,
         path: String,
     },
+}
+
+impl UndoAction {
+    /// Everything that undoing changes.
+    fn paths(&self) -> Vec<(String, String)> {
+        match self {
+            Self::Moved { items } => items
+                .iter()
+                .flat_map(|(src_remote, src, dst_remote, dst, _)| {
+                    [(src_remote.clone(), src.clone()), (dst_remote.clone(), dst.clone())]
+                })
+                .collect(),
+            Self::Copied { items } => {
+                items.iter().map(|(remote, path, _)| (remote.clone(), path.clone())).collect()
+            }
+            Self::Renamed { remote, old_path, new_path, .. } => {
+                vec![(remote.clone(), old_path.clone()), (remote.clone(), new_path.clone())]
+            }
+            Self::CreatedFolder { remote, path } => vec![(remote.clone(), path.clone())],
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -210,7 +235,8 @@ pub struct DesktopAppState {
     pub batch_controls: HashMap<String, (Arc<AtomicBool>, Arc<AtomicBool>)>,
     pub next_batch_seq: u64,
     pub active_stream: Option<StreamRegistration>,
-    pub active_stream_child: Option<std::process::Child>,
+    /// Where a download of the streamed file would be.
+    active_stream_file: Option<PathBuf>,
 
     // Remote editor / schema / validation / crypt helper state
     pub active_schema: Option<BackendSchema>,
@@ -318,6 +344,7 @@ impl DesktopAppState {
             on_bg_status,
         ));
 
+        remove_opened_media(&paths.open_cache_dir());
         Self {
             backend,
             paths,
@@ -362,7 +389,7 @@ impl DesktopAppState {
             batch_controls: HashMap::new(),
             next_batch_seq: 1,
             active_stream: None,
-            active_stream_child: None,
+            active_stream_file: None,
             active_schema: None,
             active_validation: None,
             loaded_edit_config: None,
@@ -691,11 +718,18 @@ impl DesktopAppState {
                     self.status_message = Some(format!("Saved {}", file_name));
                     self.refresh_current_directory();
                 }
+                AppMessage::StreamEnded { token } => {
+                    if self.active_stream.as_ref().is_some_and(|s| s.token == token) {
+                        self.stop_active_stream_silent();
+                    }
+                }
                 AppMessage::StreamRegistered {
                     registration,
+                    local_file,
                     always_choose,
                 } => {
                     self.stop_active_stream_silent();
+                    self.active_stream_file = Some(local_file);
                     let ext = file_extension_lower(&registration.file_name);
                     self.active_stream = Some(registration.clone());
                     if always_choose {
@@ -709,11 +743,12 @@ impl DesktopAppState {
                         let custom = self.default_apps_by_ext.get(&ext).map(String::as_str);
                         match open_target(&registration.url, custom) {
                             Ok(child_opt) => {
-                                self.active_stream_child = child_opt;
+                                self.watch_stream(child_opt);
                                 self.status_message =
                                     Some(format!("Streaming {}", registration.file_name));
                             }
                             Err(err) => {
+                                self.stop_active_stream_silent();
                                 self.error_message = Some(err);
                             }
                         }
@@ -841,6 +876,9 @@ impl DesktopAppState {
                     }
                 }
             }
+        }
+        if changed {
+            self.update_cache_pauses();
         }
         changed
     }
@@ -1006,10 +1044,36 @@ impl DesktopAppState {
         self.cancel_active_folder_cache();
         if let Some(status) = &mut self.folder_cache_status {
             status.is_syncing = false;
-            status.current_file_name.clear();
         }
-        self.background_cache_status.is_running = false;
+        self.background_cache_status = BackgroundCacheStatus::default();
         self.status_message = Some("Stopped .img cache sync".to_string());
+    }
+
+    /// Makes all copies in a folder of the current remote again, with the settings of now.
+    pub fn refresh_folder_cache(&mut self, path: &str) {
+        let remote = self.current_remote.clone();
+        if !self.media_cache_config.enabled {
+            self.status_message = Some("Turn the media cache on first".to_string());
+        } else if !self.caches_folder(&remote, path) {
+            self.status_message = Some(if self.is_local_storage(&remote) {
+                "Files on this device are never cached".to_string()
+            } else {
+                "This folder is not one of the places to cache".to_string()
+            });
+        } else {
+            self.media_cache_scheduler.refresh_folder(&remote, path);
+            let name = path.rsplit('/').next().filter(|n| !n.is_empty()).unwrap_or(&remote);
+            self.status_message = Some(format!("Refreshing the cached copies in {name}"));
+        }
+    }
+
+    /// The media cache waits while files are transferred or a video plays.
+    fn update_cache_pauses(&self) {
+        let transferring = self.batches.iter().any(|b| b.status.is_active())
+            || self.transfers.iter().any(|t| matches!(t.status.as_str(), "running" | "pending"));
+        self.media_cache_scheduler.set_paused(CachePause::Transfer, transferring);
+        self.media_cache_scheduler
+            .set_paused(CachePause::Playback, self.active_stream.is_some());
     }
 
     pub fn clear_current_folder_cache(&mut self) {
@@ -1017,12 +1081,17 @@ impl DesktopAppState {
         let path = self.current_path.clone();
         self.media_cache_scheduler.clear_folder_state(&remote, &path);
         let manager = Arc::clone(&self.media_cache_manager);
+        let scheduler = Arc::clone(&self.media_cache_scheduler);
         let tx = self.tx.clone();
         let notify = self.on_notify.clone();
         self.folder_cache_status = None;
         self.current_folder_cache_manifest = MediaCacheManifest::default();
 
         self.rt.spawn(async move {
+            let cache_dir = media_cache_dir_path(&path);
+            let _waiting = scheduler
+                .begin_file_operation(vec![(remote.clone(), path.clone()), (remote.clone(), cache_dir)])
+                .await;
             let removed = manager.clear_folder_cache(&remote, &path).await;
             Self::emit_from(
                 &tx,
@@ -1291,7 +1360,14 @@ impl DesktopAppState {
                 .to_string()
         };
 
+        let scheduler = Arc::clone(&self.media_cache_scheduler);
         self.rt.spawn(async move {
+            let paths = moves
+                .iter()
+                .flat_map(|(entry, new_path)| [entry.path.clone(), new_path.clone()])
+                .map(|path| (remote.clone(), path))
+                .collect();
+            let _waiting = scheduler.begin_file_operation(paths).await;
             let mut moved_records: Vec<(String, String, String, String, bool)> = Vec::new();
             let mut first_err = None;
             for (entry, new_path) in moves {
@@ -1352,7 +1428,9 @@ impl DesktopAppState {
         let tx = self.tx.clone();
         let notify = self.on_notify.clone();
 
+        let scheduler = Arc::clone(&self.media_cache_scheduler);
         self.rt.spawn(async move {
+            let _waiting = scheduler.begin_file_operation(action.paths()).await;
             let res: Result<String, String> = match action {
                 UndoAction::Moved { items } => {
                     let mut restored = 0usize;
@@ -1438,7 +1516,17 @@ impl DesktopAppState {
             self.clipboard = None;
         }
 
+        let scheduler = Arc::clone(&self.media_cache_scheduler);
         self.rt.spawn(async move {
+            let mut paths = Vec::new();
+            for item in &cb.items {
+                paths.push((dst_remote.clone(), join_path(&dst_dir, &item.entry.name)));
+                if is_cut {
+                    paths.push((item.remote.clone(), item.entry.path.clone()));
+                }
+            }
+            let _waiting = scheduler.begin_file_operation(paths).await;
+            let mut job_ids = Vec::new();
             let mut started = 0usize;
             let mut first_err = None;
             let mut moved_undo: Vec<(String, String, String, String, bool)> = Vec::new();
@@ -1469,8 +1557,9 @@ impl DesktopAppState {
                     )
                     .await
                 {
-                    Ok(_) => {
+                    Ok(job) => {
                         started += 1;
+                        job_ids.push(job.id);
                         if is_cut {
                             moved_undo.push((
                                 item.remote.clone(),
@@ -1516,6 +1605,19 @@ impl DesktopAppState {
                 Self::emit_from(&tx, &notify, AppMessage::TransfersLoaded(jobs));
             }
             Self::emit_from(&tx, &notify, AppMessage::RefreshDirectory);
+
+            // The jobs run in the engine. The media cache stays away until they are done.
+            for id in job_ids {
+                while let Ok(job) = backend.get_transfer(&id).await {
+                    if !matches!(job.status.as_str(), "running" | "pending") {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                }
+            }
+            if started > 0 {
+                Self::emit_from(&tx, &notify, AppMessage::RefreshDirectory);
+            }
         });
     }
 
@@ -1640,7 +1742,10 @@ impl DesktopAppState {
         let tx = self.tx.clone();
         let notify = self.on_notify.clone();
 
+        let scheduler = Arc::clone(&self.media_cache_scheduler);
         self.rt.spawn(async move {
+            let paths = [&old_path, &new_path].map(|path| (remote.clone(), path.clone()));
+            let _waiting = scheduler.begin_file_operation(paths.to_vec()).await;
             match backend
                 .rename(&remote, &old_path, &new_path, entry.is_dir)
                 .await
@@ -1679,7 +1784,10 @@ impl DesktopAppState {
         let tx = self.tx.clone();
         let notify = self.on_notify.clone();
 
+        let scheduler = Arc::clone(&self.media_cache_scheduler);
         self.rt.spawn(async move {
+            let paths = targets.iter().map(|e| (remote.clone(), e.path.clone())).collect();
+            let _waiting = scheduler.begin_file_operation(paths).await;
             let mut deleted = 0usize;
             let mut first_err = None;
             for entry in targets {
@@ -2943,6 +3051,8 @@ impl DesktopAppState {
                 let backend = Arc::clone(&self.backend);
                 let tx = self.tx.clone();
                 let notify = self.on_notify.clone();
+                let local_file =
+                    self.paths.open_cache_dir().join(cache_key_file_name(&remote, &target_entry));
                 self.rt.spawn(async move {
                     match backend.register_stream(&remote, &target_entry.path).await {
                         Ok(registration) => Self::emit_from(
@@ -2950,6 +3060,7 @@ impl DesktopAppState {
                             &notify,
                             AppMessage::StreamRegistered {
                                 registration,
+                                local_file,
                                 always_choose,
                             },
                         ),
@@ -3016,11 +3127,14 @@ impl DesktopAppState {
         match open_target(&pending.target, app_clean.as_deref()) {
             Ok(child_opt) => {
                 if pending.is_stream {
-                    self.active_stream_child = child_opt;
+                    self.watch_stream(child_opt);
                 }
                 self.status_message = Some(format!("Opened {}", pending.display_name));
             }
             Err(err) => {
+                if pending.is_stream {
+                    self.stop_active_stream_silent();
+                }
                 self.error_message = Some(err);
             }
         }
@@ -3035,28 +3149,47 @@ impl DesktopAppState {
     }
 
     fn stop_active_stream_internal(&mut self, update_status: bool) {
-        self.active_stream_child = None;
+        let local_file = self.active_stream_file.take();
         let Some(active) = self.active_stream.take() else {
             return;
         };
         let backend = Arc::clone(&self.backend);
         self.rt.spawn(async move {
             let _ = backend.revoke_stream(&active.token).await;
+            if let Some(file) = local_file {
+                let _ = std::fs::remove_file(file);
+            }
         });
         if update_status {
             self.status_message = Some("Stream stopped".to_string());
         }
     }
 
-    pub fn poll_stream_child(&mut self) {
-        let exited = match &mut self.active_stream_child {
-            Some(child) => matches!(child.try_wait(), Ok(Some(_)) | Err(_)),
-            None => false,
+    /// Stops the stream once its player was closed. `player` is only known for some apps, so the
+    /// stream itself is watched too.
+    fn watch_stream(&self, mut player: Option<std::process::Child>) {
+        let Some(token) = self.active_stream.as_ref().map(|s| s.token.clone()) else {
+            return;
         };
-        if exited {
-            self.active_stream_child = None;
-            self.stop_active_stream_silent();
-        }
+        let backend = Arc::clone(&self.backend);
+        let tx = self.tx.clone();
+        let notify = self.on_notify.clone();
+        self.rt.spawn(async move {
+            loop {
+                let closed = player.as_mut().is_some_and(|p| !matches!(p.try_wait(), Ok(None)));
+                // Some players hand over to a window that is open already and end at once.
+                tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                match backend.stream_status(&token).await {
+                    Ok(status) if !status.known => return,
+                    Ok(status) if status.ended || closed && status.active_requests == 0 => break,
+                    _ => {}
+                }
+                if closed {
+                    player = None;
+                }
+            }
+            Self::emit_from(&tx, &notify, AppMessage::StreamEnded { token });
+        });
     }
 
     // --- Remotes & Vault ---

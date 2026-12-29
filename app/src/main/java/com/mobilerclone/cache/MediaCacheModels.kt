@@ -68,7 +68,9 @@ data class MediaCacheConfig(
     val backgroundCrawlEnabled: Boolean = true,
     /** Cache on every online remote. Otherwise only in [locations]. */
     val allRemotes: Boolean = true,
-    val locations: List<CacheLocation> = emptyList()
+    val locations: List<CacheLocation> = emptyList(),
+    /** How many pictures and videos are converted at the same time. */
+    val parallelJobs: Int = DEFAULT_PARALLEL_JOBS
 ) {
     /** Whether caching is on for this folder. The built-in storage of this device never is. */
     fun caches(remote: String, path: String): Boolean = enabled && covers(remote, path)
@@ -82,7 +84,8 @@ data class MediaCacheConfig(
         videoQualityPercent = videoQualityPercent.coerceIn(MIN_QUALITY_PERCENT, MAX_QUALITY_PERCENT),
         videoMaxWidthPx = videoMaxWidthPx.coerceIn(240, 2160),
         maxVideoSourceSizeMb = maxVideoSourceSizeMb.coerceIn(0, 2048),
-        locations = locations.filter { it.remote != LOCAL_REMOTE }.map { it.normalized() }.distinct()
+        locations = locations.filter { it.remote != LOCAL_REMOTE }.map { it.normalized() }.distinct(),
+        parallelJobs = parallelJobs.coerceIn(1, MAX_PARALLEL_JOBS)
     )
 
     val maxVideoSourceBytes: Long
@@ -112,6 +115,8 @@ data class MediaCacheConfig(
         const val DEFAULT_VIDEO_QUALITY = 50
         const val DEFAULT_VIDEO_MAX_WIDTH = 720
         const val DEFAULT_MAX_VIDEO_SOURCE_MB = 100
+        const val DEFAULT_PARALLEL_JOBS = 3
+        const val MAX_PARALLEL_JOBS = 8
 
         /**
          * Produces a collision-free, filesystem-safe filename prefix preserving the full
@@ -166,10 +171,10 @@ data class CachedMediaEntry(
     @SerialName("updated_at_millis")
     val updatedAtMillis: Long = 0L
 ) {
-    fun matchesSource(entry: FileEntry, expectedFingerprint: String): Boolean {
+    /** The copy was made from this file as it is now, with whatever settings. */
+    fun describes(entry: FileEntry): Boolean {
         if (sourceName != entry.name) return false
         if (sourceSize != entry.size) return false
-        if (settingsFingerprint != expectedFingerprint) return false
         val modDelta = kotlin.math.abs(sourceModTimeMillis - entry.modTimeMillis)
         return modDelta <= MediaCacheManifest.MOD_TIME_TOLERANCE_MS
     }
@@ -182,17 +187,19 @@ data class CachedMediaEntry(
 }
 
 /**
- * Computed diff between a folder's current media files, its existing `.img/.manifest.json`,
- * the actual files present in `.img/`, and the active [MediaCacheConfig].
+ * Computed diff between a folder's current media files, its existing `.img/.manifest.json` and
+ * the actual files present in `.img/`.
  */
 data class FolderCacheDiff(
     val toProcess: List<FileEntry>,
     val upToDate: Map<String, CachedMediaEntry>,
+    /** How many of the [upToDate] records are new, for copies that no manifest mentioned. */
+    val adopted: Int,
     val orphanCacheFiles: List<String>,
     val removedSourceNames: List<String>
 ) {
     val hasWork: Boolean
-        get() = toProcess.isNotEmpty() || orphanCacheFiles.isNotEmpty() || removedSourceNames.isNotEmpty()
+        get() = toProcess.isNotEmpty() || adopted > 0 || orphanCacheFiles.isNotEmpty() || removedSourceNames.isNotEmpty()
 }
 
 /**
@@ -207,7 +214,6 @@ data class FolderCacheStatus(
     val cachedItemCount: Int = 0,
     val totalOriginalBytes: Long = 0L,
     val totalCachedBytes: Long = 0L,
-    val currentFileName: String = "",
     val readOnlySkipped: Boolean = false,
     val lastError: String? = null
 ) {
@@ -215,15 +221,31 @@ data class FolderCacheStatus(
         get() = (totalOriginalBytes - totalCachedBytes).coerceAtLeast(0L)
 }
 
-/**
- * Live status for continuous background `.img` caching across visited folders & subfolders
- * while the app is open.
- */
+/** Why the media cache is waiting. The first one that applies is shown. */
+enum class CachePause(val label: String) {
+    FILE_OPERATION("Waiting until your files are moved"),
+    TRANSFER("Waiting for transfers"),
+    PLAYBACK("Waiting while a video plays")
+}
+
+/** Progress of the media cache over all folders. */
 data class BackgroundCacheStatus(
     val isRunning: Boolean = false,
-    val activeRemote: String = "",
-    val activePath: String = "",
-    val activeFileName: String = "",
-    val queuedFolders: Int = 0,
-    val completedFolders: Int = 0
-)
+    val paused: CachePause? = null,
+    val processedFiles: Int = 0,
+    val totalFiles: Int = 0,
+    /** Folders are still being looked through, so the total may grow. */
+    val isScanning: Boolean = false
+) {
+    val isVisible: Boolean get() = isRunning && totalFiles > 0
+
+    /** Null as long as the number of files is not known. */
+    val fraction: Float? get() = if (totalFiles > 0) processedFiles.toFloat() / totalFiles else null
+
+    val summary: String
+        get() = if (totalFiles == 0) {
+            "Looking for pictures and videos"
+        } else {
+            String.format(java.util.Locale.ROOT, "%,d of %,d %s", processedFiles, totalFiles, if (totalFiles == 1) "file" else "files")
+        }
+}

@@ -10,7 +10,7 @@
 use super::tour_gallery::{self, Gallery};
 use super::{icons, DesktopApp};
 use crate::models::{
-    AppTab, BackgroundCacheStatus, CacheLocation, CachedMediaEntry, ClipboardEntry, ClipboardMode, ClipboardState, DesktopBatchItem, DesktopTransferBatch,
+    AppTab, BackgroundCacheStatus, CacheLocation, CachePause, CachedMediaEntry, ClipboardEntry, ClipboardMode, ClipboardState, DesktopBatchItem, DesktopTransferBatch,
     ExplorerViewMode, FileEntry, FolderCacheStatus, GridViewConfig, MediaCacheConfig, ProgressDetailTarget,
     RemoteInfo, StreamRegistration, ThemeMode, TransferBatchDirection as Dir,
     TransferBatchItemStatus as ItemStatus, TransferBatchStatus as Status, TransferJob,
@@ -273,9 +273,9 @@ const STATE_STEPS: &[Step] = &[
             is_syncing: true,
             processed_count: 14,
             total_to_process: 120,
-            current_file_name: "dunes_wide_panorama_export_final_v3_color_graded_4k_reviewed.jpg".into(),
             ..Default::default()
         });
+        app.state.background_cache_status = cache_progress(None);
         true
     }),
     Step::new("36_grid_selected.png", |app| {
@@ -341,14 +341,7 @@ const STATE_STEPS: &[Step] = &[
     .click(&[icons::ELLIPSIS]),
     Step::new("68_media_cache_active.png", |app| {
         inject_cached_folder(app);
-        app.state.background_cache_status = BackgroundCacheStatus {
-            is_running: true,
-            active_remote: "local".into(),
-            active_path: "Camera Roll/2026".into(),
-            queued_folders: 4,
-            completed_folders: 11,
-            ..Default::default()
-        };
+        app.state.background_cache_status = cache_progress(Some(CachePause::Transfer));
         app.explorer_dialogs.open_media_cache(&app.state.media_cache_config);
         app.explorer_dialogs.draft_media_cache.video_algorithm =
             VideoCompressionAlgorithm::ThumbnailOnly;
@@ -876,9 +869,19 @@ fn inject_cache_sync(app: &mut DesktopApp) {
         cached_item_count: 86,
         total_original_bytes: 912 * MB,
         total_cached_bytes: 23 * MB,
-        current_file_name: "dunes_wide_panorama_export_final_v3_color_graded_4k_reviewed.jpg".into(),
         ..Default::default()
     });
+    app.state.background_cache_status = cache_progress(None);
+}
+
+fn cache_progress(paused: Option<CachePause>) -> BackgroundCacheStatus {
+    BackgroundCacheStatus {
+        is_running: true,
+        paused,
+        processed_files: 1_204,
+        total_files: 5_310,
+        is_scanning: false,
+    }
 }
 
 /// What the state steps overwrite, restored before each of them.

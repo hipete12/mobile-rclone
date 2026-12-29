@@ -38,6 +38,82 @@ type streamTarget struct {
 	created  time.Time
 	ctx      context.Context
 	cancel   context.CancelFunc
+	usage    *streamUsage
+}
+
+// A player that seeks closes its request and opens the next one right away, so a request that
+// was cut off and not followed by another means that the player was closed. Some players also
+// close it while they play what they have loaded, hence the long wait. After a complete answer the
+// player may still be showing the end, and may ask again.
+const (
+	streamEndedAfterCut      = 2 * time.Minute
+	streamEndedAfterComplete = 10 * time.Minute
+	streamEndedUnused        = 10 * time.Minute
+)
+
+// streamUsage tells whether a player still uses a stream.
+type streamUsage struct {
+	mu       sync.Mutex
+	active   int
+	requests int
+	cut      bool
+	last     time.Time
+}
+
+func (u *streamUsage) begin() {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	u.active++
+	u.requests++
+}
+
+func (u *streamUsage) end(complete bool) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	u.active--
+	u.cut = !complete
+	u.last = time.Now()
+}
+
+func (u *streamUsage) status(now time.Time) StreamStatus {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	limit := streamEndedAfterComplete
+	if u.requests == 0 {
+		limit = streamEndedUnused
+	} else if u.cut {
+		limit = streamEndedAfterCut
+	}
+	idle := now.Sub(u.last)
+	return StreamStatus{
+		Known:          true,
+		ActiveRequests: u.active,
+		Ended:          u.active == 0 && idle >= limit,
+	}
+}
+
+// StreamStatus describes how a registered stream is being used.
+type StreamStatus struct {
+	// Known is false once the stream was revoked.
+	Known          bool `json:"known"`
+	ActiveRequests int  `json:"active_requests"`
+	// Ended is true when no player seems to use the stream any more.
+	Ended bool `json:"ended"`
+}
+
+// StreamStatus reports whether a player still uses the stream.
+func (e *Engine) StreamStatus(token string) StreamStatus {
+	e.mu.RLock()
+	srv := e.streamSrv
+	e.mu.RUnlock()
+	if srv == nil {
+		return StreamStatus{Ended: true}
+	}
+	target, ok := srv.lookupTarget(token)
+	if !ok {
+		return StreamStatus{Ended: true}
+	}
+	return target.usage.status(time.Now())
 }
 
 // StreamServer serves remote files (including crypt remotes) over 127.0.0.1 with full
@@ -107,6 +183,7 @@ func (e *Engine) RegisterStream(ctx context.Context, remote, relPath string) (*S
 		created:  time.Now(),
 		ctx:      streamCtx,
 		cancel:   streamCancel,
+		usage:    &streamUsage{last: time.Now()},
 	}
 	srv.mu.Unlock()
 
@@ -224,6 +301,10 @@ func (s *StreamServer) handleStream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	complete := false
+	target.usage.begin()
+	defer func() { target.usage.end(complete) }()
+
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
 	if target.ctx != nil {
@@ -254,6 +335,7 @@ func (s *StreamServer) handleStream(w http.ResponseWriter, r *http.Request) {
 		}
 		if r.Method == http.MethodHead {
 			w.WriteHeader(http.StatusOK)
+			complete = true
 			return
 		}
 		rc, err := obj.Open(ctx)
@@ -263,7 +345,8 @@ func (s *StreamServer) handleStream(w http.ResponseWriter, r *http.Request) {
 		}
 		defer func() { _ = rc.Close() }()
 		w.WriteHeader(http.StatusOK)
-		_, _ = io.Copy(w, rc)
+		_, err = io.Copy(w, rc)
+		complete = err == nil
 		return
 	}
 
@@ -279,6 +362,7 @@ func (s *StreamServer) handleStream(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Length", strconv.FormatInt(length, 10))
 	if r.Method == http.MethodHead {
 		w.WriteHeader(http.StatusPartialContent)
+		complete = true
 		return
 	}
 
@@ -291,7 +375,8 @@ func (s *StreamServer) handleStream(w http.ResponseWriter, r *http.Request) {
 	defer func() { _ = rc.Close() }()
 
 	w.WriteHeader(http.StatusPartialContent)
-	_, _ = io.CopyN(w, rc, length)
+	_, err = io.CopyN(w, rc, length)
+	complete = err == nil
 }
 
 func parseSingleByteRange(header string, totalSize int64) (int64, int64, bool) {

@@ -1,6 +1,7 @@
 package com.mobilerclone.screens
 
 import com.mobilerclone.cache.BackgroundCacheStatus
+import com.mobilerclone.cache.CachePause
 import com.mobilerclone.cache.FolderCacheStatus
 import com.mobilerclone.cache.CacheLocation
 import com.mobilerclone.cache.MediaCacheConfig
@@ -66,9 +67,9 @@ object Scenarios {
         clipboard = ClipboardState(ClipboardMode.COPY, listOf(ClipboardEntry("local", DemoData.root[4]))),
         folderCacheStatus = FolderCacheStatus(
             "公司网盘", "Camera", isSyncing = true, processedCount = 3, totalToProcess = 9, cachedItemCount = 3,
-            totalOriginalBytes = 40_000_000, totalCachedBytes = 3_000_000, currentFileName = "IMG_20251208_183142_HDR_portrait_original.jpg"
+            totalOriginalBytes = 40_000_000, totalCachedBytes = 3_000_000
         ),
-        backgroundCacheStatus = BackgroundCacheStatus(true, "公司网盘", "资料/Holiday pictures/2025", "IMG_001_HDR_original.jpg", 14, 3),
+        backgroundCacheStatus = BackgroundCacheStatus(true, paused = CachePause.TRANSFER, processedFiles = 1204, totalFiles = 5310),
         uploadBatches = DemoData.batches.take(1)
     )
 
@@ -144,6 +145,9 @@ object Scenarios {
             )
         }, act = { tapMenu("Media cache"); scrollTo("Add the open folder") }),
         Scenario("37c_dialog_media_cache_local", act = { tapMenu("Media cache"); scrollTo("Cache now") }),
+        Scenario("37d_dialog_media_cache_folder", state = ::busyExplorer, act = {
+            tapMenu("Media cache"); scrollTo("Pictures")
+        }),
         Scenario("38_dialog_media_cache_end", state = ::busyExplorer, act = {
             tapMenu("Media cache"); scrollTo("Show .img folders")
         }),

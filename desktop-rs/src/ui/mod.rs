@@ -424,7 +424,6 @@ impl eframe::App for DesktopApp {
         let palette = ThemePalette::for_mode(self.state.theme_mode);
 
         self.state.poll_messages();
-        self.state.poll_stream_child();
         self.sync_textures(ctx);
         self.handle_keyboard_shortcuts(ctx);
 

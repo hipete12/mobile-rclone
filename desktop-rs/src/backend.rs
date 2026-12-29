@@ -1,7 +1,7 @@
 use crate::models::{
     BackendSchema, BackendTemplate, CryptSetupRequest, EntropyEstimate, FileEntry, GeneratedSecret,
     HandleInfo, InitResult, OAuthStartResult, OAuthWaitResult, RemoteInfo, SecuritySummary,
-    StreamRegistration, TransferJob, ValidationResult,
+    StreamRegistration, StreamStatus, TransferJob, ValidationResult,
 };
 use async_trait::async_trait;
 use libloading::{Library, Symbol};
@@ -159,6 +159,10 @@ pub trait RcloneBackend: Send + Sync {
 
     async fn register_stream(&self, remote: &str, path: &str) -> BackendResult<StreamRegistration>;
     async fn revoke_stream(&self, token: &str) -> BackendResult<()>;
+    /// Whether a player still uses the stream.
+    async fn stream_status(&self, _token: &str) -> BackendResult<StreamStatus> {
+        Ok(StreamStatus { known: true, ..Default::default() })
+    }
 
     async fn open_handle(&self, remote: &str, path: &str) -> BackendResult<HandleInfo>;
     fn read_handle_bytes_sync(
@@ -793,6 +797,10 @@ impl RcloneBackend for FfiRcloneBackend {
         self.call_raw("revoke_stream", json!({ "token": token }))
             .await?;
         Ok(())
+    }
+
+    async fn stream_status(&self, token: &str) -> BackendResult<StreamStatus> {
+        self.call("stream_status", json!({ "token": token })).await
     }
 
     async fn open_handle(&self, remote: &str, path: &str) -> BackendResult<HandleInfo> {

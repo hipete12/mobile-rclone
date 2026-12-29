@@ -1,5 +1,6 @@
 use crate::helpers::{format_bytes, format_duration, format_speed};
 use crate::models::{
+    BackgroundCacheStatus,
     DesktopBatchItem, DesktopTransferBatch, FileEntry, ProgressDetailTarget,
     TransferBatchItemStatus, TransferBatchStatus, TransferJob,
 };
@@ -482,40 +483,15 @@ fn cache_dialog(ctx: &egui::Context, state: &DesktopAppState) -> Option<Action> 
         "Preview cache",
         WIDTH,
         |ui| {
-            let p = ThemePalette::of(ui);
-            group_title(ui, "This folder", None);
             help_text(
                 ui,
-                "Small copies of pictures and videos in a hidden .img folder make this folder open faster. The originals stay untouched.",
+                "Small copies of pictures and videos in hidden .img folders make your folders open faster. The originals stay untouched.",
             );
-            if status.is_syncing {
-                let fraction = if status.total_to_process > 0 {
-                    status.processed_count as f32 / status.total_to_process as f32
-                } else {
-                    0.0
-                };
-                ui.add_space(SPACE_XS);
-                split_row(
-                    ui,
-                    "current",
-                    20.0,
-                    80.0,
-                    |ui| {
-                        elided_label(
-                            ui,
-                            &status.current_file_name,
-                            regular(FONT_ROW_META),
-                            p.text_muted,
-                        );
-                    },
-                    |ui| {
-                        let text =
-                            format!("{} of {}", status.processed_count, status.total_to_process);
-                        elided_label(ui, &text, medium(FONT_ROW_META), p.text_primary);
-                    },
-                );
-                progress_bar(ui, Some(fraction), Tone::Info);
-            }
+            ui.add_space(SPACE_XS);
+            group_title(ui, "All folders", None);
+            overall_progress(ui, bg);
+            ui.add_space(SPACE_MD);
+            group_title(ui, "This folder", None);
             ui.add_space(SPACE_XS);
             metrics(
                 ui,
@@ -531,31 +507,9 @@ fn cache_dialog(ctx: &egui::Context, state: &DesktopAppState) -> Option<Action> 
                 error_box(ui, err);
             }
 
-            ui.add_space(SPACE_MD);
-            group_title(ui, "Other folders, in the background", None);
-            if bg.is_running {
-                let text = format!("Working on {}:{}", bg.active_remote, bg.active_path);
-                elided_label(ui, &text, regular(FONT_SMALL), p.text_muted);
-                if !bg.active_file_name.is_empty() {
-                    elided_label(ui, &bg.active_file_name, regular(FONT_SMALL), p.text_muted);
-                }
-            } else {
-                help_text(ui, "Nothing to do right now.");
-            }
-            ui.add_space(SPACE_XS);
-            let running = if bg.is_running { "Running" } else { "Idle" };
-            let tone = if bg.is_running { Tone::Info } else { Tone::Neutral };
-            metrics(
-                ui,
-                &[
-                    ("Status", running.to_string(), tone),
-                    ("Folders waiting", bg.queued_folders.to_string(), Tone::Neutral),
-                    ("Done this session", bg.completed_folders.to_string(), Tone::Neutral),
-                ],
-            );
         },
         |ui| {
-            let main = if status.is_syncing {
+            let main = if bg.is_running {
                 (Btn::tonal("Stop").icon(icons::STOP), Action::StopCache)
             } else {
                 (Btn::primary("Sync now").icon(icons::REFRESH), Action::SyncCache)
@@ -567,4 +521,37 @@ fn cache_dialog(ctx: &egui::Context, state: &DesktopAppState) -> Option<Action> 
         action = Some(Action::Close);
     }
     action
+}
+
+/// How many files of all folders are done, and why the work waits.
+fn overall_progress(ui: &mut Ui, bg: &BackgroundCacheStatus) {
+    let p = ThemePalette::of(ui);
+    if !bg.is_running {
+        let text = if bg.processed_files > 0 {
+            format!("Done: {}.", bg.summary())
+        } else {
+            "Everything is up to date.".to_string()
+        };
+        help_text(ui, &text);
+        return;
+    }
+    let state = match bg.paused {
+        Some(reason) => reason.label(),
+        None if bg.is_scanning => "Looking for more",
+        None => "Making previews",
+    };
+    split_row(
+        ui,
+        "overall",
+        20.0,
+        80.0,
+        |ui| {
+            elided_label(ui, &bg.summary(), medium(FONT_ROW_META), p.text_primary);
+        },
+        |ui| {
+            elided_label(ui, state, regular(FONT_ROW_META), p.text_muted);
+        },
+    );
+    let tone = if bg.paused.is_some() { Tone::Neutral } else { Tone::Info };
+    progress_bar(ui, bg.fraction().or(bg.paused.map(|_| 0.0)), tone);
 }

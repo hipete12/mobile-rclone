@@ -5,11 +5,13 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.DeleteSweep
+import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Sync
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -60,12 +62,16 @@ fun MediaCacheSettingsDialog(
     onDismiss: () -> Unit,
     onSave: (MediaCacheConfig) -> Unit,
     onSyncNow: () -> Unit,
+    onRefreshAll: () -> Unit,
     onClearCurrentFolder: () -> Unit
 ) {
     var config by remember(initialConfig) { mutableStateOf(initialConfig) }
     var imageQuality by remember(initialConfig) { mutableIntStateOf(initialConfig.imageQualityPercent) }
     var videoQuality by remember(initialConfig) { mutableIntStateOf(initialConfig.videoQualityPercent) }
-    fun result() = config.copy(imageQualityPercent = imageQuality, videoQualityPercent = videoQuality)
+    var parallelJobs by remember(initialConfig) { mutableIntStateOf(initialConfig.parallelJobs) }
+    fun result() = config.copy(
+        imageQualityPercent = imageQuality, videoQualityPercent = videoQuality, parallelJobs = parallelJobs
+    )
 
     FullScreenDialog(
         title = "Media cache",
@@ -87,6 +93,16 @@ fun MediaCacheSettingsDialog(
                 config.backgroundCrawlEnabled,
                 { config = config.copy(backgroundCrawlEnabled = it) },
                 supporting = backgroundText(backgroundStatus)
+            )
+            SliderRow(
+                label = "Files to convert at once",
+                valueText = "$parallelJobs",
+                value = parallelJobs.toFloat(),
+                onValueChange = { parallelJobs = it.roundToInt() },
+                valueRange = 1f..MediaCacheConfig.MAX_PARALLEL_JOBS.toFloat(),
+                modifier = Modifier.padding(top = 8.dp),
+                steps = MediaCacheConfig.MAX_PARALLEL_JOBS - 2,
+                help = "More is faster, but uses more battery and data."
             )
         }
 
@@ -112,6 +128,10 @@ fun MediaCacheSettingsDialog(
                 onSyncNow = {
                     onSave(withThisFolder(result()).copy(enabled = true).normalized())
                     onSyncNow()
+                },
+                onRefreshAll = {
+                    onSave(result().copy(enabled = true).normalized())
+                    onRefreshAll()
                 },
                 onClear = {
                     onDismiss()
@@ -248,6 +268,7 @@ private fun CurrentFolder(
     isOnThisDevice: Boolean,
     isChosen: Boolean,
     onSyncNow: () -> Unit,
+    onRefreshAll: () -> Unit,
     onClear: () -> Unit
 ) {
     val muted = MaterialTheme.colorScheme.onSurfaceVariant
@@ -284,12 +305,24 @@ private fun CurrentFolder(
             TonalButton("Clear cache", onClear, modifier, icon = Icons.Outlined.DeleteSweep, danger = true)
         }
     }
+    Column {
+        TonalButton(
+            "Refresh all copies", onRefreshAll, Modifier.fillMaxWidth(),
+            enabled = !isOnThisDevice && isChosen, icon = Icons.Outlined.Refresh
+        )
+        Text(
+            "Makes every copy in this folder and its subfolders again, with these settings. Until then, copies " +
+                "made with other settings or by your other devices are kept and used.",
+            style = MaterialTheme.typography.bodySmall,
+            color = muted,
+            modifier = Modifier.padding(top = 8.dp)
+        )
+    }
 }
 
 private fun backgroundText(status: BackgroundCacheStatus): String {
-    if (!status.isRunning) return "Also caches visited folders and their subfolders while the app is open. The open folder goes first."
-    val waiting = if (status.queuedFolders > 0) " ${counted(status.queuedFolders, "folder")} waiting." else ""
-    return "Now caching ${status.activeRemote}:/${status.activePath}.$waiting"
+    if (!status.isVisible) return "Also caches visited folders and their subfolders while the app is open. The open folder goes first."
+    return "Making previews: ${status.summary}."
 }
 
 private fun imageFormatName(algorithm: ImageCompressionAlgorithm): String = when (algorithm) {

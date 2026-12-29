@@ -1,7 +1,7 @@
 //! Settings page. Every change applies and is saved right away.
 
 use crate::models::{
-    CacheLocation, ThemeMode, DEFAULT_PARALLEL_FILES, MAX_PARALLEL_FILES,
+    CacheLocation, MediaCacheConfig, ThemeMode, DEFAULT_PARALLEL_FILES, MAX_PARALLEL_FILES,
 };
 use crate::state::DesktopAppState;
 use crate::theme::{
@@ -23,6 +23,7 @@ const MAX_WIDTH: f32 = 720.0;
 pub struct SettingsPageState {
     pub uploads: usize,
     pub downloads: usize,
+    pub conversions: usize,
     /// Remote and folder of the place being added.
     pub new_remote: String,
     pub new_path: String,
@@ -33,6 +34,7 @@ impl Default for SettingsPageState {
         Self {
             uploads: DEFAULT_PARALLEL_FILES,
             downloads: DEFAULT_PARALLEL_FILES,
+            conversions: MediaCacheConfig::DEFAULT_PARALLEL_JOBS,
             new_remote: String::new(),
             new_path: String::new(),
         }
@@ -113,6 +115,19 @@ fn media_cache(
     if !config.all_remotes {
         places(ui, state, page, &mut config.locations);
     }
+
+    // Like the sliders for transfers, this one applies when it is let go.
+    let editing = ui.input(|i| i.pointer.any_down()) || ui.ctx().wants_keyboard_input();
+    if !editing && !ui.input(|i| i.pointer.any_released()) {
+        page.conversions = config.parallel_jobs;
+    }
+    let range = 1..=MediaCacheConfig::MAX_PARALLEL_JOBS;
+    slider_row(ui, "Pictures and videos to convert at once", &mut page.conversions, range, "");
+    help_text(ui, "More is faster, but uses more of the processor and the connection.");
+    if !editing {
+        config.parallel_jobs = page.conversions;
+    }
+    ui.add_space(SPACE_XS);
 
     if Btn::tonal("Formats and quality…").icon(icons::ADJUST).show(ui).clicked() {
         dialogs.open_media_cache(&config);

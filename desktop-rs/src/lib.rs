@@ -1,4 +1,5 @@
 pub mod backend;
+pub mod cache_scheduler;
 pub mod external_open;
 pub mod fonts;
 pub mod helpers;

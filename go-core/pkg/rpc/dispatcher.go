@@ -532,6 +532,15 @@ func (d *Dispatcher) dispatchInner(method string, payload []byte) (any, error) {
 		}
 		return eng.RegisterStream(ctx, req.Remote, req.Path)
 
+	case "stream_status":
+		var req struct {
+			Token string `json:"token"`
+		}
+		if err := unmarshalPayload(payload, &req); err != nil {
+			return nil, err
+		}
+		return eng.StreamStatus(req.Token), nil
+
 	case "revoke_stream":
 		var req struct {
 			Token string `json:"token"`

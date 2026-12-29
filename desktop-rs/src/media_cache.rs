@@ -2,24 +2,26 @@ use crate::backend::RcloneBackend;
 use crate::helpers::{
     cache_key_file_name, is_cacheable_media_entry, is_hidden_media_cache_folder, is_image_entry,
     is_inside_media_cache_path, is_video_entry, join_path, media_cache_dir_path,
-    should_background_crawl_dir, MEDIA_CACHE_MANIFEST_NAME,
+    MEDIA_CACHE_MANIFEST_NAME,
 };
 use crate::models::{
-    BackgroundCacheStatus, CachedMediaEntry, FileEntry, FolderCacheStatus,
+    CachedMediaEntry, FileEntry, FolderCacheStatus,
     ImageCompressionAlgorithm, MediaCacheConfig, MediaCacheManifest, MediaKind,
     VideoCompressionAlgorithm, LOCAL_REMOTE,
 };
 use crate::thumbnail_cache::resolve_safe_local_file;
 use async_trait::async_trait;
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use futures_util::stream::{FuturesUnordered, StreamExt};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-use tokio::runtime::Handle;
-use tokio::sync::{Mutex as AsyncMutex, Notify};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use tokio::sync::{Mutex as AsyncMutex, Notify, OnceCell, RwLock, RwLockReadGuard};
 use uuid::Uuid;
+
+pub use crate::cache_scheduler::PriorityMediaCacheScheduler;
 
 #[derive(Debug, Clone)]
 pub struct CompressedOutput {
@@ -32,6 +34,8 @@ pub struct CompressedOutput {
 pub struct FolderCacheDiff {
     pub to_process: Vec<FileEntry>,
     pub up_to_date: BTreeMap<String, CachedMediaEntry>,
+    /// How many of the `up_to_date` records are new, for copies that no manifest mentioned.
+    pub adopted: usize,
     pub orphan_cache_files: Vec<String>,
     pub removed_source_names: Vec<String>,
 }
@@ -39,6 +43,7 @@ pub struct FolderCacheDiff {
 impl FolderCacheDiff {
     pub fn has_work(&self) -> bool {
         !self.to_process.is_empty()
+            || self.adopted > 0
             || !self.orphan_cache_files.is_empty()
             || !self.removed_source_names.is_empty()
     }
@@ -75,6 +80,11 @@ pub trait MediaCompressionEngine: Send + Sync {
         quality_percent: u8,
         max_width_px: u32,
     ) -> Result<CompressedOutput, String>;
+
+    /// False when the tools for videos are missing, so that videos aren't downloaded for nothing.
+    fn handles_videos(&self) -> bool {
+        true
+    }
 }
 
 /// Starts building an ffmpeg call. On Windows the app has no console of its own, so without
@@ -119,6 +129,11 @@ impl RustMediaCompressor {
 
 #[async_trait]
 impl MediaCompressionEngine for RustMediaCompressor {
+    fn handles_videos(&self) -> bool {
+        static FOUND: OnceLock<bool> = OnceLock::new();
+        *FOUND.get_or_init(Self::has_ffmpeg)
+    }
+
     async fn compress_image(
         &self,
         source_file: &Path,
@@ -402,6 +417,202 @@ impl MediaCompressionEngine for RustMediaCompressor {
     }
 }
 
+/// The manifest is saved after this many new copies, and at the end.
+const SAVE_EVERY: usize = 8;
+
+/// Why a file got no copy.
+#[derive(Debug)]
+enum CacheError {
+    /// The file or its folder was moved or deleted meanwhile.
+    Gone,
+    /// The file can't be converted. Trying again would not help.
+    Broken(String),
+    /// Reading from or writing to the storage failed.
+    Storage(String),
+}
+
+/// What `plan_folder` found.
+pub enum Planned {
+    /// Nothing to convert.
+    Done(FolderCacheStatus),
+    Work(FolderPlan),
+}
+
+/// The work to do in one folder.
+pub struct FolderPlan {
+    pub remote: String,
+    pub path: String,
+    first_media: Option<FileEntry>,
+    existing_files: HashSet<String>,
+    /// Records known when the plan was made.
+    known: BTreeMap<String, CachedMediaEntry>,
+    diff: FolderCacheDiff,
+    refresh_before: Option<i64>,
+}
+
+impl FolderPlan {
+    pub fn files(&self) -> usize {
+        self.diff.to_process.len()
+    }
+}
+
+#[derive(Default)]
+pub struct RunOutcome {
+    pub status: FolderCacheStatus,
+    /// Files that were not looked at because the work was stopped.
+    pub left: usize,
+    /// A file operation took the folder away.
+    pub moved: bool,
+}
+
+/// Limits how many files are converted at once. The limit can change at any time.
+struct JobLimiter {
+    limit: AtomicUsize,
+    active: AtomicUsize,
+    freed: Notify,
+}
+
+struct JobSlot<'a>(&'a JobLimiter);
+
+impl JobLimiter {
+    fn new(limit: usize) -> Self {
+        Self { limit: AtomicUsize::new(limit), active: AtomicUsize::new(0), freed: Notify::new() }
+    }
+
+    fn limit(&self) -> usize {
+        self.limit.load(Ordering::SeqCst).max(1)
+    }
+
+    fn set_limit(&self, limit: usize) {
+        self.limit.store(limit, Ordering::SeqCst);
+        self.freed.notify_waiters();
+    }
+
+    async fn acquire(&self) -> JobSlot<'_> {
+        loop {
+            let freed = self.freed.notified();
+            tokio::pin!(freed);
+            // Listen before checking, so that a slot freed in between is not missed.
+            freed.as_mut().enable();
+            let active = self.active.load(Ordering::SeqCst);
+            if active < self.limit() {
+                let taken =
+                    self.active.compare_exchange(active, active + 1, Ordering::SeqCst, Ordering::SeqCst);
+                if taken.is_ok() {
+                    return JobSlot(self);
+                }
+                continue;
+            }
+            freed.await;
+        }
+    }
+}
+
+impl Drop for JobSlot<'_> {
+    fn drop(&mut self) {
+        self.0.active.fetch_sub(1, Ordering::SeqCst);
+        self.0.freed.notify_waiters();
+    }
+}
+
+/// Work that is going on in one folder.
+#[derive(Clone)]
+struct ActiveRun {
+    id: u64,
+    remote: String,
+    path: String,
+    /// Set for good once the folder is being moved or deleted.
+    revoked: Arc<AtomicBool>,
+    /// Held for reading during every write to the folder.
+    gate: Arc<RwLock<()>>,
+}
+
+/// Who works on folders, and which paths file operations are changing right now.
+#[derive(Default)]
+struct FolderAccess {
+    next_id: u64,
+    runs: Vec<ActiveRun>,
+    operations: Vec<(u64, Vec<(String, String)>)>,
+}
+
+struct RunGuard<'a> {
+    manager: &'a FolderMediaCacheManager,
+    run: ActiveRun,
+}
+
+impl RunGuard<'_> {
+    fn is_revoked(&self) -> bool {
+        self.run.revoked.load(Ordering::SeqCst)
+    }
+
+    /// Every write to the storage needs this permit. File operations wait until it is dropped.
+    async fn may_write(&self) -> Option<RwLockReadGuard<'_, ()>> {
+        let permit = self.run.gate.read().await;
+        (!self.is_revoked()).then_some(permit)
+    }
+}
+
+impl Drop for RunGuard<'_> {
+    fn drop(&mut self) {
+        self.manager.access.lock().unwrap().runs.retain(|r| r.id != self.run.id);
+    }
+}
+
+/// Keeps the media cache out of some paths until it is dropped.
+pub struct FileOperationGuard {
+    manager: Arc<FolderMediaCacheManager>,
+    id: u64,
+    paths: Vec<(String, String)>,
+}
+
+impl Drop for FileOperationGuard {
+    fn drop(&mut self) {
+        // What was known about the old places is not true any more.
+        self.manager.manifests.lock().unwrap().retain(|key, _| {
+            let (remote, path) = key.split_once("::").unwrap_or((key, ""));
+            !self.paths.iter().any(|(r, p)| r == remote && is_same_or_below(path, p))
+        });
+        self.manager.access.lock().unwrap().operations.retain(|(id, _)| *id != self.id);
+    }
+}
+
+/// `path` is `parent` or something inside it.
+pub(crate) fn is_same_or_below(path: &str, parent: &str) -> bool {
+    let (path, parent) = (path.trim_matches('/'), parent.trim_matches('/'));
+    parent.is_empty()
+        || path.strip_prefix(parent).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+/// A folder while its files are being converted.
+struct OpenFolder<'a> {
+    remote: &'a str,
+    cache_dir: &'a str,
+    run: &'a RunGuard<'a>,
+    created: OnceCell<()>,
+}
+
+/// A file on this device. Temporary ones are deleted when they are no longer needed.
+enum SourceFile {
+    Borrowed(PathBuf),
+    Temporary(PathBuf),
+}
+
+impl SourceFile {
+    fn path(&self) -> &Path {
+        match self {
+            Self::Borrowed(path) | Self::Temporary(path) => path,
+        }
+    }
+}
+
+impl Drop for SourceFile {
+    fn drop(&mut self) {
+        if let Self::Temporary(path) = self {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
 /// Manages per-folder `.img` compressed media caches across any rclone remote
 /// (local, S3, WebDAV, Google Drive, and transparently encrypted `crypt` remotes).
 pub struct FolderMediaCacheManager {
@@ -413,6 +624,10 @@ pub struct FolderMediaCacheManager {
     folder_locks: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
     manifests: Mutex<HashMap<String, MediaCacheManifest>>,
     read_only_remotes: Mutex<HashSet<String>>,
+    /// Files that could not be converted. They are not tried again until the user asks for it.
+    broken: Mutex<HashSet<String>>,
+    access: Mutex<FolderAccess>,
+    jobs: JobLimiter,
 }
 
 impl FolderMediaCacheManager {
@@ -425,6 +640,13 @@ impl FolderMediaCacheManager {
         let work_dir = work_root.join("media_cache_work");
         let open_cache_dir = work_root.join("open_cache");
         let _ = fs::create_dir_all(&work_dir);
+        // Left over when the app was ended in the middle of a conversion.
+        for file in fs::read_dir(&work_dir).into_iter().flatten().flatten() {
+            let age = file.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
+            if age.is_some_and(|age| age.as_secs() > 24 * 60 * 60) {
+                let _ = fs::remove_file(file.path());
+            }
+        }
         Self {
             backend,
             compressor,
@@ -434,6 +656,9 @@ impl FolderMediaCacheManager {
             folder_locks: Mutex::new(HashMap::new()),
             manifests: Mutex::new(HashMap::new()),
             read_only_remotes: Mutex::new(HashSet::new()),
+            broken: Mutex::new(HashSet::new()),
+            access: Mutex::new(FolderAccess::default()),
+            jobs: JobLimiter::new(MediaCacheConfig::DEFAULT_PARALLEL_JOBS),
         }
     }
 
@@ -561,15 +786,7 @@ impl FolderMediaCacheManager {
                 return cached.clone();
             }
         }
-        let cache_dir = media_cache_dir_path(&clean);
-        let manifest_path = join_path(&cache_dir, MEDIA_CACHE_MANIFEST_NAME);
-        let parsed = self
-            .backend
-            .read_text(remote, &manifest_path, 4 * 1024 * 1024)
-            .await
-            .ok()
-            .and_then(|raw| serde_json::from_str::<MediaCacheManifest>(&raw).ok())
-            .unwrap_or_default();
+        let parsed = self.read_manifest(remote, &media_cache_dir_path(&clean)).await;
         if !parsed.entries.is_empty() {
             if let Ok(mut map) = self.manifests.lock() {
                 map.insert(key, parsed.clone());
@@ -578,6 +795,240 @@ impl FolderMediaCacheManager {
         parsed
     }
 
+    /// Looks at a folder and its `.img` and lists what has to be converted. Reads only, except that
+    /// a left-over `.img` is deleted when the folder has no pictures or videos any more.
+    ///
+    /// Copies are valid whatever settings made them. With `refresh_before`, copies made before
+    /// that time are made again.
+    pub async fn plan_folder(
+        &self,
+        remote: &str,
+        folder_path: &str,
+        folder_entries: &[FileEntry],
+        config: &MediaCacheConfig,
+        retry: bool,
+        refresh_before: Option<i64>,
+        on_manifest: &mut (dyn FnMut(MediaCacheManifest) + Send),
+    ) -> Planned {
+        let cfg = config.normalized();
+        let clean = folder_path.trim().trim_matches('/').to_string();
+        let nothing = FolderCacheStatus {
+            remote: remote.to_string(),
+            folder_path: clean.clone(),
+            ..Default::default()
+        };
+        if is_inside_media_cache_path(&clean) || !self.may_cache(&cfg, remote, &clean).await {
+            return Planned::Done(nothing);
+        }
+        if retry {
+            self.read_only_remotes.lock().unwrap().remove(remote);
+            let prefix = Self::folder_key(remote, &join_path(&clean, "x"));
+            let prefix = prefix.trim_end_matches('x');
+            self.broken.lock().unwrap().retain(|key| !key.starts_with(prefix));
+        }
+        if self.is_remote_read_only(remote) {
+            return Planned::Done(FolderCacheStatus {
+                read_only_skipped: true,
+                ..nothing
+            });
+        }
+        let Some(run) = self.register_run(remote, &clean) else {
+            return Planned::Done(nothing);
+        };
+
+        let key = Self::folder_key(remote, &clean);
+        let lock = self.folder_lock(&key);
+        let _guard = lock.lock().await;
+        let cache_dir = media_cache_dir_path(&clean);
+        let has_cache_dir = folder_entries.iter().any(is_hidden_media_cache_folder);
+
+        // No media in the folder: never create `.img`, and delete one that is left over.
+        if !folder_entries.iter().any(is_cacheable_media_entry) {
+            if has_cache_dir {
+                if let Some(_permit) = run.may_write().await {
+                    let _ = self.backend.delete(remote, &cache_dir, true).await;
+                }
+                self.manifests.lock().unwrap().remove(&key);
+                on_manifest(MediaCacheManifest::default());
+            }
+            return Planned::Done(nothing);
+        }
+
+        let mut existing_files = self.backend.list(remote, &cache_dir).await.unwrap_or_default();
+        existing_files.retain(|e| !e.is_dir);
+        let manifest = if existing_files.iter().any(|e| e.name == MEDIA_CACHE_MANIFEST_NAME) {
+            self.read_manifest(remote, &cache_dir).await
+        } else {
+            MediaCacheManifest::default()
+        };
+
+        let mut diff = Self::compute_folder_diff(
+            folder_entries,
+            &manifest,
+            &existing_files,
+            &cfg,
+            refresh_before,
+        );
+        {
+            let broken = self.broken.lock().unwrap();
+            diff.to_process.retain(|e| {
+                !broken.contains(&Self::source_key(remote, e))
+                    && (is_image_entry(e) || self.compressor.handles_videos())
+            });
+        }
+        let known = MediaCacheManifest {
+            // Files that are waiting for a new copy keep showing the old one.
+            entries: manifest
+                .entries
+                .iter()
+                .filter(|(name, _)| !diff.removed_source_names.contains(name))
+                .chain(diff.up_to_date.iter())
+                .map(|(name, record)| (name.clone(), record.clone()))
+                .collect(),
+            ..manifest
+        };
+        if known.entries.is_empty() {
+            self.manifests.lock().unwrap().remove(&key);
+        } else {
+            self.manifests.lock().unwrap().insert(key, known.clone());
+            on_manifest(known.clone());
+        }
+
+        if !diff.has_work() {
+            return Planned::Done(build_status(remote, &clean, &known, false, 0, 0, None));
+        }
+        Planned::Work(FolderPlan {
+            remote: remote.to_string(),
+            path: clean,
+            first_media: folder_entries.iter().find(|e| is_cacheable_media_entry(e)).cloned(),
+            existing_files: existing_files.into_iter().map(|e| e.name).collect(),
+            known: known.entries,
+            diff,
+            refresh_before,
+        })
+    }
+
+    /// Converts the files of a plan, several at a time. `stop` ends the work after the files that
+    /// are being converted; everything finished is kept. `on_file` is called for every file done.
+    pub async fn run_plan(
+        &self,
+        plan: &FolderPlan,
+        config: &MediaCacheConfig,
+        stop: &AtomicBool,
+        on_manifest: &mut (dyn FnMut(MediaCacheManifest) + Send),
+        on_progress: &mut (dyn FnMut(FolderCacheStatus) + Send),
+        on_file: &(dyn Fn() + Send + Sync),
+    ) -> RunOutcome {
+        let cfg = config.normalized();
+        let (remote, path) = (plan.remote.as_str(), plan.path.as_str());
+        let key = Self::folder_key(remote, path);
+        let total = plan.diff.to_process.len();
+        let lock = self.folder_lock(&key);
+        let _guard = lock.lock().await;
+        let Some(run) = self.register_run(remote, path) else {
+            return RunOutcome { left: total, moved: true, ..Default::default() };
+        };
+        let cache_dir = media_cache_dir_path(path);
+        let folder = OpenFolder { remote, cache_dir: &cache_dir, run: &run, created: OnceCell::new() };
+
+        for orphan in &plan.diff.orphan_cache_files {
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
+            let Some(_permit) = run.may_write().await else { break };
+            let _ = self.backend.delete(remote, &join_path(&cache_dir, orphan), false).await;
+        }
+
+        let mut unsaved = usize::from(!plan.diff.removed_source_names.is_empty() || plan.diff.adopted > 0);
+        let mut last_error: Option<String> = None;
+        let mut processed = 0;
+        let mut witness = plan.first_media.clone();
+        // Before anything is downloaded, to notice a read-only storage.
+        if let (Some(entry), Some(_permit)) = (&plan.first_media, run.may_write().await) {
+            if let Err(CacheError::Storage(err)) = self.create_cache_dir(&folder, entry).await {
+                if Self::is_likely_read_only_error(&err) {
+                    self.read_only_remotes.lock().unwrap().insert(remote.to_string());
+                }
+                last_error = Some(err);
+            }
+        }
+        let status = |processed: usize, syncing: bool, last_error: Option<String>| {
+            let manifest = self.manifests.lock().unwrap().get(&key).cloned().unwrap_or_default();
+            build_status(remote, path, &manifest, syncing, processed, total, last_error)
+        };
+        on_progress(status(0, true, None));
+
+        let mut waiting = plan.diff.to_process.iter();
+        let mut running = FuturesUnordered::new();
+        loop {
+            while running.len() < self.jobs.limit() {
+                let Some(entry) = waiting.next() else { break };
+                let (folder, cfg, run) = (&folder, &cfg, &run);
+                running.push(async move {
+                    let _slot = self.jobs.acquire().await;
+                    if stop.load(Ordering::Relaxed) || run.is_revoked() || self.is_remote_read_only(remote) {
+                        return (entry, None);
+                    }
+                    // The image viewer may have cached this file in the meantime.
+                    let newer = self.get_cached_entry(remote, path, &entry.name).filter(|record| {
+                        record.describes(entry)
+                            && plan.known.get(&entry.name) != Some(record)
+                            && plan.refresh_before.is_none_or(|t| record.updated_at_millis >= t)
+                    });
+                    if newer.is_some() {
+                        return (entry, Some(Ok(None)));
+                    }
+                    (entry, Some(self.process_entry(folder, entry, cfg, None).await))
+                });
+            }
+            let Some((entry, result)) = running.next().await else { break };
+            match result {
+                None => continue,
+                Some(Ok(None)) => {}
+                Some(Ok(Some(record))) => {
+                    self.delete_replaced(&folder, plan, entry, &record).await;
+                    on_manifest(self.remember(&key, &entry.name, record));
+                    witness = Some(entry.clone());
+                    unsaved += 1;
+                }
+                Some(Err(CacheError::Gone)) => {}
+                Some(Err(CacheError::Broken(err))) => {
+                    self.broken.lock().unwrap().insert(Self::source_key(remote, entry));
+                    last_error = Some(format!("{}: {}", entry.name, err));
+                }
+                Some(Err(CacheError::Storage(err))) => {
+                    if Self::is_likely_read_only_error(&err) {
+                        self.read_only_remotes.lock().unwrap().insert(remote.to_string());
+                        last_error = Some(err);
+                    } else {
+                        last_error = Some(format!("{}: {}", entry.name, err));
+                    }
+                }
+            }
+            processed += 1;
+            on_file();
+            on_progress(status(processed, true, None));
+            if unsaved >= SAVE_EVERY {
+                self.save_manifest(&folder, &key, &plan.diff.removed_source_names, witness.as_ref()).await;
+                unsaved = 0;
+            }
+        }
+        drop(running);
+        if unsaved > 0 {
+            self.save_manifest(&folder, &key, &plan.diff.removed_source_names, witness.as_ref()).await;
+        }
+
+        let moved = run.is_revoked();
+        if moved {
+            self.manifests.lock().unwrap().remove(&key);
+        }
+        let mut status = status(processed, false, last_error);
+        status.read_only_skipped = self.is_remote_read_only(remote);
+        on_progress(status.clone());
+        RunOutcome { left: total - processed, moved, status }
+    }
+
+    /// Brings `.img` of one folder up to date: plans the work and does it.
     pub async fn sync_folder<FM, FP>(
         &self,
         remote: &str,
@@ -593,309 +1044,32 @@ impl FolderMediaCacheManager {
         FM: FnMut(MediaCacheManifest) + Send,
         FP: FnMut(FolderCacheStatus) + Send,
     {
-        let cfg = config.normalized();
-        let clean = folder_path.trim().trim_matches('/').to_string();
-        if is_inside_media_cache_path(&clean) || !self.may_cache(&cfg, remote, &clean).await {
-            return FolderCacheStatus {
-                remote: remote.to_string(),
-                folder_path: clean,
-                ..Default::default()
-            };
-        }
-
-        if force_retry_read_only {
-            if let Ok(mut ro) = self.read_only_remotes.lock() {
-                ro.remove(remote);
-            }
-        }
-        if self
-            .read_only_remotes
-            .lock()
-            .map(|ro| ro.contains(remote))
-            .unwrap_or(false)
-        {
-            let status = FolderCacheStatus {
-                remote: remote.to_string(),
-                folder_path: clean,
-                read_only_skipped: true,
-                ..Default::default()
-            };
-            on_progress(status.clone());
-            return status;
-        }
-
-        let key = Self::folder_key(remote, &clean);
-        let lock = self.folder_lock(&key);
-        let _guard = lock.lock().await;
-
-        let cache_dir = media_cache_dir_path(&clean);
-        let manifest_path = join_path(&cache_dir, MEDIA_CACHE_MANIFEST_NAME);
-        let has_cache_dir = folder_entries.iter().any(is_hidden_media_cache_folder);
-        let media_entries: Vec<FileEntry> = folder_entries
-            .iter()
-            .filter(|e| is_cacheable_media_entry(e))
-            .cloned()
-            .collect();
-
-        // No media in folder -> never create `.img`; delete stale `.img` if all media was removed.
-        if media_entries.is_empty() {
-            if has_cache_dir {
-                let _ = self.backend.delete(remote, &cache_dir, true).await;
-                if let Ok(mut map) = self.manifests.lock() {
-                    map.remove(&key);
-                }
-                on_manifest(MediaCacheManifest::default());
-            }
-            let empty = FolderCacheStatus {
-                remote: remote.to_string(),
-                folder_path: clean,
-                ..Default::default()
-            };
-            on_progress(empty.clone());
-            return empty;
-        }
-
-        let listed = self.backend.list(remote, &cache_dir).await;
-        let existing_cache_entries = listed.unwrap_or_default();
-        let dir_already_exists = has_cache_dir || !existing_cache_entries.is_empty();
-        let existing_cache_files: HashSet<String> = existing_cache_entries
-            .into_iter()
-            .filter(|e| !e.is_dir)
-            .map(|e| e.name)
-            .collect();
-
-        let existing_manifest: MediaCacheManifest =
-            if existing_cache_files.contains(MEDIA_CACHE_MANIFEST_NAME) {
-                self.backend
-                    .read_text(remote, &manifest_path, 4 * 1024 * 1024)
-                    .await
-                    .ok()
-                    .and_then(|raw| serde_json::from_str(&raw).ok())
-                    .unwrap_or_default()
-            } else {
-                MediaCacheManifest::default()
-            };
-
-        if !existing_manifest.entries.is_empty() {
-            if let Ok(mut map) = self.manifests.lock() {
-                map.insert(key.clone(), existing_manifest.clone());
-            }
-            on_manifest(existing_manifest.clone());
-        }
-
-        let diff = Self::compute_folder_diff(
-            folder_entries,
-            &existing_manifest,
-            &existing_cache_files,
-            &cfg,
-        );
-
-        if !diff.has_work() {
-            let done = build_status(remote, &clean, &existing_manifest, false, 0, 0, "", false, None);
-            on_progress(done.clone());
-            return done;
-        }
-
-        if !dir_already_exists {
-            if let Err(err) = self.backend.mkdir(remote, &cache_dir).await {
-                let msg = err.to_string();
-                let ro = Self::is_likely_read_only_error(&msg);
-                if ro {
-                    if let Ok(mut set) = self.read_only_remotes.lock() {
-                        set.insert(remote.to_string());
-                    }
-                }
-                let failed = build_status(
-                    remote,
-                    &clean,
-                    &existing_manifest,
-                    false,
-                    0,
-                    0,
-                    "",
-                    ro,
-                    Some(msg),
-                );
-                on_progress(failed.clone());
-                return failed;
-            }
-        }
-
-        let mut working = diff.up_to_date.clone();
-        let mut dirty = !diff.removed_source_names.is_empty() || !diff.orphan_cache_files.is_empty();
-        let mut processed = 0usize;
-        let total = diff.to_process.len();
-        let mut last_error: Option<String> = None;
-
-        on_progress(build_status(
-            remote,
-            &clean,
-            &MediaCacheManifest {
-                schema_version: MediaCacheManifest::CURRENT_SCHEMA_VERSION,
-                updated_at_millis: now_millis(),
-                entries: working.clone(),
-            },
-            true,
-            0,
-            total,
-            "",
-            false,
-            None,
-        ));
-
-        for orphan in &diff.orphan_cache_files {
-            if cancel_flag.load(Ordering::Relaxed) {
-                break;
-            }
-            let orphan_path = join_path(&cache_dir, orphan);
-            let _ = self.backend.delete(remote, &orphan_path, false).await;
-        }
-
-        for entry in &diff.to_process {
-            if cancel_flag.load(Ordering::Relaxed) {
-                break;
-            }
-
-            let expected_fp = if is_image_entry(entry) {
-                cfg.image_settings_fingerprint()
-            } else {
-                cfg.video_settings_fingerprint()
-            };
-            let concurrent_hit = self
-                .manifests
-                .lock()
-                .ok()
-                .and_then(|map| map.get(&key).and_then(|m| m.entries.get(&entry.name).cloned()))
-                .filter(|rec| rec.matches_source(entry, &expected_fp));
-            if let Some(rec) = concurrent_hit {
-                working.insert(entry.name.clone(), rec);
-                processed += 1;
-                continue;
-            }
-
-            on_progress(build_status(
+        let planned = self
+            .plan_folder(
                 remote,
-                &clean,
-                &MediaCacheManifest {
-                    schema_version: MediaCacheManifest::CURRENT_SCHEMA_VERSION,
-                    updated_at_millis: now_millis(),
-                    entries: working.clone(),
-                },
-                true,
-                processed,
-                total,
-                &entry.name,
-                false,
+                folder_path,
+                folder_entries,
+                config,
+                force_retry_read_only,
                 None,
-            ));
-
-            match self.process_entry(remote, &cache_dir, entry, &cfg).await {
-                Ok(Some(record)) => {
-                    working.insert(entry.name.clone(), record);
-                    dirty = true;
-                    let snapshot = {
-                        let mut map = self.manifests.lock().unwrap();
-                        let mut merged = map
-                            .get(&key)
-                            .map(|m| m.entries.clone())
-                            .unwrap_or_default();
-                        for (k, v) in &working {
-                            merged.insert(k.clone(), v.clone());
-                        }
-                        let snap = MediaCacheManifest {
-                            schema_version: MediaCacheManifest::CURRENT_SCHEMA_VERSION,
-                            updated_at_millis: now_millis(),
-                            entries: merged,
-                        };
-                        map.insert(key.clone(), snap.clone());
-                        snap
-                    };
-                    on_manifest(snapshot);
-                }
-                Ok(None) => {}
-                Err(err) => {
-                    if Self::is_likely_read_only_error(&err) {
-                        if let Ok(mut set) = self.read_only_remotes.lock() {
-                            set.insert(remote.to_string());
-                        }
-                        last_error = Some(err);
-                        break;
-                    }
-                    last_error = Some(format!("{}: {}", entry.name, err));
-                }
+                &mut on_manifest,
+            )
+            .await;
+        match planned {
+            Planned::Done(status) => {
+                on_progress(status.clone());
+                status
             }
-
-            processed += 1;
-            if dirty && processed % 3 == 0 {
-                let snap = {
-                    let map = self.manifests.lock().unwrap();
-                    let mut merged = map
-                        .get(&key)
-                        .map(|m| m.entries.clone())
-                        .unwrap_or_default();
-                    for (k, v) in &working {
-                        merged.insert(k.clone(), v.clone());
-                    }
-                    MediaCacheManifest {
-                        schema_version: MediaCacheManifest::CURRENT_SCHEMA_VERSION,
-                        updated_at_millis: now_millis(),
-                        entries: merged,
-                    }
-                };
-                if let Ok(body) = serde_json::to_string(&snap) {
-                    let _ = self.backend.write_text(remote, &manifest_path, &body).await;
-                    dirty = false;
-                }
+            Planned::Work(plan) => {
+                self.run_plan(&plan, config, &cancel_flag, &mut on_manifest, &mut on_progress, &|| {})
+                    .await
+                    .status
             }
         }
-
-        let final_manifest = {
-            let mut map = self.manifests.lock().unwrap();
-            let mut merged = map
-                .get(&key)
-                .map(|m| m.entries.clone())
-                .unwrap_or_default();
-            for rm in &diff.removed_source_names {
-                merged.remove(rm);
-            }
-            for (k, v) in working {
-                merged.insert(k, v);
-            }
-            let snap = MediaCacheManifest {
-                schema_version: MediaCacheManifest::CURRENT_SCHEMA_VERSION,
-                updated_at_millis: now_millis(),
-                entries: merged,
-            };
-            map.insert(key, snap.clone());
-            snap
-        };
-        if dirty {
-            if let Ok(body) = serde_json::to_string(&final_manifest) {
-                let _ = self.backend.write_text(remote, &manifest_path, &body).await;
-            }
-        }
-        on_manifest(final_manifest.clone());
-
-        let is_ro = self
-            .read_only_remotes
-            .lock()
-            .map(|ro| ro.contains(remote))
-            .unwrap_or(false);
-        let final_status = build_status(
-            remote,
-            &clean,
-            &final_manifest,
-            false,
-            processed,
-            total,
-            "",
-            is_ro,
-            last_error,
-        );
-        on_progress(final_status.clone());
-        final_status
     }
 
+    /// Caches one picture right away, for the image viewer. Returns the copy, also when it was
+    /// there already.
     pub async fn cache_single_image_if_needed<FM>(
         &self,
         remote: &str,
@@ -920,337 +1094,361 @@ impl FolderMediaCacheManager {
         }
 
         let key = Self::folder_key(remote, &clean);
-        let expected_fp = cfg.image_settings_fingerprint();
         let cache_dir = media_cache_dir_path(&clean);
-        let manifest_path = join_path(&cache_dir, MEDIA_CACHE_MANIFEST_NAME);
-
-        let mut existing = self
-            .manifests
-            .lock()
-            .ok()
-            .and_then(|map| map.get(&key).and_then(|m| m.entries.get(&entry.name).cloned()));
-        if existing.is_none() {
-            if let Ok(entries) = self.backend.list(remote, &cache_dir).await {
-                if entries.iter().any(|e| !e.is_dir && e.name == MEDIA_CACHE_MANIFEST_NAME) {
-                    if let Ok(raw) = self
-                        .backend
-                        .read_text(remote, &manifest_path, 4 * 1024 * 1024)
-                        .await
-                    {
-                        if let Ok(parsed) = serde_json::from_str::<MediaCacheManifest>(&raw) {
-                            let mut map = self.manifests.lock().unwrap();
-                            let mut merged = parsed.entries.clone();
-                            if let Some(prev) = map.get(&key) {
-                                for (k, v) in &prev.entries {
-                                    merged.insert(k.clone(), v.clone());
-                                }
-                            }
-                            let updated = MediaCacheManifest {
-                                schema_version: parsed.schema_version,
-                                updated_at_millis: parsed.updated_at_millis,
-                                entries: merged,
-                            };
-                            existing = updated.entries.get(&entry.name).cloned();
-                            map.insert(key.clone(), updated);
-                        }
-                    }
-                }
+        if !self.has_manifest(remote, &clean) {
+            let listed = self.backend.list(remote, &cache_dir).await.unwrap_or_default();
+            if listed.iter().any(|e| !e.is_dir && e.name == MEDIA_CACHE_MANIFEST_NAME) {
+                let stored = self.read_manifest(remote, &cache_dir).await;
+                self.manifests.lock().unwrap().entry(key.clone()).or_insert(stored);
             }
         }
-        if let Some(rec) = existing {
-            if rec.matches_source(entry, &expected_fp) {
-                return Some(rec);
+        if let Some(record) = self.get_cached_entry(remote, &clean, &entry.name) {
+            if record.describes(entry) {
+                return Some(record);
             }
         }
 
-        if let Err(err) = self.backend.mkdir(remote, &cache_dir).await {
-            if Self::is_likely_read_only_error(&err.to_string()) {
-                if let Ok(mut set) = self.read_only_remotes.lock() {
-                    set.insert(remote.to_string());
+        let run = self.register_run(remote, &clean)?;
+        let folder = OpenFolder { remote, cache_dir: &cache_dir, run: &run, created: OnceCell::new() };
+        match self.process_entry(&folder, entry, &cfg, local_source).await {
+            Ok(Some(record)) => {
+                on_manifest(self.remember(&key, &entry.name, record.clone()));
+                self.save_manifest(&folder, &key, &[], Some(entry)).await;
+                Some(record)
+            }
+            Err(CacheError::Storage(err)) if Self::is_likely_read_only_error(&err) => {
+                self.read_only_remotes.lock().unwrap().insert(remote.to_string());
+                None
+            }
+            _ => None,
+        }
+    }
+
+    /// Sets how many files are converted at the same time, over all folders.
+    pub fn set_parallel_jobs(&self, limit: usize) {
+        self.jobs.set_limit(limit);
+    }
+
+    /// Announces that these files or folders are about to be moved, renamed or deleted. Work on
+    /// them loses the right to write, and this returns once no write is under way any more. New
+    /// work on them starts only after the returned guard is dropped.
+    pub async fn begin_file_operation(
+        self: &Arc<Self>,
+        paths: Vec<(String, String)>,
+    ) -> FileOperationGuard {
+        let (id, gates) = {
+            let mut access = self.access.lock().unwrap();
+            access.next_id += 1;
+            let id = access.next_id;
+            access.operations.push((id, paths.clone()));
+            let mut gates = Vec::new();
+            for run in &access.runs {
+                if paths.iter().any(|(r, p)| *r == run.remote && is_same_or_below(&run.path, p)) {
+                    run.revoked.store(true, Ordering::SeqCst);
+                    gates.push(Arc::clone(&run.gate));
                 }
             }
+            (id, gates)
+        };
+        let guard = FileOperationGuard { manager: Arc::clone(self), id, paths };
+        for gate in gates {
+            let _ = gate.write().await;
+        }
+        guard
+    }
+
+    /// Registers work on a folder. `None` while a file operation is changing that folder.
+    fn register_run(&self, remote: &str, path: &str) -> Option<RunGuard<'_>> {
+        let mut access = self.access.lock().unwrap();
+        let busy = access.operations.iter().flat_map(|(_, paths)| paths);
+        if busy.into_iter().any(|(r, p)| r == remote && is_same_or_below(path, p)) {
             return None;
         }
+        access.next_id += 1;
+        let run = ActiveRun {
+            id: access.next_id,
+            remote: remote.to_string(),
+            path: path.to_string(),
+            revoked: Arc::new(AtomicBool::new(false)),
+            gate: Arc::new(RwLock::new(())),
+        };
+        access.runs.push(run.clone());
+        Some(RunGuard { manager: self, run })
+    }
 
-        let record = match self
-            .process_image_with_optional_source(remote, &cache_dir, entry, &cfg, local_source)
+    fn source_key(remote: &str, entry: &FileEntry) -> String {
+        format!("{}::{}|{}|{}", remote, entry.path, entry.size, entry.mod_time_millis)
+    }
+
+    async fn read_manifest(&self, remote: &str, cache_dir: &str) -> MediaCacheManifest {
+        let path = join_path(cache_dir, MEDIA_CACHE_MANIFEST_NAME);
+        self.backend
+            .read_text(remote, &path, 4 * 1024 * 1024)
             .await
-        {
-            Ok(rec) => rec,
-            Err(err) => {
-                if Self::is_likely_read_only_error(&err) {
-                    if let Ok(mut set) = self.read_only_remotes.lock() {
-                        set.insert(remote.to_string());
-                    }
-                }
-                return None;
-            }
-        };
+            .ok()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default()
+    }
 
-        let updated_manifest = {
-            let mut map = self.manifests.lock().unwrap();
-            let mut merged = map
-                .get(&key)
-                .map(|m| m.entries.clone())
-                .unwrap_or_default();
-            merged.insert(entry.name.clone(), record.clone());
-            let snap = MediaCacheManifest {
-                schema_version: MediaCacheManifest::CURRENT_SCHEMA_VERSION,
-                updated_at_millis: now_millis(),
-                entries: merged,
-            };
-            map.insert(key, snap.clone());
-            snap
-        };
-        if let Ok(body) = serde_json::to_string(&updated_manifest) {
-            let _ = self.backend.write_text(remote, &manifest_path, &body).await;
+    fn remember(&self, key: &str, name: &str, record: CachedMediaEntry) -> MediaCacheManifest {
+        let mut map = self.manifests.lock().unwrap();
+        let manifest = map.entry(key.to_string()).or_default();
+        manifest.schema_version = MediaCacheManifest::CURRENT_SCHEMA_VERSION;
+        manifest.updated_at_millis = now_millis();
+        manifest.entries.insert(name.to_string(), record);
+        manifest.clone()
+    }
+
+    /// Writes the manifest. Records that another device or app stored in the meantime are kept.
+    async fn save_manifest(
+        &self,
+        folder: &OpenFolder<'_>,
+        key: &str,
+        removed: &[String],
+        witness: Option<&FileEntry>,
+    ) {
+        let stored = self.read_manifest(folder.remote, folder.cache_dir).await;
+        let Some(_permit) = folder.run.may_write().await else { return };
+        // Another app may have moved the folder. Writing would bring it back.
+        if let Some(entry) = witness {
+            if self.backend.stat(folder.remote, &entry.path).await.is_err() {
+                return;
+            }
         }
-        on_manifest(updated_manifest);
-        Some(record)
+        let body = {
+            let mut map = self.manifests.lock().unwrap();
+            let manifest = map.entry(key.to_string()).or_default();
+            for (name, theirs) in stored.entries {
+                let ours = manifest.entries.get(&name);
+                if !removed.contains(&name)
+                    && ours.is_none_or(|o| o.updated_at_millis < theirs.updated_at_millis)
+                {
+                    manifest.entries.insert(name, theirs);
+                }
+            }
+            manifest.schema_version = MediaCacheManifest::CURRENT_SCHEMA_VERSION;
+            manifest.updated_at_millis = now_millis();
+            serde_json::to_string(manifest)
+        };
+        if let Ok(body) = body {
+            let path = join_path(folder.cache_dir, MEDIA_CACHE_MANIFEST_NAME);
+            let _ = self.backend.write_text(folder.remote, &path, &body).await;
+        }
+    }
+
+    /// Makes sure that there is a `.img`. Converting takes a while: when `entry` is gone by now, its
+    /// folder may be too, and writing would bring that folder back.
+    async fn create_cache_dir(
+        &self,
+        folder: &OpenFolder<'_>,
+        entry: &FileEntry,
+    ) -> Result<(), CacheError> {
+        if self.backend.stat(folder.remote, &entry.path).await.is_err() {
+            return Err(CacheError::Gone);
+        }
+        folder
+            .created
+            .get_or_try_init(|| async {
+                let made = self.backend.mkdir(folder.remote, folder.cache_dir).await;
+                made.map_err(|e| CacheError::Storage(e.to_string()))
+            })
+            .await?;
+        Ok(())
+    }
+
+    /// Puts a finished copy into `.img`.
+    async fn store(
+        &self,
+        folder: &OpenFolder<'_>,
+        entry: &FileEntry,
+        copy: &Path,
+        name: &str,
+    ) -> Result<(), CacheError> {
+        let _permit = folder.run.may_write().await.ok_or(CacheError::Gone)?;
+        self.create_cache_dir(folder, entry).await?;
+        let dest = join_path(folder.cache_dir, name);
+        self.backend
+            .upload_local(&copy.to_string_lossy(), folder.remote, &dest)
+            .await
+            .map_err(|e| CacheError::Storage(e.to_string()))
+    }
+
+    /// Deletes older copies of a file that the new one does not overwrite, such as another format.
+    async fn delete_replaced(
+        &self,
+        folder: &OpenFolder<'_>,
+        plan: &FolderPlan,
+        entry: &FileEntry,
+        record: &CachedMediaEntry,
+    ) {
+        let mut old = possible_copy_names(entry);
+        if let Some(before) = plan.known.get(&entry.name) {
+            old.extend([before.cached_file_name.clone(), before.poster_file_name.clone()]);
+        }
+        old.sort();
+        old.dedup();
+        for name in old {
+            if name == record.cached_file_name
+                || name == record.poster_file_name
+                || !plan.existing_files.contains(&name)
+            {
+                continue;
+            }
+            let Some(_permit) = folder.run.may_write().await else { return };
+            let _ = self.backend.delete(folder.remote, &join_path(folder.cache_dir, &name), false).await;
+        }
     }
 
     async fn process_entry(
         &self,
-        remote: &str,
-        cache_dir: &str,
-        entry: &FileEntry,
-        cfg: &MediaCacheConfig,
-    ) -> Result<Option<CachedMediaEntry>, String> {
-        if is_image_entry(entry) {
-            return self
-                .process_image_with_optional_source(remote, cache_dir, entry, cfg, None)
-                .await
-                .map(Some);
-        }
-
-        if is_video_entry(entry) {
-            let should_transcode =
-                cfg.video_algorithm.transcodes_full_video() && entry.size <= cfg.max_video_source_bytes();
-            let poster_name = cfg.cached_video_poster_file_name(&entry.name);
-            let poster_ext = poster_name.rsplit('.').next().unwrap_or("webp");
-            let tmp_poster = self
-                .work_dir
-                .join(format!("vid_poster_{}.{}", Uuid::new_v4(), poster_ext));
-            let tmp_video = self.work_dir.join(format!(
-                "vid_out_{}.{}",
-                Uuid::new_v4(),
-                cfg.video_algorithm.file_extension()
-            ));
-
-            let mut uploaded_poster_name = String::new();
-            let mut uploaded_poster_size = 0i64;
-            let mut uploaded_video_name = String::new();
-            let mut uploaded_video_mime = String::new();
-            let mut uploaded_video_size = 0i64;
-
-            if should_transcode {
-                let (src_path, cleanup_src) = self.resolve_or_download_source(remote, entry).await?;
-                if let Ok(Some(poster)) = self
-                    .compressor
-                    .extract_video_poster(
-                        &src_path.to_string_lossy(),
-                        false,
-                        &tmp_poster,
-                        cfg.image_algorithm,
-                        cfg.image_quality_percent,
-                        cfg.image_max_dimension_px,
-                    )
-                    .await
-                {
-                    if poster.size_bytes > 0 {
-                        let remote_poster = join_path(cache_dir, &poster_name);
-                        if self
-                            .backend
-                            .upload_local(
-                                &poster.output_file.to_string_lossy(),
-                                remote,
-                                &remote_poster,
-                            )
-                            .await
-                            .is_ok()
-                        {
-                            uploaded_poster_name = poster_name;
-                            uploaded_poster_size = poster.size_bytes;
-                        }
-                    }
-                }
-                let _ = fs::remove_file(&tmp_poster);
-
-                let video_res = self
-                    .compressor
-                    .compress_video(
-                        &src_path,
-                        &tmp_video,
-                        cfg.video_algorithm,
-                        cfg.video_quality_percent,
-                        cfg.video_max_width_px,
-                    )
-                    .await;
-                if let Some(tmp) = cleanup_src {
-                    let _ = fs::remove_file(tmp);
-                }
-                match video_res {
-                    Ok(compressed) => {
-                        let video_name = cfg.cached_video_file_name(&entry.name);
-                        let remote_vid = join_path(cache_dir, &video_name);
-                        let up = self
-                            .backend
-                            .upload_local(
-                                &compressed.output_file.to_string_lossy(),
-                                remote,
-                                &remote_vid,
-                            )
-                            .await;
-                        let _ = fs::remove_file(&tmp_video);
-                        up.map_err(|e| e.to_string())?;
-                        uploaded_video_name = video_name;
-                        uploaded_video_mime = compressed.mime_type;
-                        uploaded_video_size = compressed.size_bytes;
-                    }
-                    Err(err) => {
-                        let _ = fs::remove_file(&tmp_video);
-                        if uploaded_poster_name.is_empty() {
-                            return Err(err);
-                        }
-                    }
-                }
-            } else {
-                // Fast Thumbnail-Only or oversized movie: extract poster over local file OR localhost HTTP Byte-Range stream!
-                let poster_res = if let Some(local) = self.resolve_existing_local_or_open_cache(remote, entry) {
-                    self.compressor
-                        .extract_video_poster(
-                            &local.to_string_lossy(),
-                            false,
-                            &tmp_poster,
-                            cfg.image_algorithm,
-                            cfg.image_quality_percent,
-                            cfg.image_max_dimension_px,
-                        )
-                        .await
-                } else {
-                    let reg = self
-                        .backend
-                        .register_stream(remote, &entry.path)
-                        .await
-                        .map_err(|e| e.to_string())?;
-                    let extracted = self
-                        .compressor
-                        .extract_video_poster(
-                            &reg.url,
-                            true,
-                            &tmp_poster,
-                            cfg.image_algorithm,
-                            cfg.image_quality_percent,
-                            cfg.image_max_dimension_px,
-                        )
-                        .await;
-                    let _ = self.backend.revoke_stream(&reg.token).await;
-                    extracted
-                };
-
-                if let Ok(Some(poster)) = poster_res {
-                    if poster.size_bytes > 0 {
-                        let remote_poster = join_path(cache_dir, &poster_name);
-                        self.backend
-                            .upload_local(
-                                &poster.output_file.to_string_lossy(),
-                                remote,
-                                &remote_poster,
-                            )
-                            .await
-                            .map_err(|e| e.to_string())?;
-                        uploaded_poster_name = poster_name;
-                        uploaded_poster_size = poster.size_bytes;
-                    }
-                }
-                let _ = fs::remove_file(&tmp_poster);
-            }
-
-            if uploaded_poster_name.is_empty() && uploaded_video_name.is_empty() {
-                return Ok(None);
-            }
-
-            return Ok(Some(CachedMediaEntry {
-                source_name: entry.name.clone(),
-                source_size: entry.size,
-                source_mod_time_millis: entry.mod_time_millis,
-                media_kind: MediaKind::Video,
-                cached_file_name: uploaded_video_name,
-                cached_mime_type: uploaded_video_mime,
-                cached_size: uploaded_video_size,
-                poster_file_name: uploaded_poster_name,
-                poster_size: uploaded_poster_size,
-                settings_fingerprint: cfg.video_settings_fingerprint(),
-                updated_at_millis: now_millis(),
-            }));
-        }
-
-        Ok(None)
-    }
-
-    async fn process_image_with_optional_source(
-        &self,
-        remote: &str,
-        cache_dir: &str,
+        folder: &OpenFolder<'_>,
         entry: &FileEntry,
         cfg: &MediaCacheConfig,
         local_source: Option<&Path>,
-    ) -> Result<CachedMediaEntry, String> {
-        let out_name = cfg.cached_image_file_name(&entry.name);
-        let tmp_out = self.work_dir.join(format!(
-            "img_out_{}.{}",
-            Uuid::new_v4(),
-            cfg.image_algorithm.file_extension()
-        ));
-        let (src_path, cleanup_src) = match local_source {
-            Some(p) if p.exists() && p.is_file() && fs::metadata(p).map(|m| m.len() > 0).unwrap_or(false) => {
-                (p.to_path_buf(), None)
-            }
-            _ => self.resolve_or_download_source(remote, entry).await?,
+    ) -> Result<Option<CachedMediaEntry>, CacheError> {
+        let mut record = CachedMediaEntry {
+            source_name: entry.name.clone(),
+            source_size: entry.size,
+            source_mod_time_millis: entry.mod_time_millis,
+            ..Default::default()
         };
-        let res = self
+        if is_image_entry(entry) {
+            self.process_image(folder, entry, cfg, local_source, &mut record).await?;
+        } else if is_video_entry(entry) {
+            self.process_video(folder, entry, cfg, &mut record).await?;
+        }
+        record.updated_at_millis = now_millis();
+        let made = !record.cached_file_name.is_empty() || !record.poster_file_name.is_empty();
+        Ok(made.then_some(record))
+    }
+
+    async fn process_image(
+        &self,
+        folder: &OpenFolder<'_>,
+        entry: &FileEntry,
+        cfg: &MediaCacheConfig,
+        local_source: Option<&Path>,
+        record: &mut CachedMediaEntry,
+    ) -> Result<(), CacheError> {
+        let usable = |p: &&Path| fs::metadata(p).is_ok_and(|m| m.is_file() && m.len() > 0);
+        let source = match local_source.filter(usable) {
+            Some(path) => SourceFile::Borrowed(path.to_path_buf()),
+            None => self.source_file(folder.remote, entry).await?,
+        };
+        let out = self.temp_file("img_out", cfg.image_algorithm.file_extension());
+        let copy = self
             .compressor
             .compress_image(
-                &src_path,
-                &tmp_out,
+                source.path(),
+                out.path(),
+                cfg.image_algorithm,
+                cfg.image_quality_percent,
+                cfg.image_max_dimension_px,
+            )
+            .await
+            .map_err(CacheError::Broken)?;
+        drop(source);
+        let name = cfg.cached_image_file_name(&entry.name);
+        self.store(folder, entry, &copy.output_file, &name).await?;
+        record.media_kind = MediaKind::Image;
+        record.cached_file_name = name;
+        record.cached_mime_type = copy.mime_type;
+        record.cached_size = copy.size_bytes;
+        record.settings_fingerprint = cfg.image_settings_fingerprint();
+        Ok(())
+    }
+
+    async fn process_video(
+        &self,
+        folder: &OpenFolder<'_>,
+        entry: &FileEntry,
+        cfg: &MediaCacheConfig,
+        record: &mut CachedMediaEntry,
+    ) -> Result<(), CacheError> {
+        record.media_kind = MediaKind::Video;
+        record.settings_fingerprint = cfg.video_settings_fingerprint();
+        let transcode =
+            cfg.video_algorithm.transcodes_full_video() && entry.size <= cfg.max_video_source_bytes();
+        let poster_name = cfg.cached_video_poster_file_name(&entry.name);
+        let poster_file =
+            self.temp_file("vid_poster", poster_name.rsplit('.').next().unwrap_or("webp"));
+
+        // A video that is not converted is streamed for its poster, without a full download.
+        let mut source = self.existing_source_file(folder.remote, entry).map(SourceFile::Borrowed);
+        if transcode && source.is_none() {
+            source = Some(self.source_file(folder.remote, entry).await?);
+        }
+        let stream = match &source {
+            Some(_) => None,
+            None => {
+                let registered = self.backend.register_stream(folder.remote, &entry.path).await;
+                Some(registered.map_err(|e| CacheError::Storage(e.to_string()))?)
+            }
+        };
+        let input = match (&source, &stream) {
+            (Some(file), _) => file.path().to_string_lossy().into_owned(),
+            (_, Some(stream)) => stream.url.clone(),
+            _ => return Ok(()),
+        };
+        let poster = self
+            .compressor
+            .extract_video_poster(
+                &input,
+                stream.is_some(),
+                poster_file.path(),
                 cfg.image_algorithm,
                 cfg.image_quality_percent,
                 cfg.image_max_dimension_px,
             )
             .await;
-        if let Some(tmp) = cleanup_src {
-            let _ = fs::remove_file(tmp);
+        if let Some(stream) = stream {
+            let _ = self.backend.revoke_stream(&stream.token).await;
         }
-        let compressed = match res {
-            Ok(c) => c,
-            Err(e) => {
-                let _ = fs::remove_file(&tmp_out);
-                return Err(e);
+        if let Ok(Some(poster)) = poster {
+            if poster.size_bytes > 0 {
+                self.store(folder, entry, &poster.output_file, &poster_name).await?;
+                record.poster_file_name = poster_name;
+                record.poster_size = poster.size_bytes;
             }
-        };
-        let remote_dest = join_path(cache_dir, &out_name);
-        let up = self
-            .backend
-            .upload_local(&compressed.output_file.to_string_lossy(), remote, &remote_dest)
-            .await;
-        let _ = fs::remove_file(&tmp_out);
-        up.map_err(|e| e.to_string())?;
-        Ok(CachedMediaEntry {
-            source_name: entry.name.clone(),
-            source_size: entry.size,
-            source_mod_time_millis: entry.mod_time_millis,
-            media_kind: MediaKind::Image,
-            cached_file_name: out_name,
-            cached_mime_type: compressed.mime_type,
-            cached_size: compressed.size_bytes,
-            poster_file_name: String::new(),
-            poster_size: 0,
-            settings_fingerprint: cfg.image_settings_fingerprint(),
-            updated_at_millis: now_millis(),
-        })
+        }
+
+        if let (true, Some(source)) = (transcode, source) {
+            let out = self.temp_file("vid_out", cfg.video_algorithm.file_extension());
+            let converted = self
+                .compressor
+                .compress_video(
+                    source.path(),
+                    out.path(),
+                    cfg.video_algorithm,
+                    cfg.video_quality_percent,
+                    cfg.video_max_width_px,
+                )
+                .await;
+            drop(source);
+            match converted {
+                Ok(video) => {
+                    let name = cfg.cached_video_file_name(&entry.name);
+                    self.store(folder, entry, &video.output_file, &name).await?;
+                    record.cached_file_name = name;
+                    record.cached_mime_type = video.mime_type;
+                    record.cached_size = video.size_bytes;
+                }
+                // The poster alone is still useful.
+                Err(err) if record.poster_file_name.is_empty() => return Err(CacheError::Broken(err)),
+                Err(_) => {}
+            }
+        } else if record.poster_file_name.is_empty() {
+            return Err(CacheError::Broken("no picture could be read from the video".to_string()));
+        }
+        Ok(())
     }
 
-    fn resolve_existing_local_or_open_cache(
+    fn temp_file(&self, prefix: &str, extension: &str) -> SourceFile {
+        let _ = fs::create_dir_all(&self.work_dir);
+        SourceFile::Temporary(self.work_dir.join(format!("{prefix}_{}.{extension}", Uuid::new_v4())))
+    }
+
+    fn existing_source_file(
         &self,
         remote: &str,
         entry: &FileEntry,
@@ -1273,16 +1471,11 @@ impl FolderMediaCacheManager {
         None
     }
 
-    async fn resolve_or_download_source(
-        &self,
-        remote: &str,
-        entry: &FileEntry,
-    ) -> Result<(PathBuf, Option<PathBuf>), String> {
-        if let Some(existing) = self.resolve_existing_local_or_open_cache(remote, entry) {
-            return Ok((existing, None));
+    async fn source_file(&self, remote: &str, entry: &FileEntry) -> Result<SourceFile, CacheError> {
+        if let Some(existing) = self.existing_source_file(remote, entry) {
+            return Ok(SourceFile::Borrowed(existing));
         }
-        let _ = fs::create_dir_all(&self.work_dir);
-        let ext: String = entry
+        let extension: String = entry
             .name
             .rsplit('.')
             .next()
@@ -1291,101 +1484,78 @@ impl FolderMediaCacheManager {
             .filter(|c| c.is_ascii_alphanumeric())
             .take(8)
             .collect();
-        let tmp = self.work_dir.join(format!(
-            "src_{}.{}",
-            Uuid::new_v4(),
-            if ext.is_empty() { "bin" } else { &ext }
-        ));
+        let file = self.temp_file("src", if extension.is_empty() { "bin" } else { &extension });
         self.backend
-            .download_local(remote, &entry.path, &tmp.to_string_lossy())
+            .download_local(remote, &entry.path, &file.path().to_string_lossy())
             .await
-            .map_err(|e| e.to_string())?;
-        Ok((tmp.clone(), Some(tmp)))
+            .map_err(|e| CacheError::Storage(e.to_string()))?;
+        Ok(file)
     }
 
-    /// Pure diff engine computing exactly which media files need compression/re-compression
-    /// and which cached files inside `.img/` are orphaned and should be garbage-collected.
+    /// Compares a folder with its manifest and the files in `.img`.
+    ///
+    /// A copy counts as long as it was made from the file as it is now, with any settings. Copies
+    /// that no record mentions, for example because another device wrote its manifest at the same
+    /// time, are adopted when they are newer than their file.
     pub fn compute_folder_diff(
         folder_entries: &[FileEntry],
         existing_manifest: &MediaCacheManifest,
-        existing_cache_files: &HashSet<String>,
+        existing_cache_files: &[FileEntry],
         config: &MediaCacheConfig,
+        refresh_before: Option<i64>,
     ) -> FolderCacheDiff {
-        let cfg = config.normalized();
-        let mut media_entries: Vec<&FileEntry> = folder_entries
-            .iter()
-            .filter(|e| is_cacheable_media_entry(e))
-            .collect();
-        media_entries.sort_by(|a, b| {
-            let a_non_img = !is_image_entry(a);
-            let b_non_img = !is_image_entry(b);
-            a_non_img
-                .cmp(&b_non_img)
-                .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
-        });
+        let files: HashMap<&str, &FileEntry> =
+            existing_cache_files.iter().map(|e| (e.name.as_str(), e)).collect();
+        let mut media_entries: Vec<&FileEntry> =
+            folder_entries.iter().filter(|e| is_cacheable_media_entry(e)).collect();
+        media_entries.sort_by_key(|e| (!is_image_entry(e), e.name.to_ascii_lowercase()));
         let media_names: HashSet<&str> = media_entries.iter().map(|e| e.name.as_str()).collect();
 
         let mut to_process = Vec::new();
         let mut up_to_date = BTreeMap::new();
-        let mut expected_files = HashSet::new();
-
+        let mut adopted = 0;
         for entry in media_entries {
-            let is_img = is_image_entry(entry);
-            let expected_fp = if is_img {
-                cfg.image_settings_fingerprint()
-            } else {
-                cfg.video_settings_fingerprint()
+            let recorded = existing_manifest.entries.get(&entry.name);
+            let record = match recorded {
+                Some(record) => (record.describes(entry) && copies_exist(record, &files)
+                    && refresh_before.is_none_or(|t| record.updated_at_millis >= t))
+                .then(|| record.clone()),
+                None if refresh_before.is_none() => {
+                    let found = adopt_copies(entry, &files, config);
+                    adopted += usize::from(found.is_some());
+                    found
+                }
+                None => None,
             };
-            let valid_record = existing_manifest.entries.get(&entry.name).filter(|rec| {
-                rec.matches_source(entry, &expected_fp)
-                    && has_required_artifacts(entry, rec, existing_cache_files, &cfg)
-            });
-
-            if let Some(rec) = valid_record {
-                up_to_date.insert(entry.name.clone(), rec.clone());
-                if !rec.cached_file_name.is_empty() {
-                    expected_files.insert(rec.cached_file_name.clone());
+            match record {
+                Some(record) => {
+                    up_to_date.insert(entry.name.clone(), record);
                 }
-                if !rec.poster_file_name.is_empty() {
-                    expected_files.insert(rec.poster_file_name.clone());
-                }
-            } else {
-                to_process.push(entry.clone());
-                if is_img {
-                    expected_files.insert(cfg.cached_image_file_name(&entry.name));
-                } else {
-                    expected_files.insert(cfg.cached_video_poster_file_name(&entry.name));
-                    if cfg.video_algorithm.transcodes_full_video()
-                        && entry.size <= cfg.max_video_source_bytes()
-                    {
-                        expected_files.insert(cfg.cached_video_file_name(&entry.name));
-                    }
-                }
+                None => to_process.push(entry.clone()),
             }
         }
 
         let removed_source_names: Vec<String> = existing_manifest
             .entries
             .keys()
-            .filter(|k| !media_names.contains(k.as_str()))
+            .filter(|name| !media_names.contains(name.as_str()))
             .cloned()
             .collect();
 
-        let mut orphan_cache_files: Vec<String> = existing_cache_files
-            .iter()
-            .filter(|name| {
-                name.as_str() != MEDIA_CACHE_MANIFEST_NAME && !expected_files.contains(*name)
-            })
-            .cloned()
+        // Copies of files that are still there are never deleted here.
+        let prefixes: HashSet<String> =
+            media_names.iter().map(|n| MediaCacheConfig::sanitize_cache_prefix(n)).collect();
+        let has_source = |name: &str| {
+            name.match_indices('.').any(|(dot, _)| prefixes.contains(&name[..dot]))
+        };
+        let mut orphan_cache_files: Vec<String> = files
+            .keys()
+            .filter(|name| **name != MEDIA_CACHE_MANIFEST_NAME && !has_source(name))
+            .map(|name| name.to_string())
             .collect();
         orphan_cache_files.sort();
 
-        FolderCacheDiff {
-            to_process,
-            up_to_date,
-            orphan_cache_files,
-            removed_source_names,
-        }
+        FolderCacheDiff { to_process, up_to_date, adopted, orphan_cache_files, removed_source_names }
     }
 
     pub fn is_likely_read_only_error(msg: &str) -> bool {
@@ -1402,32 +1572,73 @@ impl FolderMediaCacheManager {
     }
 }
 
-fn has_required_artifacts(
+/// The copies a record names are really there.
+fn copies_exist(record: &CachedMediaEntry, files: &HashMap<&str, &FileEntry>) -> bool {
+    let mut names = [&record.cached_file_name, &record.poster_file_name]
+        .into_iter()
+        .filter(|name| !name.is_empty())
+        .peekable();
+    names.peek().is_some() && names.all(|name| files.contains_key(name.as_str()))
+}
+
+/// Every name that a copy of this file can have, whatever the settings.
+fn possible_copy_names(entry: &FileEntry) -> Vec<String> {
+    let prefix = MediaCacheConfig::sanitize_cache_prefix(&entry.name);
+    let endings: &[&str] = if is_image_entry(entry) {
+        &["webp", "jpg", "png"]
+    } else {
+        &["mp4", "poster.webp", "poster.jpg"]
+    };
+    endings.iter().map(|ending| format!("{prefix}.{ending}")).collect()
+}
+
+/// Makes a record for copies that no manifest mentions.
+fn adopt_copies(
     entry: &FileEntry,
-    rec: &CachedMediaEntry,
-    existing_files: &HashSet<String>,
-    cfg: &MediaCacheConfig,
-) -> bool {
-    match rec.media_kind {
-        MediaKind::Image => {
-            !rec.cached_file_name.is_empty() && existing_files.contains(&rec.cached_file_name)
-        }
-        MediaKind::Video => {
-            let expects_video = cfg.video_algorithm.transcodes_full_video()
-                && entry.size <= cfg.max_video_source_bytes();
-            let video_ok = if expects_video {
-                !rec.cached_file_name.is_empty() && existing_files.contains(&rec.cached_file_name)
-            } else {
-                true
-            };
-            let poster_ok = if !rec.poster_file_name.is_empty() {
-                existing_files.contains(&rec.poster_file_name)
-            } else {
-                expects_video
-            };
-            video_ok && poster_ok
-        }
+    files: &HashMap<&str, &FileEntry>,
+    config: &MediaCacheConfig,
+) -> Option<CachedMediaEntry> {
+    let newest = |wanted: &dyn Fn(&str) -> bool| {
+        possible_copy_names(entry)
+            .iter()
+            .filter(|name| wanted(name))
+            .filter_map(|name| files.get(name.as_str()).copied())
+            .filter(|f| f.size > 0 && f.mod_time_millis >= entry.mod_time_millis)
+            .max_by_key(|f| f.mod_time_millis)
+    };
+    let is_image = is_image_entry(entry);
+    let is_poster = |name: &str| !is_image && !name.ends_with(".mp4");
+    let copy = newest(&|name| !is_poster(name));
+    let poster = newest(&is_poster);
+    if is_image && copy.is_none() || !is_image && poster.is_none() {
+        return None;
     }
+    let made = copy.into_iter().chain(poster).map(|f| f.mod_time_millis).max().unwrap_or(0);
+    Some(CachedMediaEntry {
+        source_name: entry.name.clone(),
+        source_size: entry.size,
+        source_mod_time_millis: entry.mod_time_millis,
+        media_kind: if is_image { MediaKind::Image } else { MediaKind::Video },
+        cached_file_name: copy.map(|f| f.name.clone()).unwrap_or_default(),
+        cached_mime_type: copy
+            .map(|f| match f.name.rsplit('.').next() {
+                Some("webp") => "image/webp",
+                Some("jpg") => "image/jpeg",
+                Some("png") => "image/png",
+                _ => "video/mp4",
+            })
+            .unwrap_or_default()
+            .to_string(),
+        cached_size: copy.map_or(0, |f| f.size),
+        poster_file_name: poster.map(|f| f.name.clone()).unwrap_or_default(),
+        poster_size: poster.map_or(0, |f| f.size),
+        settings_fingerprint: if is_image {
+            config.image_settings_fingerprint()
+        } else {
+            config.video_settings_fingerprint()
+        },
+        updated_at_millis: made,
+    })
 }
 
 fn build_status(
@@ -1437,16 +1648,9 @@ fn build_status(
     is_syncing: bool,
     processed_count: usize,
     total_to_process: usize,
-    current_file_name: &str,
-    read_only_skipped: bool,
     last_error: Option<String>,
 ) -> FolderCacheStatus {
-    let total_original: i64 = manifest.entries.values().map(|e| e.source_size).sum();
-    let total_cached: i64 = manifest
-        .entries
-        .values()
-        .map(|e| e.cached_size + e.poster_size)
-        .sum();
+    let records = || manifest.entries.values();
     FolderCacheStatus {
         remote: remote.to_string(),
         folder_path: folder_path.to_string(),
@@ -1454,555 +1658,13 @@ fn build_status(
         processed_count,
         total_to_process,
         cached_item_count: manifest.entries.len(),
-        total_original_bytes: total_original,
-        total_cached_bytes: total_cached,
-        current_file_name: current_file_name.to_string(),
-        read_only_skipped,
+        total_original_bytes: records().map(|e| e.source_size).sum(),
+        total_cached_bytes: records().map(|e| e.cached_size + e.poster_size).sum(),
+        read_only_skipped: false,
         last_error,
     }
 }
 
 pub fn now_millis() -> i64 {
     chrono::Utc::now().timestamp_millis()
-}
-
-#[derive(Debug, Clone)]
-struct ForegroundCacheRequest {
-    remote: String,
-    path: String,
-    entries: Vec<FileEntry>,
-    force_retry_ro: bool,
-}
-
-#[derive(Debug, Clone)]
-struct BgCrawlTask {
-    remote: String,
-    path: String,
-    depth: usize,
-}
-
-struct SchedulerState {
-    config: MediaCacheConfig,
-    fg_pending: Option<ForegroundCacheRequest>,
-    fg_active: Option<(String, String, Arc<AtomicBool>)>,
-    current_open_key: Option<String>,
-    bg_queue: VecDeque<BgCrawlTask>,
-    bg_queued_keys: HashSet<String>,
-    completed_keys: HashSet<String>,
-    bg_preempt: Arc<AtomicBool>,
-    stopped: bool,
-    worker_started: bool,
-    shutdown: bool,
-    completed_folders: usize,
-}
-
-pub type ManifestCallback = Arc<dyn Fn(String, String, MediaCacheManifest) + Send + Sync>;
-pub type FolderStatusCallback = Arc<dyn Fn(String, String, FolderCacheStatus) + Send + Sync>;
-pub type BackgroundStatusCallback = Arc<dyn Fn(BackgroundCacheStatus) + Send + Sync>;
-
-/// Two-tier priority `.img` cache scheduler that stays active while the application is open:
-/// - **High priority:** the currently open folder (`open_folder`), immediately preempting any
-///   background folder sync without losing already-saved `.manifest.json` progress.
-/// - **Low priority:** unfinished visited folders and subdirectories discovered under visited
-///   directories, automatically resuming whenever the open folder is caught up.
-pub struct PriorityMediaCacheScheduler {
-    manager: Arc<FolderMediaCacheManager>,
-    rt: Handle,
-    state: Arc<Mutex<SchedulerState>>,
-    notify: Arc<Notify>,
-    on_manifest: ManifestCallback,
-    on_folder_status: FolderStatusCallback,
-    on_bg_status: BackgroundStatusCallback,
-}
-
-impl PriorityMediaCacheScheduler {
-    pub fn new(
-        manager: Arc<FolderMediaCacheManager>,
-        rt: Handle,
-        initial_config: MediaCacheConfig,
-        on_manifest: ManifestCallback,
-        on_folder_status: FolderStatusCallback,
-        on_bg_status: BackgroundStatusCallback,
-    ) -> Self {
-        Self {
-            manager,
-            rt,
-            state: Arc::new(Mutex::new(SchedulerState {
-                config: initial_config.normalized(),
-                fg_pending: None,
-                fg_active: None,
-                current_open_key: None,
-                bg_queue: VecDeque::new(),
-                bg_queued_keys: HashSet::new(),
-                completed_keys: HashSet::new(),
-                bg_preempt: Arc::new(AtomicBool::new(false)),
-                stopped: false,
-                worker_started: false,
-                shutdown: false,
-                completed_folders: 0,
-            })),
-            notify: Arc::new(Notify::new()),
-            on_manifest,
-            on_folder_status,
-            on_bg_status,
-        }
-    }
-
-    fn key(remote: &str, path: &str) -> String {
-        format!("{}::{}", remote, path.trim().trim_matches('/'))
-    }
-
-    fn emit_idle(&self, completed_folders: usize, queued_folders: usize) {
-        (self.on_bg_status)(BackgroundCacheStatus {
-            is_running: false,
-            active_remote: String::new(),
-            active_path: String::new(),
-            active_file_name: String::new(),
-            queued_folders,
-            completed_folders,
-        });
-    }
-
-    fn ensure_worker_started(&self) {
-        let mut st = self.state.lock().unwrap();
-        if st.worker_started || st.shutdown {
-            return;
-        }
-        st.worker_started = true;
-        drop(st);
-
-        let manager = Arc::clone(&self.manager);
-        let state = Arc::clone(&self.state);
-        let notify = Arc::clone(&self.notify);
-        let on_manifest = Arc::clone(&self.on_manifest);
-        let on_folder_status = Arc::clone(&self.on_folder_status);
-        let on_bg_status = Arc::clone(&self.on_bg_status);
-
-        self.rt.spawn(async move {
-            Self::worker_loop(
-                manager,
-                state,
-                notify,
-                on_manifest,
-                on_folder_status,
-                on_bg_status,
-            )
-            .await;
-        });
-    }
-
-    pub fn update_config(&self, config: MediaCacheConfig) {
-        let cfg = config.normalized();
-        let (should_start, completed, queued) = {
-            let mut st = self.state.lock().unwrap();
-            let prev_fingerprints = (
-                st.config.image_settings_fingerprint(),
-                st.config.video_settings_fingerprint(),
-            );
-            let next_fingerprints = (
-                cfg.image_settings_fingerprint(),
-                cfg.video_settings_fingerprint(),
-            );
-            let places_changed =
-                (st.config.all_remotes, &st.config.locations) != (cfg.all_remotes, &cfg.locations);
-            st.config = cfg.clone();
-
-            if !cfg.enabled {
-                st.stopped = true;
-                st.fg_pending = None;
-                if let Some((_, _, cancel)) = &st.fg_active {
-                    cancel.store(true, Ordering::Relaxed);
-                }
-                st.bg_preempt.store(true, Ordering::Relaxed);
-                st.bg_queue.clear();
-                st.bg_queued_keys.clear();
-                st.completed_keys.clear();
-                (false, st.completed_folders, 0)
-            } else {
-                st.stopped = false;
-                if prev_fingerprints != next_fingerprints {
-                    // Settings changed -> re-evaluate previously completed folders under new compression settings
-                    st.completed_keys.clear();
-                }
-                if places_changed {
-                    // Stop work on folders that are no longer chosen, and look at the others again.
-                    st.completed_keys.clear();
-                    st.fg_pending = st.fg_pending.take().filter(|r| cfg.covers(&r.remote, &r.path));
-                    if let Some((r, p, cancel)) = &st.fg_active {
-                        if !cfg.covers(r, p) {
-                            cancel.store(true, Ordering::Relaxed);
-                        }
-                    }
-                    st.bg_preempt.store(true, Ordering::Relaxed);
-                }
-                if !cfg.background_crawl_enabled {
-                    st.bg_preempt.store(true, Ordering::Relaxed);
-                    st.bg_queue.clear();
-                    st.bg_queued_keys.clear();
-                }
-                (true, st.completed_folders, st.bg_queue.len())
-            }
-        };
-
-        if !should_start {
-            self.emit_idle(completed, queued);
-        } else {
-            self.ensure_worker_started();
-            self.notify.notify_one();
-        }
-    }
-
-    pub fn open_folder(
-        &self,
-        remote: &str,
-        path: &str,
-        entries: &[FileEntry],
-        force_retry_ro: bool,
-    ) {
-        let clean_path = path.trim().trim_matches('/').to_string();
-        if is_inside_media_cache_path(&clean_path) {
-            return;
-        }
-        let open_key = Self::key(remote, &clean_path);
-
-        let should_wake = {
-            let mut st = self.state.lock().unwrap();
-            if !st.config.enabled {
-                return;
-            }
-            st.stopped = false;
-            st.current_open_key = Some(open_key.clone());
-            // Revisit/refresh should re-check this folder even if completed earlier in session.
-            st.completed_keys.remove(&open_key);
-
-            // If another folder was actively syncing in foreground, abort it cleanly and push it
-            // to the front of the background queue so the newly opened folder takes priority first.
-            if let Some((prev_r, prev_p, prev_cancel)) = st.fg_active.clone() {
-                let prev_key = Self::key(&prev_r, &prev_p);
-                if prev_key != open_key {
-                    prev_cancel.store(true, Ordering::Relaxed);
-                    if st.config.background_crawl_enabled && st.bg_queued_keys.insert(prev_key.clone()) {
-                        st.bg_queue.push_front(BgCrawlTask {
-                            remote: prev_r,
-                            path: prev_p,
-                            depth: 0,
-                        });
-                    }
-                } else {
-                    // Same folder updated (e.g. Force Retry / new files uploaded): cancel stale pass cleanly
-                    prev_cancel.store(true, Ordering::Relaxed);
-                }
-            }
-
-            // Preempt any active background crawl folder immediately between files.
-            st.bg_preempt.store(true, Ordering::Relaxed);
-
-            // Queue crawlable child directories for background discovery once foreground completes.
-            if st.config.background_crawl_enabled {
-                Self::enqueue_child_dirs_locked(&mut st, remote, entries, 1);
-            }
-
-            st.fg_pending = st.config.covers(remote, &clean_path).then(|| ForegroundCacheRequest {
-                remote: remote.to_string(),
-                path: clean_path,
-                entries: entries.to_vec(),
-                force_retry_ro,
-            });
-            true
-        };
-
-        if should_wake {
-            self.ensure_worker_started();
-            self.notify.notify_one();
-        }
-    }
-
-    pub fn stop_all(&self) {
-        let completed = {
-            let mut st = self.state.lock().unwrap();
-            st.stopped = true;
-            st.fg_pending = None;
-            if let Some((_, _, cancel)) = &st.fg_active {
-                cancel.store(true, Ordering::Relaxed);
-            }
-            st.bg_preempt.store(true, Ordering::Relaxed);
-            st.bg_queue.clear();
-            st.bg_queued_keys.clear();
-            st.completed_folders
-        };
-        self.emit_idle(completed, 0);
-        self.notify.notify_one();
-    }
-
-    pub fn clear_folder_state(&self, remote: &str, path: &str) {
-        let target_key = Self::key(remote, path);
-        let mut st = self.state.lock().unwrap();
-        if st
-            .fg_pending
-            .as_ref()
-            .is_some_and(|r| Self::key(&r.remote, &r.path) == target_key)
-        {
-            st.fg_pending = None;
-        }
-        if let Some((r, p, cancel)) = &st.fg_active {
-            if Self::key(r, p) == target_key {
-                cancel.store(true, Ordering::Relaxed);
-            }
-        }
-        st.bg_queue.retain(|t| Self::key(&t.remote, &t.path) != target_key);
-        st.bg_queued_keys.remove(&target_key);
-        st.completed_keys.remove(&target_key);
-    }
-
-    fn enqueue_child_dirs_locked(
-        st: &mut SchedulerState,
-        remote: &str,
-        entries: &[FileEntry],
-        depth: usize,
-    ) {
-        let mut dirs: Vec<&FileEntry> = entries
-            .iter()
-            .filter(|e| should_background_crawl_dir(e, depth))
-            .collect();
-        dirs.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
-
-        for dir in dirs {
-            if !st.config.covers(remote, &dir.path) {
-                continue;
-            }
-            let k = Self::key(remote, &dir.path);
-            if st.current_open_key.as_deref() == Some(k.as_str()) {
-                continue;
-            }
-            if st.completed_keys.contains(&k) || !st.bg_queued_keys.insert(k) {
-                continue;
-            }
-            st.bg_queue.push_back(BgCrawlTask {
-                remote: remote.to_string(),
-                path: dir.path.clone(),
-                depth,
-            });
-        }
-    }
-
-    async fn worker_loop(
-        manager: Arc<FolderMediaCacheManager>,
-        state: Arc<Mutex<SchedulerState>>,
-        notify: Arc<Notify>,
-        on_manifest: ManifestCallback,
-        on_folder_status: FolderStatusCallback,
-        on_bg_status: BackgroundStatusCallback,
-    ) {
-        loop {
-            let next_action = {
-                let notified = notify.notified();
-                let mut st = state.lock().unwrap();
-                if st.shutdown {
-                    return;
-                }
-                if !st.config.enabled || st.stopped {
-                    Err(notified)
-                } else if let Some(fg) = st.fg_pending.take() {
-                    let cancel = Arc::new(AtomicBool::new(false));
-                    st.fg_active = Some((fg.remote.clone(), fg.path.clone(), Arc::clone(&cancel)));
-                    Ok(LoopWork::Foreground(fg, cancel, st.config.clone()))
-                } else if st.config.background_crawl_enabled {
-                    let mut chosen: Option<BgCrawlTask> = None;
-                    while let Some(cand) = st.bg_queue.pop_front() {
-                        let k = Self::key(&cand.remote, &cand.path);
-                        st.bg_queued_keys.remove(&k);
-                        if st.completed_keys.contains(&k)
-                            || !st.config.covers(&cand.remote, &cand.path)
-                            || manager.is_remote_read_only(&cand.remote)
-                        {
-                            continue;
-                        }
-                        chosen = Some(cand);
-                        break;
-                    }
-                    if let Some(bg) = chosen {
-                        st.bg_preempt.store(false, Ordering::Relaxed);
-                        Ok(LoopWork::Background(
-                            bg,
-                            Arc::clone(&st.bg_preempt),
-                            st.config.clone(),
-                            st.bg_queue.len(),
-                            st.completed_folders,
-                        ))
-                    } else {
-                        Err(notified)
-                    }
-                } else {
-                    Err(notified)
-                }
-            };
-
-            match next_action {
-                Err(notified) => {
-                    let (completed, queued) = {
-                        let st = state.lock().unwrap();
-                        (st.completed_folders, st.bg_queue.len())
-                    };
-                    (on_bg_status)(BackgroundCacheStatus {
-                        is_running: false,
-                        active_remote: String::new(),
-                        active_path: String::new(),
-                        active_file_name: String::new(),
-                        queued_folders: queued,
-                        completed_folders: completed,
-                    });
-                    notified.await;
-                }
-                Ok(LoopWork::Foreground(fg, cancel, cfg)) => {
-                    let fg_r = fg.remote.clone();
-                    let fg_p = fg.path.clone();
-                    let fg_key = Self::key(&fg_r, &fg_p);
-
-                    let m_cb = Arc::clone(&on_manifest);
-                    let r_m = fg_r.clone();
-                    let p_m = fg_p.clone();
-                    let s_cb = Arc::clone(&on_folder_status);
-                    let r_s = fg_r.clone();
-                    let p_s = fg_p.clone();
-
-                    let status = manager
-                        .sync_folder(
-                            &fg_r,
-                            &fg_p,
-                            &fg.entries,
-                            &cfg,
-                            fg.force_retry_ro,
-                            Arc::clone(&cancel),
-                            move |manifest| (m_cb)(r_m.clone(), p_m.clone(), manifest),
-                            move |folder_status| (s_cb)(r_s.clone(), p_s.clone(), folder_status),
-                        )
-                        .await;
-
-                    let was_canceled = cancel.load(Ordering::Relaxed);
-                    let mut st = state.lock().unwrap();
-                    if st
-                        .fg_active
-                        .as_ref()
-                        .is_some_and(|(_, _, c)| Arc::ptr_eq(c, &cancel))
-                    {
-                        st.fg_active = None;
-                    }
-                    if !was_canceled && !status.read_only_skipped && !st.stopped {
-                        st.completed_keys.insert(fg_key);
-                    }
-                }
-                Ok(LoopWork::Background(bg, preempt, cfg, queued_remaining, completed_so_far)) => {
-                    let bg_r = bg.remote.clone();
-                    let bg_p = bg.path.clone();
-                    let bg_key = Self::key(&bg_r, &bg_p);
-                    if manager.is_local_storage(&bg_r).await {
-                        continue;
-                    }
-
-                    (on_bg_status)(BackgroundCacheStatus {
-                        is_running: true,
-                        active_remote: bg_r.clone(),
-                        active_path: bg_p.clone(),
-                        active_file_name: String::new(),
-                        queued_folders: queued_remaining,
-                        completed_folders: completed_so_far,
-                    });
-
-                    let entries_res = manager.backend().list(&bg_r, &bg_p).await;
-                    if preempt.load(Ordering::Relaxed) {
-                        let mut st = state.lock().unwrap();
-                        if st.config.enabled && st.config.background_crawl_enabled && !st.stopped {
-                            if st.bg_queued_keys.insert(bg_key) {
-                                st.bg_queue.push_front(bg);
-                            }
-                        }
-                        continue;
-                    }
-
-                    let Ok(entries) = entries_res else {
-                        continue;
-                    };
-
-                    let updated_queue_len = {
-                        let mut st = state.lock().unwrap();
-                        if st.config.background_crawl_enabled && !st.stopped {
-                            Self::enqueue_child_dirs_locked(&mut st, &bg_r, &entries, bg.depth + 1);
-                        }
-                        st.bg_queue.len()
-                    };
-
-                    let m_cb = Arc::clone(&on_manifest);
-                    let r_m = bg_r.clone();
-                    let p_m = bg_p.clone();
-                    let s_cb = Arc::clone(&on_folder_status);
-                    let r_s = bg_r.clone();
-                    let p_s = bg_p.clone();
-                    let b_cb = Arc::clone(&on_bg_status);
-                    let bg_r_prog = bg_r.clone();
-                    let bg_p_prog = bg_p.clone();
-                    let state_for_prog = Arc::clone(&state);
-
-                    let status = manager
-                        .sync_folder(
-                            &bg_r,
-                            &bg_p,
-                            &entries,
-                            &cfg,
-                            false,
-                            Arc::clone(&preempt),
-                            move |manifest| (m_cb)(r_m.clone(), p_m.clone(), manifest),
-                            move |folder_status| {
-                                (s_cb)(r_s.clone(), p_s.clone(), folder_status.clone());
-                                let (q_len, done_cnt) = state_for_prog
-                                    .lock()
-                                    .map(|s| (s.bg_queue.len(), s.completed_folders))
-                                    .unwrap_or((updated_queue_len, completed_so_far));
-                                (b_cb)(BackgroundCacheStatus {
-                                    is_running: folder_status.is_syncing,
-                                    active_remote: bg_r_prog.clone(),
-                                    active_path: bg_p_prog.clone(),
-                                    active_file_name: folder_status.current_file_name,
-                                    queued_folders: q_len,
-                                    completed_folders: done_cnt,
-                                });
-                            },
-                        )
-                        .await;
-
-                    let was_preempted = preempt.load(Ordering::Relaxed);
-                    let mut st = state.lock().unwrap();
-                    if was_preempted {
-                        // Interrupted because user opened a directory: re-queue at front so it resumes right after!
-                        if st.config.enabled && st.config.background_crawl_enabled && !st.stopped {
-                            if st.bg_queued_keys.insert(bg_key) {
-                                st.bg_queue.push_front(bg);
-                            }
-                        }
-                    } else if !status.read_only_skipped && !st.stopped {
-                        st.completed_keys.insert(bg_key);
-                        st.completed_folders += 1;
-                    }
-                }
-            }
-        }
-    }
-}
-
-enum LoopWork {
-    Foreground(ForegroundCacheRequest, Arc<AtomicBool>, MediaCacheConfig),
-    Background(BgCrawlTask, Arc<AtomicBool>, MediaCacheConfig, usize, usize),
-}
-
-impl Drop for PriorityMediaCacheScheduler {
-    fn drop(&mut self) {
-        if let Ok(mut st) = self.state.lock() {
-            st.shutdown = true;
-            st.fg_pending = None;
-            if let Some((_, _, cancel)) = &st.fg_active {
-                cancel.store(true, Ordering::Relaxed);
-            }
-            st.bg_preempt.store(true, Ordering::Relaxed);
-        }
-        self.notify.notify_one();
-    }
 }

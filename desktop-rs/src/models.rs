@@ -200,6 +200,16 @@ fn default_filename_enc() -> String {
     "standard".to_string()
 }
 
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct StreamStatus {
+    /// False once the stream was stopped.
+    pub known: bool,
+    pub active_requests: usize,
+    /// No player seems to use the stream any more.
+    pub ended: bool,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct StreamRegistration {
     #[serde(default)]
@@ -576,6 +586,13 @@ pub struct MediaCacheConfig {
     pub all_remotes: bool,
     #[serde(default)]
     pub locations: Vec<CacheLocation>,
+    /// How many pictures and videos are converted at the same time.
+    #[serde(default = "default_parallel_jobs")]
+    pub parallel_jobs: usize,
+}
+
+fn default_parallel_jobs() -> usize {
+    MediaCacheConfig::DEFAULT_PARALLEL_JOBS
 }
 
 impl Default for MediaCacheConfig {
@@ -594,6 +611,7 @@ impl Default for MediaCacheConfig {
             background_crawl_enabled: true,
             all_remotes: true,
             locations: Vec::new(),
+            parallel_jobs: Self::DEFAULT_PARALLEL_JOBS,
         }
     }
 }
@@ -606,6 +624,8 @@ impl MediaCacheConfig {
     pub const DEFAULT_VIDEO_QUALITY: u8 = 50;
     pub const DEFAULT_VIDEO_MAX_WIDTH: u32 = 720;
     pub const DEFAULT_MAX_VIDEO_SOURCE_MB: u32 = 100;
+    pub const DEFAULT_PARALLEL_JOBS: usize = 3;
+    pub const MAX_PARALLEL_JOBS: usize = 8;
 
     pub fn normalized(&self) -> Self {
         Self {
@@ -635,6 +655,7 @@ impl MediaCacheConfig {
                 }
                 kept
             },
+            parallel_jobs: self.parallel_jobs.clamp(1, Self::MAX_PARALLEL_JOBS),
         }
     }
 
@@ -766,14 +787,9 @@ impl Default for MediaKind {
 }
 
 impl CachedMediaEntry {
-    pub fn matches_source(&self, entry: &FileEntry, expected_fingerprint: &str) -> bool {
-        if self.source_name != entry.name {
-            return false;
-        }
-        if self.source_size != entry.size {
-            return false;
-        }
-        if self.settings_fingerprint != expected_fingerprint {
+    /// The copy was made from this file as it is now, with whatever settings.
+    pub fn describes(&self, entry: &FileEntry) -> bool {
+        if self.source_name != entry.name || self.source_size != entry.size {
             return false;
         }
         (self.source_mod_time_millis - entry.mod_time_millis).abs()
@@ -798,7 +814,6 @@ pub struct FolderCacheStatus {
     pub cached_item_count: usize,
     pub total_original_bytes: i64,
     pub total_cached_bytes: i64,
-    pub current_file_name: String,
     pub read_only_skipped: bool,
     pub last_error: Option<String>,
 }
@@ -809,14 +824,57 @@ impl FolderCacheStatus {
     }
 }
 
+/// Why the media cache is waiting. The first one that applies is shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum CachePause {
+    /// Files or folders are being moved, renamed or deleted.
+    FileOperation,
+    Transfer,
+    Playback,
+}
+
+impl CachePause {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::FileOperation => "Waiting until your files are moved",
+            Self::Transfer => "Waiting for transfers",
+            Self::Playback => "Waiting while a video plays",
+        }
+    }
+}
+
+/// Progress of the media cache over all folders.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BackgroundCacheStatus {
     pub is_running: bool,
-    pub active_remote: String,
-    pub active_path: String,
-    pub active_file_name: String,
-    pub queued_folders: usize,
-    pub completed_folders: usize,
+    pub paused: Option<CachePause>,
+    pub processed_files: usize,
+    pub total_files: usize,
+    /// Folders are still being looked through, so the total may grow.
+    pub is_scanning: bool,
+}
+
+impl BackgroundCacheStatus {
+    /// `None` as long as the number of files is not known.
+    pub fn fraction(&self) -> Option<f32> {
+        (self.total_files > 0).then(|| self.processed_files as f32 / self.total_files as f32)
+    }
+
+    pub fn is_visible(&self) -> bool {
+        self.is_running && self.total_files > 0
+    }
+
+    pub fn summary(&self) -> String {
+        if self.total_files == 0 {
+            return "Looking for pictures and videos".to_string();
+        }
+        let unit = if self.total_files == 1 { "file" } else { "files" };
+        format!(
+            "{} of {} {unit}",
+            crate::helpers::group_digits(self.processed_files),
+            crate::helpers::group_digits(self.total_files)
+        )
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

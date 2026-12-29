@@ -19,6 +19,7 @@ import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material.icons.outlined.Inventory2
 import androidx.compose.material.icons.outlined.Pause
+import androidx.compose.material.icons.outlined.PauseCircle
 import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Schedule
@@ -441,7 +442,7 @@ private fun MediaCacheDetail(
         onDismiss = onDismiss,
         footer = {
             DetailFooter({ GhostButton("Settings", onOpenSettings, quietAtStart) }) {
-                if (folder?.isSyncing == true || background.isRunning) {
+                if (background.isRunning) {
                     TonalButton("Stop", onStop, icon = Icons.Outlined.Stop)
                 } else {
                     PrimaryButton("Sync now", onSyncNow, icon = Icons.Outlined.Refresh)
@@ -450,8 +451,31 @@ private fun MediaCacheDetail(
         }
     ) {
         Column {
+            SectionHeader("All folders", contentPadding = header) {
+                if (background.paused != null) {
+                    StatusBadge("Paused", Tone.WARN, icon = Icons.Outlined.PauseCircle)
+                } else {
+                    RunBadge(background.isRunning, "Idle")
+                }
+            }
+            if (background.isRunning) {
+                ProgressRow(
+                    progress = background.fraction,
+                    label = when {
+                        background.paused != null -> ""
+                        background.isScanning -> "Looking for more"
+                        else -> "Making previews"
+                    },
+                    value = if (background.totalFiles > 0) background.summary else "",
+                    modifier = Modifier.padding(top = 8.dp)
+                )
+                background.paused?.let { DialogText(it.label, Modifier.padding(top = 4.dp)) }
+            } else {
+                DialogText(if (background.processedFiles > 0) "Done: ${background.summary}." else "Everything is up to date.")
+            }
+            Spacer(Modifier.padding(top = 24.dp))
             SectionHeader("This folder", contentPadding = header) {
-                if (folder != null) RunBadge(folder.isSyncing, "Up to date")
+                if (folder != null && background.paused == null) RunBadge(folder.isSyncing, "Up to date")
             }
             Text(
                 "${state.currentRemote}:/${state.currentPath}",
@@ -465,18 +489,6 @@ private fun MediaCacheDetail(
                     Modifier.padding(top = 4.dp)
                 )
             } else {
-                if (folder.isSyncing) {
-                    ProgressRow(
-                        progress = if (folder.totalToProcess > 0) {
-                            folder.processedCount.toFloat() / folder.totalToProcess.toFloat()
-                        } else {
-                            null
-                        },
-                        label = folder.currentFileName,
-                        value = "${folder.processedCount} of ${folder.totalToProcess}",
-                        modifier = Modifier.padding(top = 12.dp)
-                    )
-                }
                 Spacer(Modifier.padding(top = 12.dp))
                 Metrics(
                     listOf(
@@ -488,35 +500,6 @@ private fun MediaCacheDetail(
                 )
                 folder.lastError?.takeIf { it.isNotBlank() }?.let { ErrorText(it, Modifier.padding(top = 12.dp)) }
             }
-
-            Spacer(Modifier.padding(top = 24.dp))
-            SectionHeader("Other folders, in the background", contentPadding = header) {
-                RunBadge(background.isRunning, "Idle")
-            }
-            if (background.isRunning) {
-                Text(
-                    "${background.activeRemote}:/${background.activePath}",
-                    style = MaterialTheme.typography.bodyMedium,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis
-                )
-                if (background.activeFileName.isNotBlank()) {
-                    Text(
-                        background.activeFileName,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-            }
-            Spacer(Modifier.padding(top = 8.dp))
-            Metrics(
-                listOf(
-                    "Folders waiting" to "${background.queuedFolders}",
-                    "Done this session" to "${background.completedFolders}"
-                )
-            )
         }
     }
 }
