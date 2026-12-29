@@ -94,11 +94,14 @@ fun ProgressDetailDialog(
                     },
                     title = {
                         Text(
-                            when (target) {
+                            text = when (target) {
                                 is ProgressDetailTarget.Batch -> "Batch Progress"
                                 is ProgressDetailTarget.Job -> "Transfer Progress"
                                 is ProgressDetailTarget.MediaCache -> "Media Cache Progress"
-                            }
+                            },
+                            style = MaterialTheme.typography.titleMedium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
                 )

@@ -226,6 +226,12 @@ class TransferAndStreamService : Service() {
         nm.createNotificationChannel(channel)
     }
 
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        val app = application as? MobileRcloneApp
+        app?.markTaskRemovedAndResetUi()
+        super.onTaskRemoved(rootIntent)
+    }
+
     override fun onDestroy() {
         scope.cancel()
         super.onDestroy()

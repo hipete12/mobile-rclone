@@ -488,6 +488,7 @@ class ImageThumbnailCache(
                     val source = ImageDecoder.createSource(file)
                     ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
                         decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+                        decoder.memorySizePolicy = ImageDecoder.MEMORY_POLICY_LOW_RAM
                         val srcW = info.size.width
                         val srcH = info.size.height
                         val longest = max(srcW, srcH)

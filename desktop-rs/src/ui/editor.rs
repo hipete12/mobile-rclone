@@ -26,14 +26,22 @@ pub fn render_text_editor(ctx: &egui::Context, state: &mut DesktopAppState) {
                     state.close_editor();
                 }
                 ui.separator();
-                ui.label(RichText::new(&doc_snap.file_name).strong());
+                ui.label(
+                    RichText::new(&doc_snap.file_name)
+                        .size(crate::theme::FONT_HEADER)
+                        .strong(),
+                );
                 ui.label(
                     RichText::new(format!("{}:/{}", doc_snap.remote, doc_snap.path))
-                        .small()
+                        .size(crate::theme::FONT_HEADER_SUB)
                         .color(palette.text_muted),
                 );
                 if doc_snap.is_dirty() {
-                    ui.label(RichText::new("• Modified").small().color(palette.accent_amber));
+                    ui.label(
+                        RichText::new("• Modified")
+                            .size(crate::theme::FONT_HEADER_SUB)
+                            .color(palette.accent_amber),
+                    );
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui

@@ -121,6 +121,10 @@ fun ImageViewerScreen(
         }
     }
 
+    val pathToIndex = remember(entries) {
+        entries.withIndex().associate { (i, e) -> e.path to i }
+    }
+
     // Sequential thumbnail strip loader: uses `.img` if already cached, otherwise loads
     // one thumbnail at a time sequentially (prioritizing active & scrolled window) and caches
     // into `.img` at the same time when `.img` caching is enabled.
@@ -151,10 +155,7 @@ fun ImageViewerScreen(
             val memHit = thumbnailCache.peekMemory(viewer.remote, item, 180, cachedThumbPath)
             if (memHit != null) {
                 stripThumbnails[item.path] = memHit
-                continue
-            }
-
-            if (cachedThumbPath != null) {
+            } else if (cachedThumbPath != null) {
                 val bmp = thumbnailCache.loadThumbnail(viewer.remote, item, 180, cachedThumbPath)
                 if (bmp != null) stripThumbnails[item.path] = bmp
             } else if (controller.state.value.mediaCacheConfig.enabled) {
@@ -179,10 +180,22 @@ fun ImageViewerScreen(
                 val bmp = thumbnailCache.loadThumbnail(viewer.remote, item, 180, null)
                 if (bmp != null) stripThumbnails[item.path] = bmp
             }
+
+            // Keep strip thumbnail map bounded to a sliding window around focusIdx
+            if (stripThumbnails.size > 64) {
+                val toEvict = stripThumbnails.keys.filter { p ->
+                    val idx = pathToIndex[p] ?: -1
+                    idx < 0 || abs(idx - focusIdx) > 30
+                }
+                toEvict.forEach { p ->
+                    stripThumbnails.remove(p)
+                    loaded.remove(p)
+                }
+            }
         }
     }
 
-    // Load active full-res image (+ gentle prefetch of +/- 1 adjacent images).
+    // Load active full-res image (+ gentle prefetch of +/- 1 adjacent images) and evict distant pages.
     val currentCachedRec = state.currentFolderCacheManifest.entries[currentEntry.name]
     val useCurrentCached = viewer.preferCached &&
         currentEntry.path !in viewer.forceOriginalPaths &&
@@ -205,6 +218,13 @@ fun ImageViewerScreen(
         currentCachedMediaPath,
         state.mediaCacheConfig.enabled
     ) {
+        val staleKeys = fullBitmaps.keys.filter { key ->
+            val entryPath = key.substringBefore("::")
+            val idx = pathToIndex[entryPath] ?: -1
+            idx < 0 || abs(idx - currentIdx) > 2
+        }
+        staleKeys.forEach { fullBitmaps.remove(it) }
+
         val candidateIndices = listOf(currentIdx, currentIdx + 1, currentIdx - 1)
             .filter { it in entries.indices }
             .distinct()

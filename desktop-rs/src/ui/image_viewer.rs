@@ -321,9 +321,9 @@ pub fn render_image_viewer(
                                                         rect,
                                                         CornerRadius::same(6),
                                                         if selected {
-                                                            Stroke::new(2.5, palette.accent_primary)
+                                                            Stroke::new(2.5_f32, palette.accent_primary)
                                                         } else {
-                                                            Stroke::new(1.0, Color32::from_rgb(60, 74, 96))
+                                                            Stroke::new(1.0_f32, Color32::from_rgb(60, 74, 96))
                                                         },
                                                         egui::StrokeKind::Inside,
                                                     );

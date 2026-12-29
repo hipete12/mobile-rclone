@@ -13,6 +13,15 @@ pub const ACCENT_DANGER: Color32 = Color32::from_rgb(239, 68, 68);
 pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(235, 242, 252);
 pub const TEXT_MUTED: Color32 = Color32::from_rgb(148, 163, 184);
 
+// Shared typography scale keeping all desktop tabs consistent
+pub const FONT_HEADER: f32 = 16.0;
+pub const FONT_HEADER_SUB: f32 = 11.5;
+pub const FONT_SECTION: f32 = 12.0;
+pub const FONT_ROW_TITLE: f32 = 14.0;
+pub const FONT_ROW_META: f32 = 11.5;
+pub const FONT_BADGE: f32 = 10.5;
+pub const FONT_SMALL: f32 = 11.5;
+
 #[derive(Debug, Clone, Copy)]
 pub struct ThemePalette {
     pub is_dark: bool,
@@ -121,14 +130,14 @@ pub fn apply_theme(ctx: &egui::Context, mode: ThemeMode) {
     visuals.code_bg_color = p.bg_surface_alt;
 
     visuals.widgets.noninteractive.bg_fill = p.bg_surface;
-    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, p.border_subtle);
-    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, p.text_primary);
+    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, p.border_subtle);
+    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, p.text_primary);
     visuals.widgets.noninteractive.corner_radius = CornerRadius::same(8);
 
     visuals.widgets.inactive.bg_fill = p.bg_surface_alt;
     visuals.widgets.inactive.weak_bg_fill = p.bg_surface_alt;
-    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, p.border_subtle);
-    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, p.text_primary);
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, p.border_subtle);
+    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, p.text_primary);
     visuals.widgets.inactive.corner_radius = CornerRadius::same(8);
 
     visuals.widgets.hovered.bg_fill = if p.is_dark {
@@ -137,14 +146,14 @@ pub fn apply_theme(ctx: &egui::Context, mode: ThemeMode) {
         Color32::from_rgb(218, 228, 242)
     };
     visuals.widgets.hovered.weak_bg_fill = visuals.widgets.hovered.bg_fill;
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, p.accent_primary);
-    visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, p.text_primary);
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, p.accent_primary);
+    visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, p.text_primary);
     visuals.widgets.hovered.corner_radius = CornerRadius::same(8);
 
     visuals.widgets.active.bg_fill = p.selection_bg;
     visuals.widgets.active.weak_bg_fill = p.selection_bg;
-    visuals.widgets.active.bg_stroke = Stroke::new(1.0, p.accent_primary);
-    visuals.widgets.active.fg_stroke = Stroke::new(1.0, p.text_primary);
+    visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, p.accent_primary);
+    visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, p.text_primary);
     visuals.widgets.active.corner_radius = CornerRadius::same(8);
 
     visuals.selection.bg_fill = if p.is_dark {
@@ -152,11 +161,27 @@ pub fn apply_theme(ctx: &egui::Context, mode: ThemeMode) {
     } else {
         Color32::from_rgb(186, 224, 253)
     };
-    visuals.selection.stroke = Stroke::new(1.0, p.accent_primary);
-    visuals.window_stroke = Stroke::new(1.0, p.border_subtle);
+    visuals.selection.stroke = Stroke::new(1.0_f32, p.accent_primary);
+    visuals.window_stroke = Stroke::new(1.0_f32, p.border_subtle);
     visuals.window_corner_radius = CornerRadius::same(12);
 
     style.visuals = visuals;
+    style.text_styles.insert(
+        egui::TextStyle::Heading,
+        egui::FontId::proportional(FONT_HEADER),
+    );
+    style.text_styles.insert(
+        egui::TextStyle::Body,
+        egui::FontId::proportional(13.5),
+    );
+    style.text_styles.insert(
+        egui::TextStyle::Button,
+        egui::FontId::proportional(13.0),
+    );
+    style.text_styles.insert(
+        egui::TextStyle::Small,
+        egui::FontId::proportional(FONT_SMALL),
+    );
     style.spacing.item_spacing = egui::vec2(8.0, 6.0);
     style.spacing.button_padding = egui::vec2(10.0, 5.0);
     ctx.set_style(style);

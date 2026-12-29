@@ -48,6 +48,13 @@ class MobileRcloneApp : Application() {
         )
     }
     private val initMutex = Mutex()
+    private val sessionLock = Any()
+
+    @Volatile
+    private var sessionController: com.mobilerclone.ui.MainController? = null
+
+    @Volatile
+    private var taskWasRemoved: Boolean = false
 
     @Volatile
     var isEngineReady: Boolean = false
@@ -56,6 +63,47 @@ class MobileRcloneApp : Application() {
     @Volatile
     var securitySummary: SecuritySummary = SecuritySummary()
         private set
+
+    fun acquireSessionController(
+        forceFreshStart: Boolean,
+        restoreState: com.mobilerclone.ui.SessionNavSnapshot?,
+        factory: () -> com.mobilerclone.ui.MainController
+    ): Pair<com.mobilerclone.ui.MainController, Boolean> {
+        synchronized(sessionLock) {
+            val existing = sessionController
+            if (existing != null && !forceFreshStart) {
+                return existing to false
+            }
+            existing?.dispose()
+            val fresh = factory()
+            sessionController = fresh
+            fresh.start(if (forceFreshStart) null else restoreState)
+            return fresh to true
+        }
+    }
+
+    fun markTaskRemovedAndResetUi() {
+        synchronized(sessionLock) {
+            taskWasRemoved = true
+            sessionController?.dispose()
+            sessionController = null
+        }
+    }
+
+    fun consumeTaskRemoved(): Boolean {
+        synchronized(sessionLock) {
+            val removed = taskWasRemoved
+            taskWasRemoved = false
+            return removed
+        }
+    }
+
+    fun resetUiSession() {
+        synchronized(sessionLock) {
+            sessionController?.dispose()
+            sessionController = null
+        }
+    }
 
     override fun onCreate() {
         super.onCreate()

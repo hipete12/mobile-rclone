@@ -5,7 +5,7 @@ use crate::models::{
     VideoCompressionAlgorithm,
 };
 use crate::state::DesktopAppState;
-use crate::theme::{ACCENT_AMBER, ACCENT_DANGER, ACCENT_PRIMARY, ACCENT_TEAL, BG_CARD, TEXT_MUTED};
+use crate::theme::{ACCENT_AMBER, ACCENT_DANGER, ACCENT_PRIMARY, ACCENT_TEAL, TEXT_MUTED};
 use egui::{Align, Color32, CornerRadius, Layout, RichText, Sense, Vec2};
 
 #[derive(Debug, Default)]

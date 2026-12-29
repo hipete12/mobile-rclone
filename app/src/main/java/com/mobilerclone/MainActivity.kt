@@ -14,24 +14,37 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.browser.customtabs.CustomTabsIntent
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Cloud
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.SwapHoriz
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.NavigationBar
-import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.ScaffoldDefaults
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -44,8 +57,13 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.core.content.FileProvider
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -64,6 +82,8 @@ import com.mobilerclone.ui.ImageViewerScreen
 import com.mobilerclone.ui.MainController
 import com.mobilerclone.ui.ProgressDetailDialog
 import com.mobilerclone.ui.RemotesScreen
+import com.mobilerclone.ui.SessionNavSnapshot
+import com.mobilerclone.ui.SortOrder
 import com.mobilerclone.ui.TextEditorScreen
 import com.mobilerclone.ui.TransfersScreen
 import com.mobilerclone.ui.UiEvent
@@ -91,7 +111,7 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
 
         val app = application as MobileRcloneApp
-        val prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+        val prefs = app.getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
         val savedGridConfig = GridViewConfig(
             columns = prefs.getInt(KEY_GRID_COLUMNS, GridViewConfig.DEFAULT_COLUMNS),
             spacingDp = prefs.getInt(KEY_GRID_SPACING_DP, GridViewConfig.DEFAULT_SPACING_DP),
@@ -107,35 +127,61 @@ class MainActivity : ComponentActivity() {
             ?.let { raw -> runCatching { AppThemeMode.valueOf(raw) }.getOrNull() }
             ?: AppThemeMode.SYSTEM
 
-        controller = MainController(
-            backend = app.backend,
-            initializer = { app.ensureEngineInitialized() },
-            initialGridConfig = savedGridConfig,
-            onGridConfigChanged = { cfg ->
-                prefs.edit()
-                    .putInt(KEY_GRID_COLUMNS, cfg.columns)
-                    .putInt(KEY_GRID_SPACING_DP, cfg.spacingDp)
-                    .putBoolean(KEY_GRID_SHOW_LABELS, cfg.showLabels)
-                    .apply()
-            },
-            mediaCacheManager = app.mediaCacheManager,
-            initialMediaCacheConfig = savedMediaCacheConfig,
-            onMediaCacheConfigChanged = { cfg ->
-                prefs.edit()
-                    .putString(KEY_MEDIA_CACHE_CONFIG_JSON, prefsJson.encodeToString(cfg))
-                    .apply()
-            },
-            uploadQueueManager = app.uploadQueueManager,
-            initialUseBuiltinImageViewer = savedUseBuiltinImageViewer,
-            onUseBuiltinImageViewerChanged = { enabled ->
-                prefs.edit().putBoolean(KEY_USE_BUILTIN_IMAGE_VIEWER, enabled).apply()
-            },
-            initialThemeMode = savedThemeMode,
-            onThemeModeChanged = { mode ->
-                prefs.edit().putString(KEY_THEME_MODE, mode.name).apply()
-            }
-        )
-        controller.start()
+        val wasTaskRemoved = app.consumeTaskRemoved()
+        val restoreSnapshot = if (!wasTaskRemoved && savedInstanceState != null) {
+            SessionNavSnapshot(
+                activeTab = savedInstanceState.getString(STATE_ACTIVE_TAB)
+                    ?.let { runCatching { AppTab.valueOf(it) }.getOrNull() }
+                    ?: AppTab.EXPLORER,
+                currentRemote = savedInstanceState.getString(STATE_CURRENT_REMOTE) ?: "local",
+                currentPath = savedInstanceState.getString(STATE_CURRENT_PATH) ?: "",
+                viewMode = savedInstanceState.getString(STATE_VIEW_MODE)
+                    ?.let { runCatching { ExplorerViewMode.valueOf(it) }.getOrNull() }
+                    ?: ExplorerViewMode.LIST,
+                isGridFullScreen = savedInstanceState.getBoolean(STATE_GRID_FULLSCREEN, false),
+                sortOrder = savedInstanceState.getString(STATE_SORT_ORDER)
+                    ?.let { runCatching { SortOrder.valueOf(it) }.getOrNull() }
+                    ?: SortOrder.NAME_ASC,
+                searchQuery = savedInstanceState.getString(STATE_SEARCH_QUERY) ?: ""
+            )
+        } else {
+            null
+        }
+
+        val (sessionController, _) = app.acquireSessionController(
+            forceFreshStart = wasTaskRemoved,
+            restoreState = restoreSnapshot
+        ) {
+            MainController(
+                backend = app.backend,
+                initializer = { app.ensureEngineInitialized() },
+                initialGridConfig = savedGridConfig,
+                onGridConfigChanged = { cfg ->
+                    prefs.edit()
+                        .putInt(KEY_GRID_COLUMNS, cfg.columns)
+                        .putInt(KEY_GRID_SPACING_DP, cfg.spacingDp)
+                        .putBoolean(KEY_GRID_SHOW_LABELS, cfg.showLabels)
+                        .apply()
+                },
+                mediaCacheManager = app.mediaCacheManager,
+                initialMediaCacheConfig = savedMediaCacheConfig,
+                onMediaCacheConfigChanged = { cfg ->
+                    prefs.edit()
+                        .putString(KEY_MEDIA_CACHE_CONFIG_JSON, prefsJson.encodeToString(cfg))
+                        .apply()
+                },
+                uploadQueueManager = app.uploadQueueManager,
+                initialUseBuiltinImageViewer = savedUseBuiltinImageViewer,
+                onUseBuiltinImageViewerChanged = { enabled ->
+                    prefs.edit().putBoolean(KEY_USE_BUILTIN_IMAGE_VIEWER, enabled).apply()
+                },
+                initialThemeMode = savedThemeMode,
+                onThemeModeChanged = { mode ->
+                    prefs.edit().putString(KEY_THEME_MODE, mode.name).apply()
+                }
+            )
+        }
+        controller = sessionController
 
         setContent {
             val state by controller.state.collectAsState()
@@ -198,6 +244,25 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        if (::controller.isInitialized && !controller.state.value.isInitializing) {
+            val snap = controller.captureNavSnapshot()
+            outState.putString(STATE_ACTIVE_TAB, snap.activeTab.name)
+            outState.putString(STATE_CURRENT_REMOTE, snap.currentRemote)
+            outState.putString(STATE_CURRENT_PATH, snap.currentPath)
+            outState.putString(STATE_VIEW_MODE, snap.viewMode.name)
+            outState.putBoolean(STATE_GRID_FULLSCREEN, snap.isGridFullScreen)
+            outState.putString(STATE_SORT_ORDER, snap.sortOrder.name)
+            outState.putString(STATE_SEARCH_QUERY, snap.searchQuery)
+        }
+    }
+
     override fun onStop() {
         if (::controller.isInitialized && controller.state.value.activeStream != null) {
             leftActivityWhileStreaming = true
@@ -215,12 +280,14 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
-        if (::controller.isInitialized) {
-            controller.stopActiveStream(silent = true)
-        }
-        TransferAndStreamService.stopStream(this)
         activityScope.cancel()
-        controller.dispose()
+        if (isFinishing && !isChangingConfigurations) {
+            if (::controller.isInitialized) {
+                controller.stopActiveStream(silent = true)
+            }
+            TransferAndStreamService.stopStream(this)
+            (application as? MobileRcloneApp)?.resetUiSession()
+        }
         super.onDestroy()
     }
 
@@ -349,6 +416,14 @@ class MainActivity : ComponentActivity() {
         private const val KEY_MEDIA_CACHE_CONFIG_JSON = "media_cache_config_json"
         private const val KEY_USE_BUILTIN_IMAGE_VIEWER = "use_builtin_image_viewer"
         private const val KEY_THEME_MODE = "theme_mode"
+
+        private const val STATE_ACTIVE_TAB = "state_active_tab"
+        private const val STATE_CURRENT_REMOTE = "state_current_remote"
+        private const val STATE_CURRENT_PATH = "state_current_path"
+        private const val STATE_VIEW_MODE = "state_view_mode"
+        private const val STATE_GRID_FULLSCREEN = "state_grid_fullscreen"
+        private const val STATE_SORT_ORDER = "state_sort_order"
+        private const val STATE_SEARCH_QUERY = "state_search_query"
     }
 }
 
@@ -538,30 +613,13 @@ private fun MobileRcloneRoot(
         contentWindowInsets = if (isImmersiveGrid) WindowInsets(0, 0, 0, 0) else ScaffoldDefaults.contentWindowInsets,
         bottomBar = {
             if (!isImmersiveGrid) {
-                NavigationBar {
-                    NavigationBarItem(
-                        selected = state.activeTab == AppTab.EXPLORER,
-                        onClick = { controller.selectTab(AppTab.EXPLORER) },
-                        icon = { Icon(Icons.Default.Folder, contentDescription = null) },
-                        label = { Text("Files") }
-                    )
-                    NavigationBarItem(
-                        selected = state.activeTab == AppTab.REMOTES,
-                        onClick = { controller.selectTab(AppTab.REMOTES) },
-                        icon = { Icon(Icons.Default.Cloud, contentDescription = null) },
-                        label = { Text("Remotes") }
-                    )
-                    NavigationBarItem(
-                        selected = state.activeTab == AppTab.TRANSFERS,
-                        onClick = { controller.selectTab(AppTab.TRANSFERS) },
-                        icon = { Icon(Icons.Default.SwapHoriz, contentDescription = null) },
-                        label = {
-                            val running = state.transfers.count { it.status == "running" } +
-                                state.uploadBatches.count { it.isActive }
-                            Text(if (running > 0) "Transfers ($running)" else "Transfers")
-                        }
-                    )
-                }
+                val activeTransfersCount = state.transfers.count { it.status == "running" || it.status == "pending" } +
+                    state.uploadBatches.count { it.isActive }
+                CompactBottomNavBar(
+                    activeTab = state.activeTab,
+                    activeTransfersCount = activeTransfersCount,
+                    onSelectTab = { controller.selectTab(it) }
+                )
             }
         }
     ) { outerPadding ->
@@ -606,6 +664,137 @@ private fun MobileRcloneRoot(
                 controller.selectTab(AppTab.EXPLORER)
             },
             onDismiss = { controller.closeProgressDetail() }
+        )
+    }
+}
+
+@Composable
+private fun CompactBottomNavBar(
+    activeTab: AppTab,
+    activeTransfersCount: Int,
+    onSelectTab: (AppTab) -> Unit
+) {
+    Surface(
+        tonalElevation = 2.dp,
+        shadowElevation = 4.dp,
+        color = MaterialTheme.colorScheme.surfaceContainerLow
+    ) {
+        Column(modifier = Modifier.fillMaxWidth()) {
+            HorizontalDivider(
+                thickness = 0.5.dp,
+                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f)
+            )
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .windowInsetsPadding(WindowInsets.navigationBars)
+                    .height(54.dp)
+                    .padding(horizontal = 8.dp),
+                horizontalArrangement = Arrangement.SpaceEvenly,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                CompactNavTabItem(
+                    selected = activeTab == AppTab.EXPLORER,
+                    label = "Files",
+                    icon = Icons.Default.Folder,
+                    badgeCount = 0,
+                    onClick = { onSelectTab(AppTab.EXPLORER) },
+                    modifier = Modifier.weight(1f)
+                )
+                CompactNavTabItem(
+                    selected = activeTab == AppTab.REMOTES,
+                    label = "Remotes",
+                    icon = Icons.Default.Cloud,
+                    badgeCount = 0,
+                    onClick = { onSelectTab(AppTab.REMOTES) },
+                    modifier = Modifier.weight(1f)
+                )
+                CompactNavTabItem(
+                    selected = activeTab == AppTab.TRANSFERS,
+                    label = "Transfers",
+                    icon = Icons.Default.SwapHoriz,
+                    badgeCount = activeTransfersCount,
+                    onClick = { onSelectTab(AppTab.TRANSFERS) },
+                    modifier = Modifier.weight(1f)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun CompactNavTabItem(
+    selected: Boolean,
+    label: String,
+    icon: ImageVector,
+    badgeCount: Int,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val activeTint = MaterialTheme.colorScheme.onSecondaryContainer
+    val inactiveTint = MaterialTheme.colorScheme.onSurfaceVariant
+    val tint = if (selected) MaterialTheme.colorScheme.primary else inactiveTint
+
+    Column(
+        modifier = modifier
+            .height(48.dp)
+            .clip(RoundedCornerShape(10.dp))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 4.dp, vertical = 3.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center
+    ) {
+        Box(
+            modifier = Modifier
+                .clip(RoundedCornerShape(12.dp))
+                .then(
+                    if (selected) {
+                        Modifier.background(MaterialTheme.colorScheme.secondaryContainer)
+                    } else {
+                        Modifier
+                    }
+                )
+                .padding(horizontal = 12.dp, vertical = 2.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = label,
+                    modifier = Modifier.size(19.dp),
+                    tint = if (selected) activeTint else inactiveTint
+                )
+                if (badgeCount > 0) {
+                    Spacer(Modifier.width(4.dp))
+                    Surface(
+                        color = MaterialTheme.colorScheme.primary,
+                        shape = RoundedCornerShape(8.dp)
+                    ) {
+                        Text(
+                            text = if (badgeCount > 99) "99+" else badgeCount.toString(),
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                fontSize = 10.sp,
+                                lineHeight = 11.sp
+                            ),
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onPrimary,
+                            maxLines = 1,
+                            softWrap = false,
+                            modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
+                        )
+                    }
+                }
+            }
+        }
+        Spacer(Modifier.height(1.dp))
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+            color = tint,
+            maxLines = 1,
+            softWrap = false,
+            overflow = TextOverflow.Ellipsis
         )
     }
 }

@@ -58,12 +58,17 @@ pub fn render_transfers_screen(ui: &mut egui::Ui, state: &mut DesktopAppState) {
     // Compact summary header bar
     egui::Frame::new()
         .fill(palette.bg_surface)
-        .stroke(Stroke::new(1.0, palette.border_subtle))
+        .stroke(Stroke::new(1.0_f32, palette.border_subtle))
         .corner_radius(CornerRadius::same(10))
         .inner_margin(egui::Margin::symmetric(12, 8))
         .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Transfers").strong().size(16.0));
+                ui.label(
+                    RichText::new("Transfers")
+                        .strong()
+                        .size(crate::theme::FONT_HEADER),
+                );
                 ui.separator();
                 if active_count > 0 {
                     let speed_txt = format_speed(total_speed);
@@ -73,7 +78,7 @@ pub fn render_transfers_screen(ui: &mut egui::Ui, state: &mut DesktopAppState) {
                         } else {
                             format!("{} active • {}", active_count, speed_txt)
                         })
-                        .small()
+                        .size(crate::theme::FONT_HEADER_SUB)
                         .strong()
                         .color(palette.accent_primary),
                     );
@@ -84,7 +89,7 @@ pub fn render_transfers_screen(ui: &mut egui::Ui, state: &mut DesktopAppState) {
                             batches_snap.len(),
                             jobs_snap.len()
                         ))
-                        .small()
+                        .size(crate::theme::FONT_HEADER_SUB)
                         .color(palette.text_muted),
                     );
                 }
@@ -105,7 +110,10 @@ pub fn render_transfers_screen(ui: &mut egui::Ui, state: &mut DesktopAppState) {
                 for chip in TransferFilter::ALL {
                     let selected = filter == chip;
                     if ui
-                        .selectable_label(selected, RichText::new(chip.label()).small())
+                        .selectable_label(
+                            selected,
+                            RichText::new(chip.label()).size(crate::theme::FONT_SMALL),
+                        )
                         .clicked()
                     {
                         filter = chip;
@@ -148,14 +156,14 @@ pub fn render_transfers_screen(ui: &mut egui::Ui, state: &mut DesktopAppState) {
         ui.vertical_centered(|ui| {
             ui.label(
                 RichText::new("No matching transfers")
-                    .size(15.0)
+                    .size(crate::theme::FONT_ROW_TITLE)
                     .strong(),
             );
             ui.label(
                 RichText::new(
                     "Bulk folder uploads, downloads, copies, and moves appear here with live file counts and speed.",
                 )
-                .small()
+                .size(crate::theme::FONT_ROW_META)
                 .color(palette.text_muted),
             );
         });
@@ -167,13 +175,14 @@ pub fn render_transfers_screen(ui: &mut egui::Ui, state: &mut DesktopAppState) {
             let status = state.folder_cache_status.clone().unwrap_or_default();
             let card_resp = egui::Frame::new()
                 .fill(palette.teal_banner_bg)
-                .stroke(Stroke::new(1.0, palette.teal_banner_stroke))
+                .stroke(Stroke::new(1.0_f32, palette.teal_banner_stroke))
                 .corner_radius(CornerRadius::same(10))
                 .inner_margin(10.0)
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.label(
                             RichText::new("⚡ .img Media Cache Sync")
+                                .size(crate::theme::FONT_ROW_TITLE)
                                 .strong()
                                 .color(palette.accent_teal),
                         );
@@ -209,7 +218,7 @@ pub fn render_transfers_screen(ui: &mut egui::Ui, state: &mut DesktopAppState) {
                                 "Background crawler: {}:{} ({} queued)",
                                 bg.active_remote, bg.active_path, bg.queued_folders
                             ))
-                            .small()
+                            .size(crate::theme::FONT_ROW_META)
                             .color(palette.text_muted),
                         );
                     }
@@ -236,7 +245,7 @@ pub fn render_transfers_screen(ui: &mut egui::Ui, state: &mut DesktopAppState) {
 
             let resp = egui::Frame::new()
                 .fill(palette.bg_card)
-                .stroke(Stroke::new(1.0, palette.border_subtle))
+                .stroke(Stroke::new(1.0_f32, palette.border_subtle))
                 .corner_radius(CornerRadius::same(10))
                 .inner_margin(10.0)
                 .show(ui, |ui| {
@@ -248,18 +257,34 @@ pub fn render_transfers_screen(ui: &mut egui::Ui, state: &mut DesktopAppState) {
                             .show(ui, |ui| {
                                 ui.label(
                                     RichText::new(dir_tag)
-                                        .small()
+                                        .size(crate::theme::FONT_BADGE)
                                         .strong()
                                         .color(palette.accent_primary),
                                 );
                             });
-                        ui.label(RichText::new(&batch.title).strong());
+                        let controls_reserve = 265.0;
+                        let title_w = ((ui.available_width() - controls_reserve).max(90.0)) * 0.68;
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(title_w, 18.0),
+                            Layout::left_to_right(Align::Center),
+                            |ui| {
+                                ui.set_max_width(title_w);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&batch.title)
+                                            .size(crate::theme::FONT_ROW_TITLE)
+                                            .strong(),
+                                    )
+                                    .truncate(),
+                                );
+                            },
+                        );
                         ui.label(
                             RichText::new(format!(
                                 "{}/{} files",
                                 batch.completed_files, batch.total_files
                             ))
-                            .small()
+                            .size(crate::theme::FONT_ROW_META)
                             .color(palette.text_muted),
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -295,7 +320,7 @@ pub fn render_transfers_screen(ui: &mut egui::Ui, state: &mut DesktopAppState) {
                             }
                             ui.label(
                                 RichText::new(batch.status.label())
-                                    .small()
+                                    .size(crate::theme::FONT_BADGE)
                                     .strong()
                                     .color(status_color),
                             );
@@ -322,12 +347,28 @@ pub fn render_transfers_screen(ui: &mut egui::Ui, state: &mut DesktopAppState) {
                         } else {
                             batch.status_detail.clone()
                         };
-                        ui.label(RichText::new(subtitle).small().color(palette.text_muted));
+                        let right_reserve = 140.0;
+                        let sub_w = (ui.available_width() - right_reserve).max(90.0);
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(sub_w, 16.0),
+                            Layout::left_to_right(Align::Center),
+                            |ui| {
+                                ui.set_max_width(sub_w);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(subtitle)
+                                            .size(crate::theme::FONT_ROW_META)
+                                            .color(palette.text_muted),
+                                    )
+                                    .truncate(),
+                                );
+                            },
+                        );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if let Some(eta) = batch.eta_seconds() {
                                 ui.label(
                                     RichText::new(format!("ETA {}", format_duration(eta)))
-                                        .small()
+                                        .size(crate::theme::FONT_ROW_META)
                                         .color(palette.text_muted),
                                 );
                             }
@@ -335,7 +376,7 @@ pub fn render_transfers_screen(ui: &mut egui::Ui, state: &mut DesktopAppState) {
                             if !speed.is_empty() {
                                 ui.label(
                                     RichText::new(speed)
-                                        .small()
+                                        .size(crate::theme::FONT_ROW_META)
                                         .color(palette.accent_primary),
                                 );
                             }
@@ -360,7 +401,7 @@ pub fn render_transfers_screen(ui: &mut egui::Ui, state: &mut DesktopAppState) {
 
             let resp = egui::Frame::new()
                 .fill(palette.bg_card)
-                .stroke(Stroke::new(1.0, palette.border_subtle))
+                .stroke(Stroke::new(1.0_f32, palette.border_subtle))
                 .corner_radius(CornerRadius::same(10))
                 .inner_margin(10.0)
                 .show(ui, |ui| {
@@ -372,17 +413,29 @@ pub fn render_transfers_screen(ui: &mut egui::Ui, state: &mut DesktopAppState) {
                             .show(ui, |ui| {
                                 ui.label(
                                     RichText::new(job.operation.to_uppercase())
-                                        .small()
+                                        .size(crate::theme::FONT_BADGE)
                                         .strong()
                                         .color(palette.accent_primary),
                                 );
                             });
-                        ui.label(
-                            RichText::new(format!(
-                                "{}:{} -> {}:{}",
-                                job.src_remote, job.src_path, job.dst_remote, job.dst_path
-                            ))
-                            .small(),
+                        let right_reserve = 210.0;
+                        let route_w = (ui.available_width() - right_reserve).max(90.0);
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(route_w, 18.0),
+                            Layout::left_to_right(Align::Center),
+                            |ui| {
+                                ui.set_max_width(route_w);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(format!(
+                                            "{}:{} -> {}:{}",
+                                            job.src_remote, job.src_path, job.dst_remote, job.dst_path
+                                        ))
+                                        .size(crate::theme::FONT_ROW_TITLE - 0.5),
+                                    )
+                                    .truncate(),
+                                );
+                            },
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if ui.button("Details ›").clicked() {
@@ -397,7 +450,7 @@ pub fn render_transfers_screen(ui: &mut egui::Ui, state: &mut DesktopAppState) {
                             }
                             ui.label(
                                 RichText::new(job.status.to_uppercase())
-                                    .small()
+                                    .size(crate::theme::FONT_BADGE)
                                     .strong()
                                     .color(status_color),
                             );
