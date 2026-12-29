@@ -1,10 +1,40 @@
 use ab_glyph::{Font, FontRef, GlyphId};
-use egui::{FontData, FontDefinitions, FontFamily};
+use egui::{FontData, FontDefinitions, FontFamily, FontTweak};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 use walkdir::WalkDir;
+
+/// Bundled UI typeface (SIL OFL 1.1, see `assets/fonts/Inter-OFL.txt`).
+///
+/// The files are subsets of the static Inter builds: the private-use glyphs are removed because
+/// they share code points with the icon font, and the digits are the tabular ones so sizes,
+/// speeds and percentages line up in columns and don't shift while they change.
+const INTER_REGULAR: &[u8] = include_bytes!("../assets/fonts/Inter-Regular.ttf");
+const INTER_MEDIUM: &[u8] = include_bytes!("../assets/fonts/Inter-Medium.ttf");
+const INTER_SEMIBOLD: &[u8] = include_bytes!("../assets/fonts/Inter-SemiBold.ttf");
+
+const KEY_REGULAR: &str = "inter_regular";
+const KEY_MEDIUM: &str = "inter_medium";
+const KEY_SEMIBOLD: &str = "inter_semibold";
+const KEY_ICONS: &str = "phosphor";
+
+/// Family for control labels, table headers and other emphasised body text.
+pub fn medium_family() -> FontFamily {
+    FontFamily::Name("ui-medium".into())
+}
+
+/// Family for page, dialog and section titles.
+pub fn semibold_family() -> FontFamily {
+    FontFamily::Name("ui-semibold".into())
+}
+
+/// Every family that renders UI text. All of them share one fallback chain, so a Chinese title in
+/// semibold renders exactly as reliably as a Chinese file name in regular.
+pub fn ui_families() -> [FontFamily; 3] {
+    [FontFamily::Proportional, medium_family(), semibold_family()]
+}
 
 #[derive(Debug, Clone)]
 pub struct LoadedFontInfo {
@@ -462,6 +492,32 @@ fn face_covers_all(bytes: &[u8], face_index: u32, probes: &[char]) -> bool {
     probes.iter().all(|&ch| font.glyph_id(ch) != GlyphId(0))
 }
 
+/// Line height and baseline of a face as fractions of the em:
+/// `(ascent, ascent + descent, line height)`.
+fn em_metrics(bytes: &[u8], face_index: u32) -> Option<(f32, f32, f32)> {
+    let font = FontRef::try_from_slice_and_index(bytes, face_index).ok()?;
+    let upem = font.units_per_em()?;
+    let ascent = font.ascent_unscaled() / upem;
+    let glyph_box = font.height_unscaled() / upem;
+    Some((ascent, glyph_box, glyph_box + font.line_gap_unscaled() / upem))
+}
+
+/// `epaint` centres a fallback font's line box on the primary font's line box, which leaves
+/// Chinese and Latin text on different baselines whenever the two faces have different ascents.
+/// This returns the vertical nudge that puts both on the same baseline.
+fn align_baseline_to_inter(bytes: &[u8], face_index: u32) -> FontTweak {
+    let mut tweak = FontTweak::default();
+    if let (Some((inter_ascent, _, inter_height)), Some((ascent, glyph_box, height))) =
+        (em_metrics(INTER_REGULAR, 0), em_metrics(bytes, face_index))
+    {
+        let baseline = ascent + 0.5 * (inter_height - height);
+        // `y_offset_factor` is relative to the face's glyph box, not to the em.
+        let factor = (inter_ascent - baseline) / glyph_box.max(0.1);
+        tweak.y_offset_factor = factor.clamp(-0.3, 0.3);
+    }
+    tweak
+}
+
 fn push_loaded_font(
     fonts: &mut FontDefinitions,
     loaded: &mut Vec<LoadedFontInfo>,
@@ -474,10 +530,11 @@ fn push_loaded_font(
     let key = format!("sys_{}_{}", slot_name, loaded.len());
     let mut fd = FontData::from_owned(bytes);
     fd.index = face_idx;
+    fd.tweak = align_baseline_to_inter(&fd.font, face_idx);
     let arc_fd = Arc::new(fd);
 
     fonts.font_data.insert(key.clone(), Arc::clone(&arc_fd));
-    // Append as fallback AFTER egui's default Latin font so Latin UI chrome stays crisp
+    // Append as fallback AFTER the bundled Latin font so Latin UI chrome stays crisp
     // while CJK & international characters render cleanly in both Explorer and Text Editor!
     fonts
         .families
@@ -604,12 +661,49 @@ fn try_dynamic_fallback_for_slot(
     }
 }
 
-/// Builds `egui::FontDefinitions` starting from egui's crisp default Latin/Emoji fonts and
+/// Puts Inter and the icon font at the head of the proportional chain.
+fn install_bundled_fonts(fonts: &mut FontDefinitions) {
+    for (key, bytes) in [
+        (KEY_REGULAR, INTER_REGULAR),
+        (KEY_MEDIUM, INTER_MEDIUM),
+        (KEY_SEMIBOLD, INTER_SEMIBOLD),
+    ] {
+        fonts
+            .font_data
+            .insert(key.to_owned(), Arc::new(FontData::from_static(bytes)));
+    }
+    fonts.font_data.insert(
+        KEY_ICONS.to_owned(),
+        Arc::new(egui_phosphor::Variant::Regular.font_data()),
+    );
+    let chain = fonts.families.entry(FontFamily::Proportional).or_default();
+    chain.insert(0, KEY_REGULAR.to_owned());
+    // Directly after Inter: some system fallbacks also map private-use code points.
+    chain.insert(1, KEY_ICONS.to_owned());
+}
+
+/// Derives the medium and semibold families from the finished proportional chain, changing only
+/// the first (Latin) face.
+fn derive_weighted_families(fonts: &mut FontDefinitions) {
+    let base = fonts
+        .families
+        .get(&FontFamily::Proportional)
+        .cloned()
+        .unwrap_or_default();
+    for (family, key) in [(medium_family(), KEY_MEDIUM), (semibold_family(), KEY_SEMIBOLD)] {
+        let mut chain = base.clone();
+        chain.insert(0, key.to_owned());
+        fonts.families.insert(family, chain);
+    }
+}
+
+/// Builds `egui::FontDefinitions` starting from Inter, the icon font and egui's default fonts and
 /// appending validated OS fallback fonts for Chinese (Simplified, Traditional, Ext-A, Ext-B),
 /// Japanese (Hiragana, Katakana, Halfwidth, Kanji/Kokuji), Korean, Cyrillic, Greek, Vietnamese,
 /// Arabic, Hebrew, Indic, Thai, and extended Unicode symbols.
 pub fn build_multilingual_font_definitions() -> (FontDefinitions, FontLoadReport) {
     let mut fonts = FontDefinitions::default();
+    install_bundled_fonts(&mut fonts);
     let mut loaded: Vec<LoadedFontInfo> = Vec::new();
     let mut seen_faces: HashSet<(PathBuf, u32)> = HashSet::new();
     let mut loaded_buffers: Vec<(PathBuf, u32, Arc<FontData>)> = Vec::new();
@@ -675,6 +769,7 @@ pub fn build_multilingual_font_definitions() -> (FontDefinitions, FontLoadReport
         }
     }
 
+    derive_weighted_families(&mut fonts);
     (fonts, FontLoadReport { loaded })
 }
 
