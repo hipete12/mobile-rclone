@@ -7,6 +7,7 @@ pub mod progress_detail;
 pub mod remotes;
 mod tour;
 mod tour_gallery;
+pub mod settings;
 pub mod transfers;
 pub mod widgets;
 
@@ -24,6 +25,7 @@ use crate::ui::explorer::render_explorer_screen;
 use crate::ui::image_viewer::render_image_viewer;
 use crate::ui::progress_detail::render_progress_detail_modal;
 use crate::ui::remotes::{render_remotes_screen, RemotesDialogState};
+use crate::ui::settings::{render_settings_screen, SettingsPageState};
 use crate::ui::transfers::render_transfers_screen;
 use crate::ui::widgets::Tone;
 use egui::{
@@ -39,6 +41,7 @@ pub struct DesktopApp {
     pub state: DesktopAppState,
     pub explorer_dialogs: ExplorerDialogState,
     pub remotes_dialogs: RemotesDialogState,
+    pub settings_page: SettingsPageState,
     brand_icon: Option<TextureHandle>,
     textures: HashMap<String, (TextureHandle, f32)>,
     viewer_textures: HashMap<String, (TextureHandle, f32)>,
@@ -79,6 +82,7 @@ impl DesktopApp {
             state,
             explorer_dialogs: ExplorerDialogState::default(),
             remotes_dialogs: RemotesDialogState::default(),
+            settings_page: SettingsPageState::default(),
             brand_icon,
             textures: HashMap::new(),
             viewer_textures: HashMap::new(),
@@ -361,6 +365,11 @@ impl DesktopApp {
             "Remote settings and passwords are kept in a post-quantum encrypted vault on this device",
         );
 
+        let active = self.state.active_tab == AppTab::Settings;
+        if widgets::nav_item(ui, icons::SETTINGS, "Settings", None, active, 32.0).clicked() {
+            self.state.select_tab(AppTab::Settings);
+        }
+
         let (icon, label) = match self.state.theme_mode {
             ThemeMode::Dark => (icons::THEME_LIGHT, "Light mode"),
             ThemeMode::Light => (icons::THEME_DARK, "Dark mode"),
@@ -494,6 +503,13 @@ impl eframe::App for DesktopApp {
                     &mut self.remotes_dialogs,
                 ),
                 AppTab::Transfers => render_transfers_screen(ui, &mut self.state),
+                AppTab::Settings => render_settings_screen(
+                    ctx,
+                    ui,
+                    &mut self.state,
+                    &mut self.settings_page,
+                    &mut self.explorer_dialogs,
+                ),
             });
 
         render_progress_detail_modal(ctx, &mut self.state);

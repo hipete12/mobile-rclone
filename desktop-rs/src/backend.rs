@@ -178,6 +178,25 @@ pub trait RcloneBackend: Send + Sync {
         dst_path: &str,
         is_dir: bool,
     ) -> BackendResult<TransferJob>;
+    /// Like `upload_local_tracked_with_id`, but skips a file that is the same on the remote.
+    /// Returns whether it was uploaded.
+    async fn upload_if_different_with_id(
+        &self,
+        local_path: &str,
+        remote: &str,
+        path: &str,
+        transfer_id: &str,
+        hidden_from_list: bool,
+    ) -> BackendResult<bool> {
+        self.upload_local_tracked_with_id(local_path, remote, path, transfer_id, hidden_from_list)
+            .await
+            .map(|_| true)
+    }
+
+    /// Caps how many files upload and download at once, counted over all tracked transfers.
+    async fn set_transfer_limits(&self, _uploads: usize, _downloads: usize) -> BackendResult<()> {
+        Ok(())
+    }
     async fn get_transfer(&self, id: &str) -> BackendResult<TransferJob>;
     async fn list_transfers(&self) -> BackendResult<Vec<TransferJob>>;
     async fn cancel_transfer(&self, id: &str) -> BackendResult<bool>;
@@ -817,6 +836,40 @@ impl RcloneBackend for FfiRcloneBackend {
             }),
         )
         .await
+    }
+
+    async fn upload_if_different_with_id(
+        &self,
+        local_path: &str,
+        remote: &str,
+        path: &str,
+        transfer_id: &str,
+        hidden_from_list: bool,
+    ) -> BackendResult<bool> {
+        let val = self
+            .call_raw(
+                "upload_local",
+                json!({
+                    "local_path": local_path,
+                    "remote": remote,
+                    "path": path,
+                    "track_transfer": true,
+                    "transfer_id": transfer_id,
+                    "hidden_from_list": hidden_from_list,
+                    "only_if_different": true
+                }),
+            )
+            .await?;
+        Ok(val.get("uploaded").and_then(Value::as_bool).unwrap_or(true))
+    }
+
+    async fn set_transfer_limits(&self, uploads: usize, downloads: usize) -> BackendResult<()> {
+        self.call_raw(
+            "set_transfer_limits",
+            json!({ "uploads": uploads, "downloads": downloads }),
+        )
+        .await?;
+        Ok(())
     }
 
     async fn get_transfer(&self, id: &str) -> BackendResult<TransferJob> {

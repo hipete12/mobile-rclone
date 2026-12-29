@@ -20,6 +20,7 @@ import androidx.compose.material.icons.outlined.DriveFolderUpload
 import androidx.compose.material.icons.outlined.EditNote
 import androidx.compose.material.icons.outlined.FileUpload
 import androidx.compose.material.icons.outlined.FullscreenExit
+import androidx.compose.material.icons.outlined.Sync
 import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.HorizontalDivider
@@ -40,6 +41,7 @@ import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.unit.dp
+import com.mobilerclone.cache.MediaCacheConfig
 import com.mobilerclone.rclone.FileEntry
 import com.mobilerclone.ui.components.AppIconButton
 import com.mobilerclone.ui.components.AppIcons
@@ -77,6 +79,8 @@ fun ExplorerScreen(
     onRequestStoragePermission: () -> Unit,
     onPickUploadFiles: () -> Unit,
     onPickUploadFolder: () -> Unit,
+    onPickUpdateFiles: () -> Unit,
+    onPickUpdateFolder: () -> Unit,
     onPickDownloadFolder: (List<FileEntry>) -> Unit = {}
 ) {
     var showNewFolder by remember { mutableStateOf(false) }
@@ -131,6 +135,8 @@ fun ExplorerScreen(
                 AddButton(
                     onUploadFiles = onPickUploadFiles,
                     onUploadFolder = onPickUploadFolder,
+                    onUpdateFiles = onPickUpdateFiles,
+                    onUpdateFolder = onPickUpdateFolder,
                     onUploadFromDevice = { showDeviceUpload = true },
                     onNewFolder = { showNewFolder = true },
                     onNewFile = { showNewFile = true },
@@ -207,7 +213,12 @@ fun ExplorerScreen(
             initialConfig = state.mediaCacheConfig,
             currentFolderStatus = state.folderCacheStatus,
             backgroundStatus = state.backgroundCacheStatus,
-            currentFolderLabel = "${state.currentRemote}:/${state.currentPath}",
+            currentRemote = state.currentRemote,
+            currentPath = state.currentPath,
+            isOnThisDevice = state.isOnThisDevice,
+            onlineRemotes = state.remotes
+                .filterNot { it.isLocalStorage || it.name == MediaCacheConfig.LOCAL_REMOTE }
+                .map { it.name },
             onDismiss = { showMediaCache = false },
             onSave = { config ->
                 showMediaCache = false
@@ -312,6 +323,8 @@ private val FULL_SCREEN_CONTROLS_SPACE = 80.dp
 private fun AddButton(
     onUploadFiles: () -> Unit,
     onUploadFolder: () -> Unit,
+    onUpdateFiles: () -> Unit,
+    onUpdateFolder: () -> Unit,
     onUploadFromDevice: () -> Unit,
     onNewFolder: () -> Unit,
     onNewFile: () -> Unit,
@@ -330,6 +343,14 @@ private fun AddButton(
         AppMenu(expanded = open, onDismissRequest = { open = false }) {
             AppMenuItem("Upload files…", { open = false; onUploadFiles() }, icon = Icons.Outlined.FileUpload)
             AppMenuItem("Upload folder…", { open = false; onUploadFolder() }, icon = Icons.Outlined.DriveFolderUpload)
+            AppMenuItem(
+                "Update files…", { open = false; onUpdateFiles() },
+                icon = Icons.Outlined.Sync, supporting = "Only new and changed files"
+            )
+            AppMenuItem(
+                "Update folder…", { open = false; onUpdateFolder() },
+                icon = Icons.Outlined.Sync, supporting = "Only new and changed files"
+            )
             AppMenuItem("Upload from this device…", { open = false; onUploadFromDevice() }, icon = AppIcons.Device)
             HorizontalDivider(Modifier.padding(vertical = 4.dp))
             AppMenuItem("New folder", { open = false; onNewFolder() }, icon = Icons.Outlined.CreateNewFolder)

@@ -150,6 +150,9 @@ pub struct RemoteInfo {
     pub endpoint: String,
     #[serde(default)]
     pub is_default_local: bool,
+    /// Files are on this device, also through an alias, crypt or union.
+    #[serde(default)]
+    pub is_local_storage: bool,
     #[serde(default)]
     pub is_crypt: bool,
     #[serde(default)]
@@ -318,6 +321,7 @@ pub enum AppTab {
     Explorer,
     Remotes,
     Transfers,
+    Settings,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -523,6 +527,36 @@ pub enum MediaKind {
     Video,
 }
 
+/// Name of the built-in remote for this device.
+pub const LOCAL_REMOTE: &str = "local";
+
+/// A remote, or a folder in it, whose pictures and videos may be cached. Subfolders are included.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CacheLocation {
+    pub remote: String,
+    /// Empty for the whole remote.
+    #[serde(default)]
+    pub path: String,
+}
+
+impl CacheLocation {
+    pub fn new(remote: &str, path: &str) -> Self {
+        Self {
+            remote: remote.trim().to_string(),
+            path: path.trim().trim_matches('/').to_string(),
+        }
+    }
+
+    pub fn contains(&self, remote: &str, path: &str) -> bool {
+        let path = path.trim().trim_matches('/');
+        self.remote == remote
+            && (self.path.is_empty()
+                || path
+                    .strip_prefix(self.path.as_str())
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('/')))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MediaCacheConfig {
     pub enabled: bool,
@@ -537,6 +571,11 @@ pub struct MediaCacheConfig {
     pub show_hidden_cache_folders: bool,
     #[serde(default = "default_true")]
     pub background_crawl_enabled: bool,
+    /// Caches every online remote. When off, only `locations` are cached.
+    #[serde(default = "default_true")]
+    pub all_remotes: bool,
+    #[serde(default)]
+    pub locations: Vec<CacheLocation>,
 }
 
 impl Default for MediaCacheConfig {
@@ -553,6 +592,8 @@ impl Default for MediaCacheConfig {
             prefer_cached_when_opening: false,
             show_hidden_cache_folders: false,
             background_crawl_enabled: true,
+            all_remotes: true,
+            locations: Vec::new(),
         }
     }
 }
@@ -583,7 +624,26 @@ impl MediaCacheConfig {
             prefer_cached_when_opening: self.prefer_cached_when_opening,
             show_hidden_cache_folders: self.show_hidden_cache_folders,
             background_crawl_enabled: self.background_crawl_enabled,
+            all_remotes: self.all_remotes,
+            locations: {
+                let mut kept: Vec<CacheLocation> = Vec::new();
+                for l in &self.locations {
+                    let l = CacheLocation::new(&l.remote, &l.path);
+                    if !l.remote.is_empty() && l.remote != LOCAL_REMOTE && !kept.contains(&l) {
+                        kept.push(l);
+                    }
+                }
+                kept
+            },
         }
+    }
+
+    /// Whether the user's choice of remotes and folders covers this folder. The device's own
+    /// `local` storage never is. Remotes that lead to local storage under another name are ruled
+    /// out by `FolderMediaCacheManager`.
+    pub fn covers(&self, remote: &str, path: &str) -> bool {
+        remote != LOCAL_REMOTE
+            && (self.all_remotes || self.locations.iter().any(|l| l.contains(remote, path)))
     }
 
     pub fn max_video_source_bytes(&self) -> i64 {
@@ -884,12 +944,27 @@ pub struct DesktopTransferBatch {
     pub active_file_transferred: i64,
     pub active_file_total: i64,
     pub speed_bytes_per_sec: f64,
+    /// Skips files that are already the same on the remote.
+    pub only_changed: bool,
+    /// Files found to be the same and skipped, part of `completed_files`.
+    pub unchanged_files: usize,
     pub items: Vec<DesktopBatchItem>,
 }
 
 impl DesktopTransferBatch {
     pub fn transferred_bytes_overall(&self) -> i64 {
         (self.completed_bytes + self.active_file_transferred).min(self.total_bytes.max(0))
+    }
+
+    /// "3 files uploaded, 120 already up to date"
+    pub fn update_summary(&self) -> String {
+        let sent = self.completed_files.saturating_sub(self.unchanged_files);
+        let files = if sent == 1 { "file" } else { "files" };
+        match (sent, self.unchanged_files) {
+            (0, _) => "everything is already up to date".to_string(),
+            (_, 0) => format!("{sent} {files} uploaded"),
+            (_, same) => format!("{sent} {files} uploaded, {same} already up to date"),
+        }
     }
 
     pub fn overall_progress(&self) -> f32 {
@@ -933,6 +1008,14 @@ impl ImageViewerState {
     }
 }
 
+/// Limits for the number of files transferred at once.
+pub const MAX_PARALLEL_FILES: usize = 16;
+pub const DEFAULT_PARALLEL_FILES: usize = 4;
+
+fn default_parallel_files() -> usize {
+    DEFAULT_PARALLEL_FILES
+}
+
 /// Persistent desktop settings (grid options, `.img` media cache config, built-in viewer preference,
 /// theme mode, and "Always use this app" defaults per extension).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -949,6 +1032,12 @@ pub struct DesktopSettings {
     pub use_builtin_image_viewer: bool,
     #[serde(default)]
     pub theme_mode: ThemeMode,
+    /// Files uploaded at once, counted over all transfers.
+    #[serde(default = "default_parallel_files")]
+    pub parallel_uploads: usize,
+    /// Files downloaded at once, counted over all transfers.
+    #[serde(default = "default_parallel_files")]
+    pub parallel_downloads: usize,
 }
 
 impl Default for DesktopSettings {
@@ -959,6 +1048,8 @@ impl Default for DesktopSettings {
             default_apps_by_ext: HashMap::new(),
             use_builtin_image_viewer: true,
             theme_mode: ThemeMode::Dark,
+            parallel_uploads: DEFAULT_PARALLEL_FILES,
+            parallel_downloads: DEFAULT_PARALLEL_FILES,
         }
     }
 }

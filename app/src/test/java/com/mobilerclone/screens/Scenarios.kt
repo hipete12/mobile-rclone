@@ -2,6 +2,7 @@ package com.mobilerclone.screens
 
 import com.mobilerclone.cache.BackgroundCacheStatus
 import com.mobilerclone.cache.FolderCacheStatus
+import com.mobilerclone.cache.CacheLocation
 import com.mobilerclone.cache.MediaCacheConfig
 import com.mobilerclone.rclone.ClipboardEntry
 import com.mobilerclone.rclone.ClipboardMode
@@ -133,6 +134,16 @@ object Scenarios {
         Scenario("35_grid_fullscreen", state = { it.inAlbum(grid = true).copy(isGridFullScreen = true) }, act = { waitForImages() }),
         Scenario("36_dialog_grid_config", state = { it.inAlbum(grid = true) }, act = { waitForImages(); tapMenu("Grid layout") }),
         Scenario("37_dialog_media_cache", state = ::busyExplorer, act = { tapMenu("Media cache") }),
+        Scenario("37b_dialog_media_cache_places", state = {
+            busyExplorer(it).copy(
+                folderCacheStatus = null,
+                mediaCacheConfig = MediaCacheConfig(
+                    enabled = true, allRemotes = false,
+                    locations = listOf(CacheLocation("vault"), CacheLocation("gdrive", "Pictures/2025/A folder with quite a long name/Originals"))
+                )
+            )
+        }, act = { tapMenu("Media cache"); scrollTo("Add the open folder") }),
+        Scenario("37c_dialog_media_cache_local", act = { tapMenu("Media cache"); scrollTo("Cache now") }),
         Scenario("38_dialog_media_cache_end", state = ::busyExplorer, act = {
             tapMenu("Media cache"); scrollTo("Show .img folders")
         }),

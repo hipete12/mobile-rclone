@@ -90,7 +90,9 @@ data class RemoteInfo(
     @SerialName("is_default_local") val isDefaultLocal: Boolean = false,
     @SerialName("is_crypt") val isCrypt: Boolean = false,
     @SerialName("supports_oauth") val supportsOAuth: Boolean = false,
-    @SerialName("has_custom_endpoint") val hasCustomEndpoint: Boolean = false
+    @SerialName("has_custom_endpoint") val hasCustomEndpoint: Boolean = false,
+    /** The files are on this device, also when an alias or crypt remote leads there. */
+    @SerialName("is_local_storage") val isLocalStorage: Boolean = false
 )
 
 @Serializable
@@ -102,6 +104,10 @@ data class FileEntry(
     @SerialName("mod_time_millis") val modTimeMillis: Long = 0,
     @SerialName("is_dir") val isDir: Boolean = false
 )
+
+/** Answer to an upload that skips files which are the same on the remote. */
+@Serializable
+data class UploadResult(val uploaded: Boolean = true)
 
 @Serializable
 data class CryptSetupRequest(

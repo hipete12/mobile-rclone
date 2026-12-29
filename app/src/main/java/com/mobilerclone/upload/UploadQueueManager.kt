@@ -27,6 +27,7 @@ import java.io.File
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.coroutines.coroutineContext
+import kotlin.math.abs
 
 interface UploadSourceBridge {
     data class DiscoveredTree(
@@ -40,7 +41,8 @@ interface UploadSourceBridge {
         val relativePath: String,
         val sizeBytes: Long,
         val contentUri: String = "",
-        val localPath: String = ""
+        val localPath: String = "",
+        val lastModifiedMillis: Long = 0L
     )
 
     fun takePersistablePermission(uriString: String) {}
@@ -178,25 +180,37 @@ class UploadQueueManager(
         }
     }
 
-    fun enqueueSafFolder(treeUriString: String, dstRemote: String, dstDir: String): String {
+    /** With [onlyChanged], files that are the same on the remote are skipped. Nothing is ever deleted. */
+    fun enqueueSafFolder(
+        treeUriString: String,
+        dstRemote: String,
+        dstDir: String,
+        onlyChanged: Boolean = false
+    ): String {
         sourceBridge.takePersistablePermission(treeUriString)
         val batchId = newBatchId()
         val initial = UploadBatch(
             id = batchId,
-            title = "Folder upload",
+            title = if (onlyChanged) "Folder update" else "Folder upload",
             sourceKind = UploadSourceKind.SAF_TREE,
             dstRemote = dstRemote,
             dstDir = dstDir.trim('/'),
             remoteRoot = dstDir.trim('/'),
             sourceTreeUri = treeUriString,
+            onlyChanged = onlyChanged,
             status = UploadBatchStatus.PREPARING,
-            statusDetail = "Preparing folder upload…"
+            statusDetail = "Preparing folder ${if (onlyChanged) "update" else "upload"}…"
         )
         launchPrepareAndQueue(initial)
         return batchId
     }
 
-    fun enqueueSafFiles(uriStrings: List<String>, dstRemote: String, dstDir: String): String {
+    fun enqueueSafFiles(
+        uriStrings: List<String>,
+        dstRemote: String,
+        dstDir: String,
+        onlyChanged: Boolean = false
+    ): String {
         if (uriStrings.isEmpty()) return ""
         uriStrings.forEach { sourceBridge.takePersistablePermission(it) }
         val batchId = newBatchId()
@@ -209,6 +223,7 @@ class UploadQueueManager(
             dstDir = dstDir.trim('/'),
             remoteRoot = dstDir.trim('/'),
             sourceFileUris = uriStrings,
+            onlyChanged = onlyChanged,
             totalFiles = uriStrings.size,
             status = UploadBatchStatus.PREPARING,
             statusDetail = "Preparing ${uriStrings.size} file(s)…"
@@ -462,6 +477,11 @@ class UploadQueueManager(
                 }
             }
 
+            if (working.onlyChanged) {
+                working = markUnchangedItems(working)
+                if (cancelRequested[batchId] == true || pauseRequested[batchId] == true) return
+            }
+
             // Step 2: Stage SAF files upfront into private app storage so leaving the app or
             // provider permission revocation cannot interrupt later files.
             working = stagePendingSafItems(working)
@@ -574,7 +594,8 @@ class UploadQueueManager(
                         relativePath = file.relativePath,
                         remotePath = RcloneConfigHelper.joinPath(remoteRoot, file.relativePath),
                         sizeBytes = file.sizeBytes,
-                        contentUri = file.contentUri
+                        contentUri = file.contentUri,
+                        lastModifiedMillis = file.lastModifiedMillis
                     )
                 }
                 recomputeMetrics(
@@ -598,7 +619,8 @@ class UploadQueueManager(
                         relativePath = file.relativePath,
                         remotePath = RcloneConfigHelper.joinPath(batch.dstDir, file.relativePath),
                         sizeBytes = file.sizeBytes,
-                        contentUri = file.contentUri
+                        contentUri = file.contentUri,
+                        lastModifiedMillis = file.lastModifiedMillis
                     )
                 }
                 recomputeMetrics(
@@ -738,6 +760,48 @@ class UploadQueueManager(
         }
     }
 
+    /**
+     * Completes the files whose size and date match the remote copy, so they are not even staged.
+     * The engine compares the others with their content right before the upload.
+     */
+    private suspend fun markUnchangedItems(batch: UploadBatch): UploadBatch {
+        while (!engineReady && coroutineContext.isActive) {
+            if (cancelRequested[batch.id] == true || pauseRequested[batch.id] == true) return batch
+            delay(150)
+        }
+        updateBatch(batch.id) { it.copy(statusDetail = "Comparing \"${it.title}\" with ${it.dstRemote}…") }
+        val folders = HashMap<String, Map<String, FileEntry>>()
+        val items = batch.items.map { item ->
+            val stop = cancelRequested[batch.id] == true || pauseRequested[batch.id] == true
+            if (stop || item.status == UploadItemStatus.COMPLETED || item.lastModifiedMillis <= 0L || item.sizeBytes <= 0L) {
+                return@map item
+            }
+            val folder = RcloneConfigHelper.parentPath(item.remotePath)
+            val existing = folders.getOrPut(folder) {
+                // A folder that is not there yet has no copies. Real problems show up in the upload.
+                val listed = try {
+                    backend.list(batch.dstRemote, folder)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    emptyList()
+                }
+                listed.filterNot { it.isDir }.associateBy { it.name }
+            }[item.remotePath.substringAfterLast('/')]
+            val same = existing != null && existing.size == item.sizeBytes &&
+                abs(existing.modTimeMillis - item.lastModifiedMillis) < 1000L
+            if (same) item.copy(status = UploadItemStatus.COMPLETED, unchanged = true) else item
+        }
+        return updateBatch(batch.id) { recomputeMetrics(it.copy(items = items)) } ?: batch
+    }
+
+    /** Copies the picked file and keeps its date, which the upload passes on to the remote. */
+    private fun copySourceTo(item: UploadBatchItem, destFile: File): Long {
+        val copied = sourceBridge.copyUriToFile(item.contentUri, destFile)
+        if (item.lastModifiedMillis > 0L) destFile.setLastModified(item.lastModifiedMillis)
+        return copied
+    }
+
     private suspend fun stagePendingSafItems(batch: UploadBatch): UploadBatch {
         if (batch.isDownload || batch.sourceKind == UploadSourceKind.LOCAL_ENTRIES || batch.sourceKind == UploadSourceKind.REMOTE_ENTRIES || batch.items.isEmpty()) {
             return batch
@@ -768,7 +832,7 @@ class UploadQueueManager(
             }
 
             val destFile = stagedFileForItem(batchStagingDir, item)
-            val copiedBytes = sourceBridge.copyUriToFile(item.contentUri, destFile)
+            val copiedBytes = copySourceTo(item, destFile)
             mutableItems[i] = item.copy(
                 stagedPath = destFile.absolutePath,
                 sizeBytes = if (item.sizeBytes > 0L) item.sizeBytes else copiedBytes,
@@ -980,6 +1044,16 @@ class UploadQueueManager(
                                 sourceBridge.copyFileToSafTree(uploadFile, currentBatch.destTreeUri, item.relativePath)
                             }
                             bytesDownloaded
+                        } else if (currentBatch.onlyChanged) {
+                            val uploaded = backend.uploadLocalIfDifferentWithId(
+                                localPath = uploadFile.absolutePath,
+                                remote = currentBatch.dstRemote,
+                                path = item.remotePath,
+                                transferId = transferId,
+                                hiddenFromList = true
+                            )
+                            item = item.copy(unchanged = !uploaded)
+                            item.sizeBytes
                         } else {
                             backend.uploadLocalTrackedWithId(
                                 localPath = uploadFile.absolutePath,
@@ -1096,7 +1170,11 @@ class UploadQueueManager(
                 recomputed.copy(
                     status = UploadBatchStatus.COMPLETED,
                     lastError = "",
-                    statusDetail = "$pastVerbCap ${recomputed.completedFiles}/${recomputed.totalFiles} file(s)"
+                    statusDetail = if (recomputed.onlyChanged) {
+                        recomputed.updateSummary.replaceFirstChar { it.uppercase() }
+                    } else {
+                        "$pastVerbCap ${recomputed.completedFiles}/${recomputed.totalFiles} file(s)"
+                    }
                 )
             } else {
                 recomputed.copy(
@@ -1115,7 +1193,11 @@ class UploadQueueManager(
         if (finalBatch.status == UploadBatchStatus.COMPLETED) {
             _events.tryEmit(
                 UploadQueueEvent.BatchNotice(
-                    "$pastCap \"${finalBatch.title}\" (${finalBatch.completedFiles}/${finalBatch.totalFiles} files)"
+                    if (finalBatch.onlyChanged) {
+                        "\"${finalBatch.title}\": ${finalBatch.updateSummary}"
+                    } else {
+                        "$pastCap \"${finalBatch.title}\" (${finalBatch.completedFiles}/${finalBatch.totalFiles} files)"
+                    }
                 )
             )
         } else {
@@ -1146,7 +1228,7 @@ class UploadQueueManager(
             }
             val destFile = stagedFileForItem(batchStagingDir, item)
             if (item.contentUri.isNotBlank()) {
-                sourceBridge.copyUriToFile(item.contentUri, destFile)
+                copySourceTo(item, destFile)
             } else {
                 // Fallback via backend downloadLocal from local remote
                 backend.downloadLocal("local", item.localSourcePath, destFile.absolutePath)
@@ -1155,7 +1237,7 @@ class UploadQueueManager(
         }
         if (item.contentUri.isNotBlank()) {
             val destFile = stagedFileForItem(batchStagingDir, item)
-            sourceBridge.copyUriToFile(item.contentUri, destFile)
+            copySourceTo(item, destFile)
             return destFile to true
         }
         throw IllegalStateException("Source file unavailable for ${item.displayName}")
@@ -1261,6 +1343,7 @@ class UploadQueueManager(
             stagedFiles = stagedFiles,
             completedFiles = completedItems.size,
             failedFiles = failedFiles,
+            unchangedFiles = completedItems.count { it.unchanged },
             totalBytes = totalBytes,
             completedBytes = completedBytes
         )

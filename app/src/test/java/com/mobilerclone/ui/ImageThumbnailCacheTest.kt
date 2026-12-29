@@ -158,6 +158,8 @@ class ImageThumbnailCacheTest {
             val localEntry = FileEntry("cat.png", "DCIM/cat.png", 4, "image/png", modTimeMillis = 200L)
             assertNotNull(cache.loadThumbnail("local", localEntry, 300))
             assertEquals(0, backend.downloadCalls.get())
+            // ... and leaves no thumbnail on disk
+            assertTrue(tempRoot.walk().none { it.name.endsWith(".thumb") })
 
             // Path traversal outside localStorageRoot is rejected
             assertNull(ThumbnailCacheCore.resolveSafeLocalFile(localStorage, "../../etc/passwd"))

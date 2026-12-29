@@ -7,7 +7,7 @@ use crate::helpers::{
 use crate::models::{
     BackgroundCacheStatus, CachedMediaEntry, FileEntry, FolderCacheStatus,
     ImageCompressionAlgorithm, MediaCacheConfig, MediaCacheManifest, MediaKind,
-    VideoCompressionAlgorithm,
+    VideoCompressionAlgorithm, LOCAL_REMOTE,
 };
 use crate::thumbnail_cache::resolve_safe_local_file;
 use async_trait::async_trait;
@@ -452,6 +452,25 @@ impl FolderMediaCacheManager {
             .unwrap_or(false)
     }
 
+    /// True when the remote keeps its files on this device, under whatever name. Such files are
+    /// never cached. When the remotes can't be read, the answer is true to stay on the safe side.
+    pub async fn is_local_storage(&self, remote: &str) -> bool {
+        if remote == LOCAL_REMOTE {
+            return true;
+        }
+        match self.backend.list_remotes().await {
+            Ok(remotes) => remotes
+                .iter()
+                .any(|r| r.name == remote && (r.is_default_local || r.is_local_storage)),
+            Err(_) => true,
+        }
+    }
+
+    /// The single rule for what may be cached: covered by the settings and not on this device.
+    async fn may_cache(&self, config: &MediaCacheConfig, remote: &str, path: &str) -> bool {
+        config.enabled && config.covers(remote, path) && !self.is_local_storage(remote).await
+    }
+
     pub fn get_cached_entry(
         &self,
         remote: &str,
@@ -498,6 +517,11 @@ impl FolderMediaCacheManager {
         deleted
     }
 
+    fn has_manifest(&self, remote: &str, folder_path: &str) -> bool {
+        let key = Self::folder_key(remote, folder_path);
+        self.manifests.lock().is_ok_and(|map| map.contains_key(&key))
+    }
+
     fn folder_lock(&self, key: &str) -> Arc<AsyncMutex<()>> {
         let mut locks = self.folder_locks.lock().unwrap();
         locks
@@ -513,7 +537,12 @@ impl FolderMediaCacheManager {
         folder_entries: &[FileEntry],
     ) -> MediaCacheManifest {
         let clean = folder_path.trim().trim_matches('/').to_string();
-        if is_inside_media_cache_path(&clean) {
+        // Copies that an older version left on this device are not kept up to date: ignore them.
+        if is_inside_media_cache_path(&clean)
+            || !folder_entries.iter().any(is_hidden_media_cache_folder)
+                && !self.has_manifest(remote, &clean)
+            || self.is_local_storage(remote).await
+        {
             return MediaCacheManifest::default();
         }
         let key = Self::folder_key(remote, &clean);
@@ -566,7 +595,7 @@ impl FolderMediaCacheManager {
     {
         let cfg = config.normalized();
         let clean = folder_path.trim().trim_matches('/').to_string();
-        if !cfg.enabled || is_inside_media_cache_path(&clean) {
+        if is_inside_media_cache_path(&clean) || !self.may_cache(&cfg, remote, &clean).await {
             return FolderCacheStatus {
                 remote: remote.to_string(),
                 folder_path: clean,
@@ -881,11 +910,11 @@ impl FolderMediaCacheManager {
     {
         let cfg = config.normalized();
         let clean = folder_path.trim().trim_matches('/').to_string();
-        if !cfg.enabled
-            || entry.is_dir
+        if entry.is_dir
             || !is_image_entry(entry)
             || is_inside_media_cache_path(&clean)
             || self.is_remote_read_only(remote)
+            || !self.may_cache(&cfg, remote, &clean).await
         {
             return None;
         }
@@ -1574,6 +1603,8 @@ impl PriorityMediaCacheScheduler {
                 cfg.image_settings_fingerprint(),
                 cfg.video_settings_fingerprint(),
             );
+            let places_changed =
+                (st.config.all_remotes, &st.config.locations) != (cfg.all_remotes, &cfg.locations);
             st.config = cfg.clone();
 
             if !cfg.enabled {
@@ -1592,6 +1623,17 @@ impl PriorityMediaCacheScheduler {
                 if prev_fingerprints != next_fingerprints {
                     // Settings changed -> re-evaluate previously completed folders under new compression settings
                     st.completed_keys.clear();
+                }
+                if places_changed {
+                    // Stop work on folders that are no longer chosen, and look at the others again.
+                    st.completed_keys.clear();
+                    st.fg_pending = st.fg_pending.take().filter(|r| cfg.covers(&r.remote, &r.path));
+                    if let Some((r, p, cancel)) = &st.fg_active {
+                        if !cfg.covers(r, p) {
+                            cancel.store(true, Ordering::Relaxed);
+                        }
+                    }
+                    st.bg_preempt.store(true, Ordering::Relaxed);
                 }
                 if !cfg.background_crawl_enabled {
                     st.bg_preempt.store(true, Ordering::Relaxed);
@@ -1660,7 +1702,7 @@ impl PriorityMediaCacheScheduler {
                 Self::enqueue_child_dirs_locked(&mut st, remote, entries, 1);
             }
 
-            st.fg_pending = Some(ForegroundCacheRequest {
+            st.fg_pending = st.config.covers(remote, &clean_path).then(|| ForegroundCacheRequest {
                 remote: remote.to_string(),
                 path: clean_path,
                 entries: entries.to_vec(),
@@ -1725,6 +1767,9 @@ impl PriorityMediaCacheScheduler {
         dirs.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
 
         for dir in dirs {
+            if !st.config.covers(remote, &dir.path) {
+                continue;
+            }
             let k = Self::key(remote, &dir.path);
             if st.current_open_key.as_deref() == Some(k.as_str()) {
                 continue;
@@ -1766,7 +1811,10 @@ impl PriorityMediaCacheScheduler {
                     while let Some(cand) = st.bg_queue.pop_front() {
                         let k = Self::key(&cand.remote, &cand.path);
                         st.bg_queued_keys.remove(&k);
-                        if st.completed_keys.contains(&k) || manager.is_remote_read_only(&cand.remote) {
+                        if st.completed_keys.contains(&k)
+                            || !st.config.covers(&cand.remote, &cand.path)
+                            || manager.is_remote_read_only(&cand.remote)
+                        {
                             continue;
                         }
                         chosen = Some(cand);
@@ -1847,6 +1895,9 @@ impl PriorityMediaCacheScheduler {
                     let bg_r = bg.remote.clone();
                     let bg_p = bg.path.clone();
                     let bg_key = Self::key(&bg_r, &bg_p);
+                    if manager.is_local_storage(&bg_r).await {
+                        continue;
+                    }
 
                     (on_bg_status)(BackgroundCacheStatus {
                         is_running: true,

@@ -4,6 +4,7 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.ImageDecoder
 import android.os.Build
+import com.mobilerclone.cache.MediaCacheConfig
 import com.mobilerclone.rclone.FileEntry
 import com.mobilerclone.rclone.RcloneBackend
 import com.mobilerclone.rclone.RcloneConfigHelper
@@ -135,9 +136,10 @@ open class ThumbnailCacheCore<T : Any>(
             keyMutex.withLock {
                 memoryCache.get(key)?.let { return it }
 
-                // L2 disk thumbnail cache
+                // L2 disk thumbnail cache. Files that are on this device already only use memory.
+                val useDisk = remote != MediaCacheConfig.LOCAL_REMOTE
                 val diskFile = File(thumbDir, "$key.thumb")
-                if (diskFile.exists() && diskFile.length() > 0) {
+                if (useDisk && diskFile.exists() && diskFile.length() > 0) {
                     val cached = withContext(ioDispatcher) {
                         runCatching { decoder(diskFile, targetPx) }.getOrNull()
                     }
@@ -158,8 +160,10 @@ open class ThumbnailCacheCore<T : Any>(
                         resolveAndDecode(remote, entry, key, targetPx, cachedRemotePath, isImage)
                     } ?: return null
 
-                    withContext(ioDispatcher) {
-                        writeDiskThumbnail(diskFile, decoded)
+                    if (useDisk) {
+                        withContext(ioDispatcher) {
+                            writeDiskThumbnail(diskFile, decoded)
+                        }
                     }
                     memoryCache.put(key, decoded)
                     decoded

@@ -1,7 +1,7 @@
 use crate::external_open::discover_suggested_apps;
 use crate::helpers::{format_bytes, parent_path};
 use crate::models::{
-    FileEntry, GridViewConfig, ImageCompressionAlgorithm, MediaCacheConfig,
+    AppTab, CacheLocation, FileEntry, GridViewConfig, ImageCompressionAlgorithm, MediaCacheConfig,
     VideoCompressionAlgorithm,
 };
 use crate::state::DesktopAppState;
@@ -231,6 +231,7 @@ struct MediaCacheClicks {
     cancel: bool,
     sync: bool,
     clear: bool,
+    places: bool,
 }
 
 pub fn render_media_cache_modal(
@@ -262,10 +263,16 @@ pub fn render_media_cache_modal(
         let was_enabled = state.media_cache_config.enabled;
         let mut cfg = dialogs.draft_media_cache.clone();
         cfg.enabled = true;
+        if !cfg.covers(&state.current_remote, &state.current_path) {
+            cfg.locations.push(CacheLocation::new(&state.current_remote, &state.current_path));
+        }
         state.update_media_cache_config(cfg);
         if was_enabled {
             state.sync_current_folder_cache_now();
         }
+    } else if clicks.places {
+        state.update_media_cache_config(dialogs.draft_media_cache.clone());
+        state.select_tab(AppTab::Settings);
     } else if clicks.clear {
         state.clear_current_folder_cache();
     } else if clicks.save {
@@ -299,6 +306,21 @@ fn media_cache_form(
         "Continue in the background",
         Some("Also caches visited folders and their subfolders, after the open one."),
     );
+    let places = if draft.all_remotes {
+        "All online remotes. Files on this device are never cached.".to_string()
+    } else {
+        format!(
+            "Only the places you chose ({}). Files on this device are never cached.",
+            draft.locations.len()
+        )
+    };
+    field(ui, "Where to cache", Some(&places), None, |ui| {
+        clicks.places = Btn::tonal("Choose in Settings…")
+            .icon(icons::SETTINGS)
+            .tooltip("Saves these settings and opens the Settings page")
+            .show(ui)
+            .clicked();
+    });
     let bg = &state.background_cache_status;
     if bg.is_running {
         let text = format!(
@@ -366,7 +388,13 @@ fn media_cache_form(
     group(ui, "This folder");
     let p = ThemePalette::of(ui);
     elided_label(ui, &folder_label(state), regular(FONT_BODY), p.text_muted);
-    if let Some(status) = &state.folder_cache_status {
+    let local = state.is_local_storage(&state.current_remote);
+    let covered = draft.covers(&state.current_remote, &state.current_path);
+    if local {
+        note(ui, Tone::Neutral, "This folder is on this device, so it is never cached.");
+    } else if !covered {
+        note(ui, Tone::Neutral, "This folder is not one of the places you chose to cache.");
+    } else if let Some(status) = &state.folder_cache_status {
         if status.read_only_skipped {
             note(ui, Tone::Warn, "This storage is read-only, so nothing can be cached here.");
         } else if status.cached_item_count > 0 {
@@ -382,11 +410,19 @@ fn media_cache_form(
     }
     ui.add_space(SPACE_XS);
     ui.horizontal(|ui| {
-        clicks.sync = Btn::tonal("Save and cache now")
-            .icon(icons::REFRESH)
-            .tooltip("Saves these settings, turns the media cache on and starts with this folder")
-            .show(ui)
-            .clicked();
+        let (label, tip) = if covered || local {
+            (
+                "Save and cache now",
+                "Saves these settings, turns the media cache on and starts with this folder",
+            )
+        } else {
+            (
+                "Add this folder and cache now",
+                "Saves these settings, turns the media cache on and adds this folder to your places",
+            )
+        };
+        let sync = Btn::tonal(label).icon(icons::REFRESH).tooltip(tip);
+        clicks.sync = ui.add_enabled_ui(!local, |ui| sync.show(ui).clicked()).inner;
         clicks.clear = Btn::danger("Clear cached copies")
             .icon(icons::DELETE)
             .tooltip("Deletes the .img folder in this folder. Your own files stay.")

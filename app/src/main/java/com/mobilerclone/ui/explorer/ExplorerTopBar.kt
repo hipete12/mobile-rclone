@@ -237,7 +237,12 @@ private fun ColumnScope.FolderMenu(
         "Media cache",
         { close(); onOpenMediaCache() },
         icon = Icons.Outlined.PhotoLibrary,
-        supporting = if (state.mediaCacheConfig.enabled) "On" else "Off"
+        supporting = when {
+            state.isOnThisDevice -> "Never on this device"
+            !state.mediaCacheConfig.enabled -> "Off"
+            state.cachesCurrentFolder -> "On"
+            else -> "Not for this folder"
+        }
     )
     AppMenuItem(
         "Theme",

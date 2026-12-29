@@ -492,15 +492,25 @@ func (d *Dispatcher) dispatchInner(method string, payload []byte) (any, error) {
 
 	case "upload_local":
 		var req struct {
-			LocalPath      string `json:"local_path"`
-			Remote         string `json:"remote"`
-			Path           string `json:"path"`
-			TrackTransfer  bool   `json:"track_transfer"`
-			TransferID     string `json:"transfer_id"`
-			HiddenFromList bool   `json:"hidden_from_list"`
+			LocalPath       string `json:"local_path"`
+			Remote          string `json:"remote"`
+			Path            string `json:"path"`
+			TrackTransfer   bool   `json:"track_transfer"`
+			TransferID      string `json:"transfer_id"`
+			HiddenFromList  bool   `json:"hidden_from_list"`
+			OnlyIfDifferent bool   `json:"only_if_different"`
 		}
 		if err := unmarshalPayload(payload, &req); err != nil {
 			return nil, err
+		}
+		if req.OnlyIfDifferent {
+			differs, err := eng.DiffersFromRemote(ctx, req.LocalPath, req.Remote, req.Path)
+			if err != nil {
+				return nil, err
+			}
+			if !differs {
+				return map[string]any{"uploaded": false}, nil
+			}
 		}
 		return map[string]any{"uploaded": true}, eng.UploadFromLocalFileTrackedWithOptions(
 			ctx,
@@ -565,6 +575,17 @@ func (d *Dispatcher) dispatchInner(method string, payload []byte) (any, error) {
 			return nil, err
 		}
 		return eng.StartTransfer(req.Operation, req.SrcRemote, req.SrcPath, req.DstRemote, req.DstPath, req.IsDir)
+
+	case "set_transfer_limits":
+		var req struct {
+			Uploads   int `json:"uploads"`
+			Downloads int `json:"downloads"`
+		}
+		if err := unmarshalPayload(payload, &req); err != nil {
+			return nil, err
+		}
+		eng.SetTransferLimits(req.Uploads, req.Downloads)
+		return map[string]any{"applied": true}, nil
 
 	case "get_transfer":
 		var req struct {

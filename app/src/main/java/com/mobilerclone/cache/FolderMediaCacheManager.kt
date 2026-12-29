@@ -25,6 +25,7 @@ import java.util.concurrent.atomic.AtomicBoolean
  * Google Drive, and transparently encrypted `crypt` remotes).
  *
  * Key responsibilities & handled edge cases:
+ * - Never caches files that are stored on this device, whatever their remote is called.
  * - Never recurses into `.img` directories (`isInsideMediaCachePath` guard).
  * - Never creates `.img` in folders containing no images or videos.
  * - Detects added, modified (size or modTime drift > 2s), renamed, deleted, and
@@ -63,6 +64,23 @@ class FolderMediaCacheManager(
             dispatcher = ioDispatcher
         )
     }
+
+    /** Whether [remote] keeps its files on this device. True when that cannot be told. */
+    suspend fun isLocalStorage(remote: String): Boolean {
+        if (remote == MediaCacheConfig.LOCAL_REMOTE) return true
+        return try {
+            backend.listRemotes().any { it.name == remote && it.isLocalStorage }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            true
+        }
+    }
+
+    private suspend fun mayCache(remote: String, folderPath: String, config: MediaCacheConfig): Boolean =
+        config.caches(remote, folderPath) &&
+            !RcloneConfigHelper.isInsideMediaCachePath(folderPath) &&
+            !isLocalStorage(remote)
 
     fun isRemoteReadOnly(remote: String): Boolean = remote in readOnlyRemotes
 
@@ -159,6 +177,8 @@ class FolderMediaCacheManager(
         if (folderEntries.none { RcloneConfigHelper.isHiddenMediaCacheFolder(it) }) {
             return@withContext MediaCacheManifest()
         }
+        // Copies that an older version left on this device are ignored.
+        if (isLocalStorage(remote)) return@withContext MediaCacheManifest()
         val mutex = manifestMutexes.computeIfAbsent(key) { Mutex() }
         mutex.withLock {
             manifestsByFolder[key]?.let { return@withLock it }
@@ -183,7 +203,7 @@ class FolderMediaCacheManager(
     ): FolderCacheStatus {
         val normalizedConfig = config.normalized()
         val cleanPath = folderPath.trim().trim('/')
-        if (!normalizedConfig.enabled || RcloneConfigHelper.isInsideMediaCachePath(cleanPath)) {
+        if (!mayCache(remote, cleanPath, normalizedConfig)) {
             return FolderCacheStatus(remote = remote, folderPath = cleanPath)
         }
 
@@ -489,11 +509,10 @@ class FolderMediaCacheManager(
     ): CachedMediaEntry? = withContext(ioDispatcher) {
         val cfg = config.normalized()
         val cleanPath = folderPath.trim().trim('/')
-        if (!cfg.enabled ||
-            entry.isDir ||
+        if (entry.isDir ||
             !RcloneConfigHelper.isImageEntry(entry) ||
-            RcloneConfigHelper.isInsideMediaCachePath(cleanPath) ||
-            remote in readOnlyRemotes
+            remote in readOnlyRemotes ||
+            !mayCache(remote, cleanPath, cfg)
         ) {
             return@withContext null
         }

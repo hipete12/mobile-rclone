@@ -39,13 +39,15 @@ class AndroidUploadSourceBridge(
                 DocumentsContract.Document.COLUMN_DOCUMENT_ID,
                 DocumentsContract.Document.COLUMN_DISPLAY_NAME,
                 DocumentsContract.Document.COLUMN_MIME_TYPE,
-                DocumentsContract.Document.COLUMN_SIZE
+                DocumentsContract.Document.COLUMN_SIZE,
+                DocumentsContract.Document.COLUMN_LAST_MODIFIED
             )
             context.contentResolver.query(childrenUri, projection, null, null, null)?.use { cursor ->
                 val idCol = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
                 val nameCol = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
                 val mimeCol = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_MIME_TYPE)
                 val sizeCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_SIZE)
+                val dateCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_LAST_MODIFIED)
                 while (cursor.moveToNext()) {
                     val docId = cursor.getString(idCol) ?: continue
                     val name = cursor.getString(nameCol) ?: continue
@@ -61,7 +63,8 @@ class AndroidUploadSourceBridge(
                             displayName = name,
                             relativePath = rel,
                             sizeBytes = size,
-                            contentUri = docUri.toString()
+                            contentUri = docUri.toString(),
+                            lastModifiedMillis = if (dateCol >= 0) cursor.getLong(dateCol).coerceAtLeast(0L) else 0L
                         )
                     }
                 }
@@ -90,7 +93,8 @@ class AndroidUploadSourceBridge(
                 displayName = uniqueName,
                 relativePath = uniqueName,
                 sizeBytes = queriedSize.coerceAtLeast(0L),
-                contentUri = rawUri
+                contentUri = rawUri,
+                lastModifiedMillis = queryLastModified(uri)
             )
         }
     }
@@ -253,6 +257,14 @@ class AndroidUploadSourceBridge(
             } ?: (null to 0L)
         }.getOrDefault(null to 0L)
     }
+
+    /** 0 when the provider does not know the date. */
+    private fun queryLastModified(uri: Uri): Long = runCatching {
+        val column = arrayOf(DocumentsContract.Document.COLUMN_LAST_MODIFIED)
+        context.contentResolver.query(uri, column, null, null, null)?.use { cursor ->
+            if (cursor.moveToFirst() && !cursor.isNull(0)) cursor.getLong(0).coerceAtLeast(0L) else 0L
+        }
+    }.getOrNull() ?: 0L
 
     private fun deduplicateName(name: String, used: Set<String>): String {
         if (name !in used) return name

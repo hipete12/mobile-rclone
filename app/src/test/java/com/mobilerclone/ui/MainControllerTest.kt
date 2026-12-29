@@ -710,9 +710,10 @@ class MainControllerTest {
         val workRoot = java.nio.file.Files.createTempDirectory("ctrl_cache_test").toFile()
         try {
             val fake = FakeRcloneBackend()
-            fake.files["local"]!!["Album"] = null
-            fake.files["local"]!!["Album/shot.jpg"] = ByteArray(4096) { 5 }
-            fake.files["local"]!!["Album/.img"] = null
+            fake.files["cloud"] = linkedMapOf()
+            fake.files["cloud"]!!["Album"] = null
+            fake.files["cloud"]!!["Album/shot.jpg"] = ByteArray(4096) { 5 }
+            fake.files["cloud"]!!["Album/.img"] = null
 
             val mockCompressor = object : com.mobilerclone.cache.MediaCompressionEngine {
                 override suspend fun compressImage(
@@ -788,7 +789,7 @@ class MainControllerTest {
 
             controller.start()
             advanceUntilIdle()
-            controller.navigateToPath("Album")
+            controller.openRemote("cloud", "Album")
             advanceUntilIdle()
 
             // .img folder is hidden in visibleEntries by default
@@ -1017,9 +1018,10 @@ class MainControllerTest {
         val workRoot = java.nio.file.Files.createTempDirectory("ctrl_fast_manifest_test").toFile()
         try {
             val fake = FakeRcloneBackend()
-            fake.files["local"]!!["Gallery"] = null
-            fake.files["local"]!!["Gallery/pic.jpg"] = ByteArray(2048) { 4 }
-            fake.files["local"]!!["Gallery/.img"] = null
+            fake.files["cloud"] = linkedMapOf()
+            fake.files["cloud"]!!["Gallery"] = null
+            fake.files["cloud"]!!["Gallery/pic.jpg"] = ByteArray(2048) { 4 }
+            fake.files["cloud"]!!["Gallery/.img"] = null
             val manifestJson = """
                 {
                   "schema_version": 1,
@@ -1037,8 +1039,8 @@ class MainControllerTest {
                   }
                 }
             """.trimIndent()
-            fake.files["local"]!!["Gallery/.img/.manifest.json"] = manifestJson.toByteArray()
-            fake.files["local"]!!["Gallery/.img/pic.jpg.webp"] = ByteArray(256) { 2 }
+            fake.files["cloud"]!!["Gallery/.img/.manifest.json"] = manifestJson.toByteArray()
+            fake.files["cloud"]!!["Gallery/.img/pic.jpg.webp"] = ByteArray(256) { 2 }
 
             val ioBackend = object : RcloneBackend by fake {
                 override suspend fun downloadLocal(remote: String, path: String, destLocalPath: String): Long {
@@ -1086,6 +1088,8 @@ class MainControllerTest {
             controller.start()
             advanceUntilIdle()
 
+            controller.openRemote("cloud")
+            advanceUntilIdle()
             val galleryDir = controller.state.value.visibleEntries.first { it.name == "Gallery" }
             controller.openFile(galleryDir)
             advanceUntilIdle()

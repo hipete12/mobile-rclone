@@ -50,7 +50,11 @@ data class UploadBatchItem(
     val stagedPath: String = "",
     val status: UploadItemStatus = UploadItemStatus.PENDING,
     val attempts: Int = 0,
-    val error: String = ""
+    val error: String = "",
+    /** Date of the source file, 0 when unknown. */
+    val lastModifiedMillis: Long = 0L,
+    /** Completed without an upload because the remote already had the same file. */
+    val unchanged: Boolean = false
 )
 
 @Serializable
@@ -70,6 +74,8 @@ data class UploadBatch(
     val sourceRemoteEntries: List<FileEntry> = emptyList(),
     val destLocalDirPath: String = "",
     val destTreeUri: String = "",
+    /** Upload only files that are new or differ from the copy on the remote. */
+    val onlyChanged: Boolean = false,
     val status: UploadBatchStatus = UploadBatchStatus.PREPARING,
     val dirsToCreate: List<String> = emptyList(),
     val dirsPrepared: Boolean = false,
@@ -79,6 +85,7 @@ data class UploadBatch(
     val stagedFiles: Int = 0,
     val completedFiles: Int = 0,
     val failedFiles: Int = 0,
+    val unchangedFiles: Int = 0,
     val totalBytes: Long = 0L,
     val completedBytes: Long = 0L,
     val activeFileName: String = "",
@@ -95,10 +102,26 @@ data class UploadBatch(
         get() = direction == TransferBatchDirection.DOWNLOAD
 
     val verbPresent: String
-        get() = if (isDownload) "Downloading" else "Uploading"
+        get() = when {
+            isDownload -> "Downloading"
+            onlyChanged -> "Updating"
+            else -> "Uploading"
+        }
 
     val verbPast: String
         get() = if (isDownload) "downloaded" else "uploaded"
+
+    /** Result of an update, such as "2 files uploaded, 3 already up to date". */
+    val updateSummary: String
+        get() {
+            val sent = completedFiles - unchangedFiles
+            val files = if (sent == 1) "file" else "files"
+            return when {
+                sent <= 0 -> "everything is already up to date"
+                unchangedFiles == 0 -> "$sent $files uploaded"
+                else -> "$sent $files uploaded, $unchangedFiles already up to date"
+            }
+        }
 
     val isActive: Boolean
         get() = status == UploadBatchStatus.PREPARING ||

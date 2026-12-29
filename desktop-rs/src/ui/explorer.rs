@@ -710,6 +710,20 @@ fn render_add_menu(
                 state.upload_host_paths(folders);
             }
         }
+        let tip = "Uploads only what is new or changed. Files that are the same are skipped, and \
+                   nothing on the remote is deleted.";
+        if MenuItem::new(icons::REFRESH, "Update files (changes only)…").show(ui).on_hover_text(tip).clicked() {
+            ui.close_menu();
+            if let Some(files) = rfd::FileDialog::new().pick_files() {
+                state.update_from_host_paths(files);
+            }
+        }
+        if MenuItem::new(icons::REFRESH, "Update folders (changes only)…").show(ui).on_hover_text(tip).clicked() {
+            ui.close_menu();
+            if let Some(folders) = rfd::FileDialog::new().pick_folders() {
+                state.update_from_host_paths(folders);
+            }
+        }
         if MenuItem::new(icons::DEVICE, "Upload from this device…").show(ui).clicked() {
             state.local_picker_selected.clear();
             state.load_local_picker_dir("");
@@ -769,8 +783,12 @@ fn render_view_controls(
         }
     });
 
-    let caching = state.media_cache_config.enabled;
-    let tip = if caching {
+    let caching = state.caches_folder(&state.current_remote, &state.current_path);
+    let tip = if state.is_local_storage(&state.current_remote) {
+        "Media cache. Files on this device are never cached."
+    } else if state.media_cache_config.enabled && !caching {
+        "Media cache is on, but not for this folder."
+    } else if caching {
         "Media cache is on. Small copies of pictures and videos load faster."
     } else {
         "Media cache is off. Turn it on to keep small copies of pictures and videos."
@@ -881,6 +899,7 @@ fn render_explorer_banners(
                 (TransferBatchStatus::Failed, false) => "Download failed at",
                 (TransferBatchStatus::Paused, true) => "Upload paused at",
                 (TransferBatchStatus::Paused, false) => "Download paused at",
+                (_, true) if batch.only_changed => "Updating",
                 (_, true) => "Uploading",
                 (_, false) => "Downloading",
             };

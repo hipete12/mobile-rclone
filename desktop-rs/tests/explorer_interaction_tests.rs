@@ -957,6 +957,8 @@ fn banner_buttons_act_themselves_and_the_rest_of_the_banner_opens_details() {
         active_file_transferred: 0,
         active_file_total: 0,
         speed_bytes_per_sec: 0.0,
+        only_changed: false,
+        unchanged_files: 0,
         items: Vec::new(),
     }];
 

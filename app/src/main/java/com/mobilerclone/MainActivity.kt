@@ -454,6 +454,18 @@ internal fun MobileRcloneRoot(
         }
     }
 
+    // The same pickers for an update, which skips files that are the same on the remote
+    val updateFilesLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+        if (uris.isNotEmpty()) {
+            controller.enqueueSafFiles(uris.map { it.toString() }, onlyChanged = true)
+        }
+    }
+    val updateFolderLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { treeUri ->
+        if (treeUri != null) {
+            controller.enqueueSafFolder(treeUri.toString(), onlyChanged = true)
+        }
+    }
+
     // System destination folder picker for bulk downloads (folders + files)
     val downloadFolderLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { treeUri ->
         val entries = pendingDownloadEntries
@@ -592,6 +604,8 @@ internal fun MobileRcloneRoot(
                 onRequestStoragePermission = requestAllFilesPermission,
                 onPickUploadFiles = { uploadFilesLauncher.launch(arrayOf("*/*")) },
                 onPickUploadFolder = { uploadFolderLauncher.launch(null) },
+                onPickUpdateFiles = { updateFilesLauncher.launch(arrayOf("*/*")) },
+                onPickUpdateFolder = { updateFolderLauncher.launch(null) },
                 onPickDownloadFolder = { entries ->
                     pendingDownloadEntries = entries
                     downloadFolderLauncher.launch(null)

@@ -35,6 +35,21 @@ enum class MediaKind {
     VIDEO
 }
 
+/** A remote, or one folder of it, whose pictures and videos may be cached. */
+@Serializable
+data class CacheLocation(val remote: String, val path: String = "") {
+    fun normalized() = CacheLocation(remote, cleanPath(path))
+
+    fun contains(remote: String, path: String): Boolean {
+        if (remote != this.remote) return false
+        val root = cleanPath(this.path)
+        val folder = cleanPath(path)
+        return root.isEmpty() || folder == root || folder.startsWith("$root/")
+    }
+
+    private fun cleanPath(path: String) = path.trim().trim('/')
+}
+
 /**
  * User-configurable settings for per-folder `.img` compressed media caching.
  */
@@ -50,14 +65,24 @@ data class MediaCacheConfig(
     val maxVideoSourceSizeMb: Int = DEFAULT_MAX_VIDEO_SOURCE_MB,
     val preferCachedWhenOpening: Boolean = false,
     val showHiddenCacheFolders: Boolean = false,
-    val backgroundCrawlEnabled: Boolean = true
+    val backgroundCrawlEnabled: Boolean = true,
+    /** Cache on every online remote. Otherwise only in [locations]. */
+    val allRemotes: Boolean = true,
+    val locations: List<CacheLocation> = emptyList()
 ) {
+    /** Whether caching is on for this folder. The built-in storage of this device never is. */
+    fun caches(remote: String, path: String): Boolean = enabled && covers(remote, path)
+
+    fun covers(remote: String, path: String): Boolean =
+        remote != LOCAL_REMOTE && (allRemotes || locations.any { it.contains(remote, path) })
+
     fun normalized(): MediaCacheConfig = copy(
         imageQualityPercent = imageQualityPercent.coerceIn(MIN_QUALITY_PERCENT, MAX_QUALITY_PERCENT),
         imageMaxDimensionPx = imageMaxDimensionPx.coerceIn(0, 4320),
         videoQualityPercent = videoQualityPercent.coerceIn(MIN_QUALITY_PERCENT, MAX_QUALITY_PERCENT),
         videoMaxWidthPx = videoMaxWidthPx.coerceIn(240, 2160),
-        maxVideoSourceSizeMb = maxVideoSourceSizeMb.coerceIn(0, 2048)
+        maxVideoSourceSizeMb = maxVideoSourceSizeMb.coerceIn(0, 2048),
+        locations = locations.filter { it.remote != LOCAL_REMOTE }.map { it.normalized() }.distinct()
     )
 
     val maxVideoSourceBytes: Long
@@ -79,6 +104,7 @@ data class MediaCacheConfig(
         "${sanitizeCachePrefix(sourceName)}.poster.${if (imageAlgorithm == ImageCompressionAlgorithm.JPEG) "jpg" else "webp"}"
 
     companion object {
+        const val LOCAL_REMOTE = "local"
         const val MIN_QUALITY_PERCENT = 10
         const val MAX_QUALITY_PERCENT = 95
         const val DEFAULT_IMAGE_QUALITY = 60
