@@ -176,6 +176,7 @@ pub fn render_image_viewer(
                         .fill(ThemePalette::DARK.media_scrim)
                         .inner_margin(egui::Margin::symmetric(12, 8))
                         .show(ui, |ui| {
+                            crate::ui::widgets::use_media_style(ui);
                             ui.horizontal(|ui| {
                                 if ui.add(Btn::ghost("Back").icon(icons::BACK)).clicked() {
                                     state.close_image_viewer();
@@ -263,6 +264,7 @@ pub fn render_image_viewer(
                         .fill(ThemePalette::DARK.media_scrim)
                         .inner_margin(egui::Margin::symmetric(10, 6))
                         .show(ui, |ui| {
+                            crate::ui::widgets::use_media_style(ui);
                             if viewer_snap.entries.len() > 1 {
                                 ui.horizontal(|ui| {
                                     if ui

@@ -7,6 +7,7 @@
 //! To add a state, append a [`Step`] to [`STATE_STEPS`]. Every state step starts from a clean app:
 //! no dialog, selection, message or injected data left over.
 
+use super::tour_gallery::{self, Gallery};
 use super::{icons, DesktopApp};
 use crate::models::{
     AppTab, ClipboardEntry, ClipboardMode, ClipboardState, DesktopBatchItem, DesktopTransferBatch,
@@ -41,6 +42,7 @@ struct Step {
     /// Frames to wait before the capture, for layout and loading to settle.
     frames: u32,
     ready: fn(&DesktopApp) -> bool,
+    gallery: Option<Gallery>,
 }
 
 impl Step {
@@ -52,6 +54,7 @@ impl Step {
             button: PointerButton::Primary,
             frames: 6,
             ready: settled,
+            gallery: None,
         }
     }
     const fn click(mut self, targets: &'static [&'static str]) -> Self {
@@ -61,6 +64,14 @@ impl Step {
     const fn right_click(mut self, targets: &'static [&'static str]) -> Self {
         self.click = targets;
         self.button = PointerButton::Secondary;
+        self
+    }
+    const fn gallery(mut self, page: Gallery) -> Self {
+        self.gallery = Some(page);
+        self
+    }
+    const fn frames(mut self, frames: u32) -> Self {
+        self.frames = frames;
         self
     }
     const fn ready(mut self, ready: fn(&DesktopApp) -> bool) -> Self {
@@ -156,6 +167,7 @@ const BASE_STEPS: &[Step] = &[
             None => false,
         }
     })
+    .frames(30)
     .ready(|app| settled(app) && app.state.in_flight_viewer_images.is_empty()),
     Step::new("12_light_mode.png", |app| {
         app.state.close_image_viewer();
@@ -180,7 +192,7 @@ const STATE_STEPS: &[Step] = &[
     Step::new("23_row_more_menu.png", |_| true).click(&[icons::MORE]),
     Step::new("24_sort_menu.png", |_| true).click(&["Sort", icons::SORT]),
     Step::new("25_add_menu.png", |_| true).click(&["Add", icons::ADD]),
-    Step::new("26_remote_select_open.png", |_| true).click(&[icons::CARET_DOWN]),
+    Step::new("26_remote_select_open.png", |_| true).click(&["local"]),
     Step::new("27_rename_dialog.png", |app| {
         let Some(entry) = longest_name(app) else {
             return false;
@@ -344,6 +356,9 @@ const STATE_STEPS: &[Step] = &[
         });
         true
     }),
+    // The component kit itself
+    Step::new("90_kit_controls.png", |_| true).gallery(Gallery::Controls),
+    Step::new("91_kit_dialog.png", |_| true).gallery(Gallery::Dialog),
 ];
 
 // ---------------------------------------------------------------------------------------------
@@ -671,7 +686,8 @@ fn find_text(ctx: &Context, needles: &[&str]) -> Option<Pos2> {
             background.extend(layers.iter().copied());
             background.iter().find_map(|layer| {
                 g.get(*layer)?.all_entries().find_map(|clipped| {
-                    walk(&clipped.shape, needle).filter(|p| content.contains(*p))
+                    walk(&clipped.shape, needle)
+                        .filter(|p| content.contains(*p) && clipped.clip_rect.contains(*p))
                 })
             })
         })
@@ -725,6 +741,9 @@ fn drive(app: &mut DesktopApp, tour: &mut TourRunner, ctx: &Context) {
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         return;
     };
+    if let Some(page) = step.gallery {
+        tour_gallery::show(ctx, page);
+    }
     if is_state {
         // Polling the backend would replace the injected transfers.
         app.last_transfer_poll = Instant::now();

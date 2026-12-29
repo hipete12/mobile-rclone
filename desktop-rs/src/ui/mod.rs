@@ -6,6 +6,7 @@ pub mod image_viewer;
 pub mod progress_detail;
 pub mod remotes;
 mod tour;
+mod tour_gallery;
 pub mod transfers;
 pub mod widgets;
 

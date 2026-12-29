@@ -871,7 +871,12 @@ fn desktop_app_startup_installs_fonts_that_render_chinese_file_names() {
             });
         });
         for sample in ["中文资料库", "繁體中文", "日本語フォルダ", "한국어"] {
-            for font_id in [egui::FontId::proportional(14.0), egui::FontId::monospace(14.0)] {
+            for font_id in [
+                egui::FontId::proportional(14.0),
+                egui::FontId::monospace(14.0),
+                mobile_rclone_desktop::theme::medium(14.0),
+                mobile_rclone_desktop::theme::semibold(14.0),
+            ] {
                 assert!(
                     ctx.fonts(|f| f.has_glyphs(&font_id, sample)),
                     "{sample:?} would render as empty boxes with {font_id:?} in {mode:?} mode"

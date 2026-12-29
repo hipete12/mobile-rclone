@@ -761,9 +761,11 @@ pub fn card_frame(ui: &Ui) -> Frame {
         .inner_margin(Margin::same(SPACE_LG as i8))
 }
 
-/// Columns and column width for a grid of equal cards at least `min_w` wide that spans `avail`.
-pub fn grid_columns(avail: f32, min_w: f32, gap: f32) -> (usize, f32) {
-    let cols = (((avail + gap) / (min_w + gap)).floor() as usize).max(1);
+/// Columns and column width for a grid of `count` equal cards at least `min_w` wide that spans
+/// `avail`; a few cards stretch instead of leaving empty columns.
+pub fn grid_columns(avail: f32, min_w: f32, gap: f32, count: usize) -> (usize, f32) {
+    let fit = ((avail + gap) / (min_w + gap)).floor() as usize;
+    let cols = fit.min(count).max(1);
     (cols, (avail - gap * (cols as f32 - 1.0)) / cols as f32)
 }
 
@@ -779,7 +781,7 @@ pub fn card_grid(
 ) {
     let gap = SPACE_MD;
     let avail = ui.available_width();
-    let (cols, w) = grid_columns(avail, min_w, gap);
+    let (cols, w) = grid_columns(avail, min_w, gap, count);
     let rows = count.div_ceil(cols);
     for row in 0..rows {
         let (rect, _) = ui.allocate_exact_size(vec2(avail, height), Sense::hover());
@@ -817,7 +819,8 @@ pub fn paint_row_bg(ui: &Ui, rect: Rect, response: &Response, selected: bool) {
 }
 
 /// Full-width list row, `height` high, with hover and selected states. Content is laid out left
-/// to right, vertically centred, 12 px in from both ends. Buttons inside keep working.
+/// to right, vertically centred, 12 px in from both ends. Buttons inside keep working. Set
+/// `ui.spacing_mut().item_spacing.y` to 0 to 2 before a list: the default gap is for form fields.
 pub fn list_row<R>(
     ui: &mut Ui,
     height: f32,
@@ -833,6 +836,12 @@ pub fn list_row<R>(
             .layout(Layout::left_to_right(Align::Center)),
     );
     InnerResponse::new(add(&mut content), response)
+}
+
+/// Switches `ui` to the dark style in both modes, for controls that float over pictures. Fill the
+/// area behind them with `ThemePalette::media_scrim`.
+pub fn use_media_style(ui: &mut Ui) {
+    *ui.visuals_mut() = crate::theme::dark_visuals();
 }
 
 /// Navigation entry: icon, label and right-aligned count, accented while `active`. Fills the
@@ -883,7 +892,13 @@ pub fn nav_item(
         pos2(rect.left() + 36.0, rect.top()),
         pos2(right, rect.bottom()),
     );
-    if paint_text(ui, text_rect, label, medium(FONT_BUTTON), text, Align::Min) {
+    // Main destinations are taller and heavier than the places listed below them.
+    let font = if height > CONTROL_H || active {
+        medium(FONT_BUTTON)
+    } else {
+        regular(FONT_BUTTON)
+    };
+    if paint_text(ui, text_rect, label, font, text, Align::Min) {
         response.on_hover_text(label)
     } else {
         response
@@ -1158,8 +1173,26 @@ pub fn slider_row<Num: egui::emath::Numeric>(
             ui.add_sized(vec2(value_w, CONTROL_H_SM), drag);
         });
         ui.spacing_mut().slider_width = w;
+        ui.visuals_mut().selection.bg_fill = p.accent_primary_btn;
+        ui.visuals_mut().widgets.inactive.bg_fill = p.progress_track;
+        ui.visuals_mut().widgets.hovered.bg_fill = p.progress_track;
+        let v = &mut ui.visuals_mut().widgets;
+        for state in [&mut v.inactive, &mut v.hovered, &mut v.active] {
+            state.fg_stroke = Stroke::NONE;
+        }
         ui.spacing_mut().interact_size.y = 24.0;
-        let mut response = ui.add(egui::Slider::new(value, range).show_value(false));
+        let mut response = ui.add(egui::Slider::new(value, range.clone()).show_value(false));
+        // The stock handle looks like the rail: cover it with an accent one.
+        let (lo, hi) = (range.start().to_f64(), range.end().to_f64());
+        if hi > lo {
+            let t = ((value.to_f64() - lo) / (hi - lo)).clamp(0.0, 1.0) as f32;
+            let r = response.rect.height() / 2.5;
+            let rail = response.rect.x_range().shrink(r);
+            let center = pos2(egui::lerp(rail.min..=rail.max, t), response.rect.center().y);
+            let r = if response.hovered() || response.dragged() { r } else { r - 1.0 };
+            ui.painter().circle_filled(center, r + 0.5, p.accent_primary_btn);
+            ui.painter().circle_filled(center, r - 4.5, p.on_accent);
+        }
         if value.to_f64() != before {
             response.mark_changed();
         }
@@ -1248,7 +1281,7 @@ impl<'a> TextInput<'a> {
             .font(font)
             .hint_text(egui::RichText::new(self.hint).color(p.text_faint))
             .password(self.password)
-            .margin(Margin::symmetric(10, 6))
+            .margin(Margin::symmetric(12, 6))
             .min_size(vec2(0.0, CONTROL_H))
             .vertical_align(Align::Center)
             .desired_width(f32::INFINITY);
@@ -1286,7 +1319,7 @@ pub fn text_area(ui: &mut Ui, value: &mut String, hint: &str, rows: usize) -> Re
         egui::TextEdit::multiline(value)
             .font(FontId::monospace(13.0))
             .hint_text(egui::RichText::new(hint).color(p.text_faint))
-            .margin(Margin::symmetric(10, 8))
+            .margin(Margin::symmetric(12, 8))
             .desired_rows(rows)
             .desired_width(f32::INFINITY),
     )

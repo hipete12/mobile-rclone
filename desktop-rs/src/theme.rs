@@ -372,6 +372,12 @@ fn build_visuals(p: &ThemePalette) -> Visuals {
     v
 }
 
+/// Dark visuals regardless of the current mode, for controls over pictures.
+pub fn dark_visuals() -> Visuals {
+    build_visuals(&ThemePalette::DARK)
+}
+
+/// Installs the style for `mode` on `ctx`.
 pub fn apply_theme(ctx: &egui::Context, mode: ThemeMode) {
     let p = ThemePalette::for_mode(mode);
     let mut style = (*ctx.style()).clone();
