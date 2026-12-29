@@ -1,7 +1,7 @@
 use egui::{Context, FontFamily, RawInput, Rect};
 use mobile_rclone_desktop::fonts::{
     build_multilingual_font_definitions, check_missing_chars, find_best_parseable_face,
-    install_multilingual_fonts,
+    install_multilingual_fonts, ui_families,
 };
 
 #[test]
@@ -51,8 +51,8 @@ fn multilingual_fonts_load_and_cover_chinese_japanese_korean_and_unicode() {
         ("Symbols & Circled Numbers", "★ → ← ✓ × • ① ② ③"),
     ];
 
-    // Check BOTH Proportional (Explorer / UI) and Monospace (Text Editor)!
-    for family in [FontFamily::Proportional, FontFamily::Monospace] {
+    // Every UI weight (regular, medium, semibold) and Monospace (text editor)
+    for family in ui_families().into_iter().chain([FontFamily::Monospace]) {
         for (label, text) in samples {
             let missing = check_missing_chars(&defs, family.clone(), text);
             assert!(
@@ -75,12 +75,40 @@ fn multilingual_fonts_load_and_cover_chinese_japanese_korean_and_unicode() {
     let out = ctx.run(input, |ctx| {
         egui::CentralPanel::default().show(ctx, |ui| {
             for (_, text) in samples {
-                ui.label(text);
+                for family in ui_families() {
+                    ui.label(egui::RichText::new(text).family(family));
+                }
                 ui.monospace(text);
             }
         });
     });
     assert!(!out.shapes.is_empty(), "egui must emit rendered text shapes");
+}
+
+/// Icons must come from the bundled icon font in every weight. A text font that also maps an
+/// icon's code point would silently draw a different glyph.
+#[test]
+fn every_icon_resolves_to_the_bundled_icon_font_in_all_ui_families() {
+    use ab_glyph::{Font, FontRef, GlyphId};
+    use mobile_rclone_desktop::ui::icons;
+
+    let (defs, _) = build_multilingual_font_definitions();
+    for family in ui_families() {
+        for icon in icons::ALL {
+            for ch in icon.chars() {
+                let first = defs.families[&family].iter().find(|key| {
+                    let data = &defs.font_data[*key];
+                    FontRef::try_from_slice_and_index(&data.font, data.index)
+                        .is_ok_and(|f| f.glyph_id(ch) != GlyphId(0))
+                });
+                assert_eq!(
+                    first.map(String::as_str),
+                    Some("phosphor"),
+                    "icon {ch:?} in {family:?}"
+                );
+            }
+        }
+    }
 }
 
 #[test]
