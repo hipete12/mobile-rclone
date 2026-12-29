@@ -521,27 +521,35 @@ async fn hundreds_of_stuck_transfers_do_not_block_other_calls() {
     use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     const FILES: usize = 600;
+    // Windows refuses connections when more than about 200 wait for the same server.
+    const SERVERS: usize = 8;
 
-    // Tells the size of every file, but never sends one.
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}/", listener.local_addr().unwrap());
+    // Servers that tell the size of every file, but never send one. They have their own threads.
+    let server = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
     let connected = Arc::new(AtomicUsize::new(0));
-    let count = Arc::clone(&connected);
-    tokio::spawn(async move {
-        while let Ok((mut socket, _)) = listener.accept().await {
-            let count = Arc::clone(&count);
-            tokio::spawn(async move {
-                let mut request = [0u8; 4096];
-                while let Ok(n @ 1..) = socket.read(&mut request).await {
-                    if request[..n].starts_with(b"HEAD") {
-                        let _ = socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n").await;
-                    } else {
-                        count.fetch_add(1, Ordering::Relaxed);
+    let mut urls = Vec::new();
+    for _ in 0..SERVERS {
+        let bind = server.spawn(tokio::net::TcpListener::bind("127.0.0.1:0"));
+        let listener = bind.await.unwrap().unwrap();
+        urls.push(format!("http://{}/", listener.local_addr().unwrap()));
+        let count = Arc::clone(&connected);
+        server.spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let count = Arc::clone(&count);
+                tokio::spawn(async move {
+                    let mut request = [0u8; 4096];
+                    while let Ok(n @ 1..) = socket.read(&mut request).await {
+                        if request[..n].starts_with(b"HEAD") {
+                            let head = b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n";
+                            let _ = socket.write_all(head).await;
+                        } else {
+                            count.fetch_add(1, Ordering::Relaxed);
+                        }
                     }
-                }
-            });
-        }
-    });
+                });
+            }
+        });
+    }
 
     let backend: Arc<dyn RcloneBackend> =
         Arc::new(FfiRcloneBackend::load(Some(&bridge_lib_path())).expect("load FfiRcloneBackend"));
@@ -549,10 +557,10 @@ async fn hundreds_of_stuck_transfers_do_not_block_other_calls() {
     let paths = DesktopPaths::resolve(Some(data.path()), Some(local.path()));
     let (vault, root) = (paths.vault_path(), local.path().to_string_lossy().into_owned());
     backend.init(&vault.to_string_lossy(), "", &root).await.expect("init");
-    backend
-        .save_remote("stuck", "http", &BTreeMap::from([("url".to_string(), url)]), &[])
-        .await
-        .expect("save remote");
+    for (i, url) in urls.into_iter().enumerate() {
+        let params = BTreeMap::from([("url".to_string(), url)]);
+        backend.save_remote(&format!("stuck{i}"), "http", &params, &[]).await.expect("save remote");
+    }
     backend.set_transfer_limits(1000, 1000).await.unwrap();
 
     let mut running = tokio::task::JoinSet::new();
@@ -561,28 +569,36 @@ async fn hundreds_of_stuck_transfers_do_not_block_other_calls() {
         let dest = local.path().join(format!("{i}.bin")).to_string_lossy().into_owned();
         running.spawn(async move {
             let (path, id) = (format!("{i}.bin"), format!("stuck#{i}"));
-            backend.download_local_tracked_with_id("stuck", &path, &dest, &id, true).await
+            let remote = format!("stuck{}", i % SERVERS);
+            backend.download_local_tracked_with_id(&remote, &path, &dest, &id, true).await
         });
     }
+    // Browsing has to stay quick while they start, too.
+    let limit = Duration::from_secs(2);
     let all_connected = async {
         while connected.load(Ordering::Relaxed) < FILES {
+            let listed = tokio::time::timeout(limit, backend.list("local", "")).await;
+            listed.expect("browsing is blocked while transfers start").expect("list");
+            if let Some(ended) = running.try_join_next() {
+                panic!("a download ended early: {:?}", ended.unwrap());
+            }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     };
     let waited = tokio::time::timeout(Duration::from_secs(20), all_connected).await;
     assert!(waited.is_ok(), "only {} files at once", connected.load(Ordering::Relaxed));
 
-    let limit = Duration::from_secs(10);
     let listed = tokio::time::timeout(limit, backend.list("local", "")).await;
     listed.expect("browsing is blocked").expect("list");
     for i in 0..FILES {
         let cancelled = tokio::time::timeout(limit, backend.cancel_transfer(&format!("stuck#{i}"))).await;
         cancelled.expect("cancelling is blocked").expect("cancel");
     }
-    let finished = tokio::time::timeout(limit, async {
+    let finished = tokio::time::timeout(Duration::from_secs(10), async {
         while let Some(result) = running.join_next().await {
             assert!(result.unwrap().is_err());
         }
     });
     finished.await.expect("cancelled transfers end");
+    server.shutdown_background();
 }

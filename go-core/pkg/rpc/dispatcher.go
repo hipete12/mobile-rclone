@@ -27,10 +27,17 @@ type Dispatcher struct {
 	eng     *engine.Engine
 	oauthMu sync.Mutex
 	oauth   *oauth.LoopbackServer
+	// Calls made with start_call wait here until finished_call picks up their result.
+	finished chan finishedCall
+}
+
+type finishedCall struct {
+	ID       uint64 `json:"id"`
+	Response string `json:"response"`
 }
 
 func NewDispatcher() *Dispatcher {
-	return &Dispatcher{}
+	return &Dispatcher{finished: make(chan finishedCall)}
 }
 
 func (d *Dispatcher) getEngine() (*engine.Engine, error) {
@@ -85,6 +92,26 @@ func (d *Dispatcher) dispatchInner(method string, payload []byte) (any, error) {
 	ctx := context.Background()
 
 	switch method {
+	// start_call returns at once and finished_call waits for the next result of a started call. A
+	// thread that waits inside Go is expensive: on Windows, hundreds of them block each other and
+	// every other call for seconds to minutes.
+	case "start_call":
+		var req struct {
+			ID      uint64 `json:"id"`
+			Method  string `json:"method"`
+			Payload string `json:"payload"`
+		}
+		if err := unmarshalPayload(payload, &req); err != nil {
+			return nil, err
+		}
+		go func() {
+			d.finished <- finishedCall{ID: req.ID, Response: d.Dispatch(req.Method, req.Payload)}
+		}()
+		return map[string]any{"started": true}, nil
+
+	case "finished_call":
+		return <-d.finished, nil
+
 	case "init":
 		var req struct {
 			VaultPath        string `json:"vault_path"`

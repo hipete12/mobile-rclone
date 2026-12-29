@@ -8,11 +8,13 @@ use libloading::{Library, Symbol};
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use thiserror::Error;
+use tokio::sync::oneshot;
 
 #[derive(Debug, Error)]
 pub enum BackendError {
@@ -229,6 +231,7 @@ struct NativeBridge {
     call_json: GoCallJsonFn,
     read_handle_bytes: GoReadHandleBytesFn,
     free_ptr: GoFreeFn,
+    started: StartedCalls,
 }
 
 // Safety: The Go c-shared runtime and rpc.Dispatcher are fully thread-safe.
@@ -271,6 +274,7 @@ impl NativeBridge {
                         call_json,
                         read_handle_bytes,
                         free_ptr,
+                        started: StartedCalls::default(),
                     });
                     let _ = LOADED_BRIDGE.set(Arc::clone(&bridge));
                     return Ok(LOADED_BRIDGE.get().cloned().unwrap_or(bridge));
@@ -367,17 +371,70 @@ pub fn resolve_library_candidates(explicit_path: Option<&Path>) -> Vec<PathBuf> 
     paths
 }
 
-/// Calls that last as long as a file transfer don't use Tokio's shared threads. There is a limited
-/// number of those, and many transfers would leave none for browsing or for cancelling.
-async fn on_own_thread<T: Send + 'static>(run: impl FnOnce() -> T + Send + 'static) -> BackendResult<T> {
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    std::thread::Builder::new()
-        .name("file-transfer".to_string())
-        .spawn(move || {
-            let _ = tx.send(run());
-        })
-        .map_err(|e| BackendError::Ffi(format!("too many files at once for this computer: {}", e)))?;
-    rx.await.map_err(|_| BackendError::Ffi("the transfer stopped unexpectedly".to_string()))
+/// Results of calls that were started and not waited for on a thread of their own.
+#[derive(Default)]
+struct StartedCalls {
+    next_id: AtomicU64,
+    waiting: Mutex<HashMap<u64, oneshot::Sender<String>>>,
+    collector: std::sync::Once,
+}
+
+#[derive(Deserialize)]
+struct FinishedCall {
+    id: u64,
+    response: String,
+}
+
+impl NativeBridge {
+    /// For calls that last as long as a file transfer. Only one thread waits for all of them, so any
+    /// number of transfers leaves the app free to browse and to cancel.
+    async fn dispatch_started(self: Arc<Self>, method: &str, payload_json: &str) -> BackendResult<String> {
+        let calls = &self.started;
+        calls.collector.call_once(|| {
+            let bridge = Arc::clone(&self);
+            std::thread::spawn(move || bridge.collect_results());
+        });
+        let id = calls.next_id.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = oneshot::channel();
+        calls.waiting.lock().unwrap().insert(id, tx);
+        let request = json!({ "id": id, "method": method, "payload": payload_json });
+        let started = self.dispatch_raw("start_call", &request.to_string()).and_then(|raw| open_envelope("start_call", &raw));
+        if let Err(err) = started {
+            calls.waiting.lock().unwrap().remove(&id);
+            return Err(err);
+        }
+        rx.await.map_err(|_| BackendError::Ffi(format!("{method} stopped unexpectedly")))
+    }
+
+    fn collect_results(&self) {
+        loop {
+            let next = self
+                .dispatch_raw("finished_call", "{}")
+                .and_then(|raw| open_envelope("finished_call", &raw))
+                .and_then(|data| Ok(serde_json::from_value::<FinishedCall>(data)?));
+            match next {
+                Ok(done) => {
+                    let waiting = self.started.waiting.lock().unwrap().remove(&done.id);
+                    if let Some(tx) = waiting {
+                        let _ = tx.send(done.response);
+                    }
+                }
+                Err(err) => {
+                    eprintln!("[backend] lost the result of a call: {err}");
+                    std::thread::sleep(std::time::Duration::from_secs(1));
+                }
+            }
+        }
+    }
+}
+
+fn open_envelope(method: &str, raw: &str) -> BackendResult<Value> {
+    let env: RpcEnvelope = serde_json::from_str(raw)?;
+    if !env.ok {
+        let error = env.error.unwrap_or_else(|| format!("Unknown error in {}", method));
+        return Err(BackendError::Remote(error));
+    }
+    Ok(env.data.unwrap_or(Value::Object(Default::default())))
 }
 
 #[derive(Clone)]
@@ -396,22 +453,14 @@ impl FfiRcloneBackend {
         let bridge = Arc::clone(&self.bridge);
         let method_owned = method.to_string();
         let payload_str = serde_json::to_string(&payload)?;
-        let run = move || bridge.dispatch_raw(&method_owned, &payload_str);
         let raw = if matches!(method, "download_local" | "upload_local") {
-            on_own_thread(run).await?
+            bridge.dispatch_started(method, &payload_str).await?
         } else {
-            tokio::task::spawn_blocking(run)
+            tokio::task::spawn_blocking(move || bridge.dispatch_raw(&method_owned, &payload_str))
                 .await
-                .map_err(|e| BackendError::Ffi(format!("blocking task join error: {}", e)))?
-        }?;
-        let env: RpcEnvelope = serde_json::from_str(&raw)?;
-        if !env.ok {
-            return Err(BackendError::Remote(
-                env.error
-                    .unwrap_or_else(|| format!("Unknown error in {}", method)),
-            ));
-        }
-        Ok(env.data.unwrap_or(Value::Object(Default::default())))
+                .map_err(|e| BackendError::Ffi(format!("blocking task join error: {}", e)))??
+        };
+        open_envelope(method, &raw)
     }
 
     async fn call<T: DeserializeOwned>(&self, method: &str, payload: Value) -> BackendResult<T> {
