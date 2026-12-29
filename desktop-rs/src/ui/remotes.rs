@@ -2,8 +2,7 @@ use crate::helpers::preview_rclone_conf;
 use crate::models::CryptSetupRequest;
 use crate::state::DesktopAppState;
 use crate::theme::{
-    ACCENT_AMBER, ACCENT_DANGER, ACCENT_PRIMARY, ACCENT_TEAL, BG_CARD, BG_SURFACE, BG_SURFACE_ALT,
-    BORDER_SUBTLE, TEXT_MUTED,
+    ThemePalette, ACCENT_AMBER, ACCENT_DANGER, ACCENT_PRIMARY, ACCENT_TEAL, TEXT_MUTED,
 };
 use egui::{Align, Color32, CornerRadius, Layout, RichText, Stroke, Vec2};
 use std::collections::{BTreeMap, HashSet};
@@ -98,6 +97,7 @@ pub fn render_remotes_screen(
     state: &mut DesktopAppState,
     dialogs: &mut RemotesDialogState,
 ) {
+    let palette = ThemePalette::for_mode(state.theme_mode);
     // Sync async helper results into open modals
     if let Some((name, params)) = state.loaded_edit_config.take() {
         if dialogs.editing_name.as_deref() == Some(name.as_str()) {
@@ -128,20 +128,24 @@ pub fn render_remotes_screen(
 
     // Compact top header
     egui::Frame::new()
-        .fill(BG_SURFACE)
+        .fill(palette.bg_surface)
         .inner_margin(egui::Margin::symmetric(12, 8))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Remotes & Post-Quantum Vault").strong().size(16.0));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui
-                        .button(RichText::new("+ Add Remote").color(ACCENT_PRIMARY).strong())
+                        .button(
+                            RichText::new("+ Add Remote")
+                                .color(palette.accent_primary)
+                                .strong(),
+                        )
                         .clicked()
                     {
                         dialogs.open_add_remote(state);
                     }
                     if ui
-                        .button(RichText::new("🔒 Guided Crypt").color(ACCENT_TEAL))
+                        .button(RichText::new("🔒 Guided Crypt").color(palette.accent_teal))
                         .clicked()
                     {
                         dialogs.open_crypt_wizard(state);
@@ -168,8 +172,8 @@ pub fn render_remotes_screen(
 
     // Compact PQ Vault status summary card
     egui::Frame::new()
-        .fill(Color32::from_rgb(16, 40, 44))
-        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(24, 92, 84)))
+        .fill(palette.teal_banner_bg)
+        .stroke(Stroke::new(1.0_f32, palette.teal_banner_stroke))
         .corner_radius(CornerRadius::same(10))
         .inner_margin(10.0)
         .show(ui, |ui| {
@@ -177,7 +181,7 @@ pub fn render_remotes_screen(
                 ui.label(
                     RichText::new("🛡 Post-Quantum Vault Active")
                         .strong()
-                        .color(ACCENT_TEAL),
+                        .color(palette.accent_teal),
                 );
                 let kem = if state.security.vault_kem.is_empty() {
                     "ML-KEM-1024 + X25519"
@@ -195,7 +199,7 @@ pub fn render_remotes_screen(
                         kem, aead
                     ))
                     .small()
-                    .color(TEXT_MUTED),
+                    .color(palette.text_muted),
                 );
             });
         });
@@ -225,8 +229,8 @@ pub fn render_remotes_screen(
             };
 
             egui::Frame::new()
-                .fill(BG_CARD)
-                .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                .fill(palette.bg_card)
+                .stroke(Stroke::new(1.0_f32, palette.border_subtle))
                 .corner_radius(CornerRadius::same(10))
                 .inner_margin(12.0)
                 .show(ui, |ui| {
@@ -243,21 +247,21 @@ pub fn render_remotes_screen(
                             ui.horizontal(|ui| {
                                 ui.label(RichText::new(&remote.name).strong().size(15.0));
                                 egui::Frame::new()
-                                    .fill(BG_SURFACE_ALT)
+                                    .fill(palette.bg_surface_alt)
                                     .corner_radius(CornerRadius::same(4))
                                     .inner_margin(egui::Margin::symmetric(6, 1))
                                     .show(ui, |ui| {
                                         ui.label(
                                             RichText::new(&remote.r#type)
                                                 .small()
-                                                .color(ACCENT_PRIMARY),
+                                                .color(palette.accent_primary),
                                         );
                                     });
                                 if remote.has_custom_endpoint {
                                     ui.label(
                                         RichText::new("Custom Endpoint")
                                             .small()
-                                            .color(ACCENT_AMBER),
+                                            .color(palette.accent_amber),
                                     );
                                 }
                             });
@@ -270,13 +274,13 @@ pub fn render_remotes_screen(
                             } else {
                                 "Configured in PQ vault".to_string()
                             };
-                            ui.label(RichText::new(subtitle).small().color(TEXT_MUTED));
+                            ui.label(RichText::new(subtitle).small().color(palette.text_muted));
                         });
 
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if !remote.is_default_local
                                 && ui
-                                    .button(RichText::new("Delete").color(ACCENT_DANGER))
+                                    .button(RichText::new("Delete").color(palette.accent_danger))
                                     .clicked()
                             {
                                 dialogs.delete_remote_target = Some(remote.name.clone());
@@ -288,7 +292,11 @@ pub fn render_remotes_screen(
                                 state.test_remote(&remote.name);
                             }
                             if ui
-                                .button(RichText::new("Open").color(ACCENT_PRIMARY).strong())
+                                .button(
+                                    RichText::new("Open")
+                                        .color(palette.accent_primary)
+                                        .strong(),
+                                )
                                 .clicked()
                             {
                                 state.open_remote(&remote.name, "");
@@ -299,7 +307,8 @@ pub fn render_remotes_screen(
                     if let Some(missing_base) = missing_crypt_base {
                         ui.add_space(6.0);
                         egui::Frame::new()
-                            .fill(Color32::from_rgb(60, 24, 24))
+                            .fill(palette.danger_banner_bg)
+                            .stroke(Stroke::new(1.0_f32, palette.danger_banner_stroke))
                             .corner_radius(CornerRadius::same(6))
                             .inner_margin(6.0)
                             .show(ui, |ui| {
@@ -309,7 +318,7 @@ pub fn render_remotes_screen(
                                         missing_base, remote.target_remote, missing_base
                                     ))
                                     .small()
-                                    .color(ACCENT_AMBER),
+                                    .color(palette.accent_amber),
                                 );
                             });
                     }

@@ -5,15 +5,19 @@ use std::time::SystemTime;
 
 /// Launches a file or HTTP stream URL with either the user's configured "Always use this app"
 /// executable or the operating system's default handler.
-pub fn open_target(target: &str, custom_app: Option<&str>) -> Result<(), String> {
+pub fn open_target(
+    target: &str,
+    custom_app: Option<&str>,
+) -> Result<Option<std::process::Child>, String> {
     if let Some(app_cmd) = custom_app.map(str::trim).filter(|s| !s.is_empty()) {
-        Command::new(app_cmd)
+        let child = Command::new(app_cmd)
             .arg(target)
             .spawn()
             .map_err(|e| format!("Failed to launch '{}': {}", app_cmd, e))?;
-        Ok(())
+        Ok(Some(child))
     } else {
-        open::that_detached(target).map_err(|e| format!("Failed to open '{}': {}", target, e))
+        open::that_detached(target).map_err(|e| format!("Failed to open '{}': {}", target, e))?;
+        Ok(None)
     }
 }
 

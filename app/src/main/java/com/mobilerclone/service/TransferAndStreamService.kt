@@ -38,11 +38,13 @@ class TransferAndStreamService : Service() {
         const val ACTION_STOP_STREAM = "com.mobilerclone.action.STOP_STREAM"
         const val ACTION_SYNC_TRANSFERS = "com.mobilerclone.action.SYNC_TRANSFERS"
         const val EXTRA_STREAM_TITLE = "extra_stream_title"
+        const val EXTRA_STREAM_TOKEN = "extra_stream_token"
 
-        fun notifyStreamActive(context: Context, fileName: String) {
+        fun notifyStreamActive(context: Context, fileName: String, token: String = "") {
             val intent = Intent(context, TransferAndStreamService::class.java).apply {
                 action = ACTION_START_STREAM
                 putExtra(EXTRA_STREAM_TITLE, fileName)
+                putExtra(EXTRA_STREAM_TOKEN, token)
             }
             context.startForegroundService(intent)
         }
@@ -58,13 +60,14 @@ class TransferAndStreamService : Service() {
             val intent = Intent(context, TransferAndStreamService::class.java).apply {
                 action = ACTION_STOP_STREAM
             }
-            context.startService(intent)
+            runCatching { context.startService(intent) }
         }
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var pollJob: Job? = null
     private var activeStreamTitle: String? = null
+    private var activeStreamToken: String? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -77,11 +80,18 @@ class TransferAndStreamService : Service() {
         when (intent?.action) {
             ACTION_START_STREAM -> {
                 activeStreamTitle = intent.getStringExtra(EXTRA_STREAM_TITLE) ?: "Media stream"
+                activeStreamToken = intent.getStringExtra(EXTRA_STREAM_TOKEN)?.takeIf { it.isNotBlank() }
                 promoteForeground("Streaming $activeStreamTitle", "Local HTTP range stream active")
                 startPollingTransfers()
             }
             ACTION_STOP_STREAM -> {
+                val tok = activeStreamToken
                 activeStreamTitle = null
+                activeStreamToken = null
+                if (!tok.isNullOrBlank()) {
+                    val app = application as MobileRcloneApp
+                    scope.launch { runCatching { app.backend.revokeStream(tok) } }
+                }
                 startPollingTransfers()
             }
             ACTION_SYNC_TRANSFERS, null -> {
@@ -118,9 +128,9 @@ class TransferAndStreamService : Service() {
                         UploadBatchStatus.PREPARING ->
                             "Preparing ${primaryBatch.title}…"
                         UploadBatchStatus.QUEUED ->
-                            "Upload queued: ${primaryBatch.title} (${primaryBatch.completedFiles}/${primaryBatch.totalFiles})"
+                            "${if (primaryBatch.isDownload) "Download" else "Upload"} queued: ${primaryBatch.title} (${primaryBatch.completedFiles}/${primaryBatch.totalFiles})"
                         else ->
-                            "Uploading ${primaryBatch.title} (${primaryBatch.completedFiles}/${primaryBatch.totalFiles} files)"
+                            "${primaryBatch.verbPresent} ${primaryBatch.title} (${primaryBatch.completedFiles}/${primaryBatch.totalFiles} files)"
                     }
                     running.isNotEmpty() && streamName != null ->
                         "${running.size} transfer(s) & streaming $streamName"
@@ -142,12 +152,12 @@ class TransferAndStreamService : Service() {
                                 add(primaryBatch.statusDetail)
                             }
                         }
-                        parts.joinToString(" • ").ifBlank { "Resumable upload active" }
+                        parts.joinToString(" • ").ifBlank { "Resumable transfer active" }
                     }
                     running.isNotEmpty() -> running.first().let {
                         "${it.operation.uppercase()}: ${it.srcRemote}:${it.srcPath} → ${it.dstRemote}:${it.dstPath}"
                     }
-                    else -> "Localhost range server active — tap to return"
+                    else -> "Localhost range server active — returns stop automatically"
                 }
 
                 updateNotification(title, detail)
@@ -183,14 +193,25 @@ class TransferAndStreamService : Service() {
             },
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
-        return NotificationCompat.Builder(this, CHANNEL_ID)
+        val builder = NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.stat_sys_download)
             .setContentTitle(title)
             .setContentText(content)
             .setOngoing(true)
             .setContentIntent(openIntent)
             .setPriority(NotificationCompat.PRIORITY_LOW)
-            .build()
+        if (activeStreamTitle != null) {
+            val stopIntent = PendingIntent.getService(
+                this,
+                1,
+                Intent(this, TransferAndStreamService::class.java).apply {
+                    action = ACTION_STOP_STREAM
+                },
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+            )
+            builder.addAction(android.R.drawable.ic_media_pause, "Stop Stream", stopIntent)
+        }
+        return builder.build()
     }
 
     private fun createChannel() {

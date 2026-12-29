@@ -1,32 +1,97 @@
 use crate::helpers::{format_bytes, format_duration, format_speed};
-use crate::state::DesktopAppState;
-use crate::theme::{
-    ACCENT_AMBER, ACCENT_DANGER, ACCENT_PRIMARY, ACCENT_TEAL, BG_CARD, BG_SURFACE, TEXT_MUTED,
+use crate::models::{
+    ProgressDetailTarget, TransferBatchDirection, TransferBatchStatus,
 };
-use egui::{Align, CornerRadius, Layout, ProgressBar, RichText};
+use crate::state::DesktopAppState;
+use crate::theme::ThemePalette;
+use egui::{Align, CornerRadius, Layout, RichText, Sense, Stroke};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum TransferFilter {
+    #[default]
+    All,
+    Active,
+    Completed,
+    Failed,
+}
+
+impl TransferFilter {
+    const ALL: [Self; 4] = [Self::All, Self::Active, Self::Completed, Self::Failed];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Active => "Active",
+            Self::Completed => "Completed",
+            Self::Failed => "Failed",
+        }
+    }
+}
 
 pub fn render_transfers_screen(ui: &mut egui::Ui, state: &mut DesktopAppState) {
-    // Compact top header
+    let palette = ThemePalette::for_mode(state.theme_mode);
+    let filter_id = egui::Id::new("transfers_tab_filter");
+    let mut filter = ui
+        .data(|d| d.get_temp::<TransferFilter>(filter_id))
+        .unwrap_or_default();
+
+    let batches_snap = state.batches.clone();
+    let jobs_snap = state.transfers.clone();
+
+    let active_batches = batches_snap.iter().filter(|b| b.status.is_active()).count();
+    let active_jobs = jobs_snap
+        .iter()
+        .filter(|j| j.status == "running" || j.status == "pending")
+        .count();
+    let active_count = active_batches + active_jobs;
+    let total_speed: f64 = batches_snap
+        .iter()
+        .filter(|b| b.status.is_active())
+        .map(|b| b.speed_bytes_per_sec)
+        .sum::<f64>()
+        + jobs_snap
+            .iter()
+            .filter(|j| j.status == "running")
+            .map(|j| j.speed_bytes_per_sec)
+            .sum::<f64>();
+
+    // Compact summary header bar
     egui::Frame::new()
-        .fill(BG_SURFACE)
+        .fill(palette.bg_surface)
+        .stroke(Stroke::new(1.0, palette.border_subtle))
+        .corner_radius(CornerRadius::same(10))
         .inner_margin(egui::Margin::symmetric(12, 8))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Background Transfers").strong().size(16.0));
-                let running = state
-                    .transfers
-                    .iter()
-                    .filter(|t| t.status == "running" || t.status == "pending")
-                    .count();
-                if running > 0 {
+                ui.label(RichText::new("Transfers").strong().size(16.0));
+                ui.separator();
+                if active_count > 0 {
+                    let speed_txt = format_speed(total_speed);
                     ui.label(
-                        RichText::new(format!("• {} active", running))
-                            .small()
-                            .color(ACCENT_PRIMARY),
+                        RichText::new(if speed_txt.is_empty() {
+                            format!("{} active", active_count)
+                        } else {
+                            format!("{} active • {}", active_count, speed_txt)
+                        })
+                        .small()
+                        .strong()
+                        .color(palette.accent_primary),
+                    );
+                } else {
+                    ui.label(
+                        RichText::new(format!(
+                            "{} batch(es) • {} job(s)",
+                            batches_snap.len(),
+                            jobs_snap.len()
+                        ))
+                        .small()
+                        .color(palette.text_muted),
                     );
                 }
+
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui.button("Clear Finished").clicked() {
+                        state.clear_finished_batches();
                         state.clear_finished_transfers();
                     }
                     if ui.button("Refresh").clicked() {
@@ -34,58 +99,202 @@ pub fn render_transfers_screen(ui: &mut egui::Ui, state: &mut DesktopAppState) {
                     }
                 });
             });
+
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                for chip in TransferFilter::ALL {
+                    let selected = filter == chip;
+                    if ui
+                        .selectable_label(selected, RichText::new(chip.label()).small())
+                        .clicked()
+                    {
+                        filter = chip;
+                        ui.data_mut(|d| d.insert_temp(filter_id, filter));
+                    }
+                }
+            });
         });
 
-    ui.add_space(6.0);
+    ui.add_space(8.0);
 
-    if state.transfers.is_empty() {
-        ui.centered_and_justified(|ui| {
+    let filtered_batches: Vec<_> = batches_snap
+        .into_iter()
+        .filter(|b| match filter {
+            TransferFilter::All => true,
+            TransferFilter::Active => b.status.is_active() || b.status == TransferBatchStatus::Paused,
+            TransferFilter::Completed => b.status == TransferBatchStatus::Completed,
+            TransferFilter::Failed => matches!(
+                b.status,
+                TransferBatchStatus::Failed | TransferBatchStatus::Cancelled
+            ),
+        })
+        .collect();
+
+    let filtered_jobs: Vec<_> = jobs_snap
+        .into_iter()
+        .filter(|j| match filter {
+            TransferFilter::All => true,
+            TransferFilter::Active => j.status == "running" || j.status == "pending",
+            TransferFilter::Completed => j.status == "completed",
+            TransferFilter::Failed => j.status == "failed" || j.status == "cancelled",
+        })
+        .collect();
+
+    let show_cache_card = state.folder_cache_status.as_ref().is_some_and(|s| s.is_syncing)
+        || state.background_cache_status.is_running;
+
+    if filtered_batches.is_empty() && filtered_jobs.is_empty() && !show_cache_card {
+        ui.add_space(28.0);
+        ui.vertical_centered(|ui| {
+            ui.label(
+                RichText::new("No matching transfers")
+                    .size(15.0)
+                    .strong(),
+            );
             ui.label(
                 RichText::new(
-                    "No transfers yet. Upload, download, copy, or move files to see live progress and speed here.",
+                    "Bulk folder uploads, downloads, copies, and moves appear here with live file counts and speed.",
                 )
-                .color(TEXT_MUTED),
+                .small()
+                .color(palette.text_muted),
             );
         });
         return;
     }
 
-    let jobs = state.transfers.clone();
     egui::ScrollArea::vertical().show(ui, |ui| {
-        for job in jobs {
-            egui::Frame::new()
-                .fill(BG_CARD)
+        if show_cache_card {
+            let status = state.folder_cache_status.clone().unwrap_or_default();
+            let card_resp = egui::Frame::new()
+                .fill(palette.teal_banner_bg)
+                .stroke(Stroke::new(1.0, palette.teal_banner_stroke))
                 .corner_radius(CornerRadius::same(10))
                 .inner_margin(10.0)
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        let status_color = match job.status.as_str() {
-                            "completed" => ACCENT_TEAL,
-                            "running" => ACCENT_PRIMARY,
-                            "failed" => ACCENT_DANGER,
-                            _ => ACCENT_AMBER,
-                        };
                         ui.label(
-                            RichText::new(job.operation.to_ascii_uppercase())
-                                .small()
+                            RichText::new("⚡ .img Media Cache Sync")
                                 .strong()
-                                .color(ACCENT_PRIMARY),
-                        );
-                        ui.label(
-                            RichText::new(format!(
-                                "{}:/{}  ->  {}:/{}",
-                                job.src_remote, job.src_path, job.dst_remote, job.dst_path
-                            ))
-                            .strong(),
+                                .color(palette.accent_teal),
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if (job.status == "running" || job.status == "pending")
-                                && ui.button("Cancel").clicked()
-                            {
-                                state.cancel_transfer(&job.id);
+                            if ui.button("Details").clicked() {
+                                state.open_progress_detail(ProgressDetailTarget::MediaCache);
+                            }
+                            if status.is_syncing && ui.button("Stop").clicked() {
+                                state.cancel_current_folder_cache_sync();
+                            }
+                        });
+                    });
+                    if status.is_syncing {
+                        let frac = if status.total_to_process > 0 {
+                            status.processed_count as f32 / status.total_to_process as f32
+                        } else {
+                            0.0
+                        };
+                        ui.add(
+                            egui::ProgressBar::new(frac)
+                                .desired_width(ui.available_width())
+                                .text(format!(
+                                    "{}/{} • {}",
+                                    status.processed_count,
+                                    status.total_to_process,
+                                    status.current_file_name
+                                )),
+                        );
+                    } else if state.background_cache_status.is_running {
+                        let bg = &state.background_cache_status;
+                        ui.label(
+                            RichText::new(format!(
+                                "Background crawler: {}:{} ({} queued)",
+                                bg.active_remote, bg.active_path, bg.queued_folders
+                            ))
+                            .small()
+                            .color(palette.text_muted),
+                        );
+                    }
+                })
+                .response;
+            if card_resp.interact(Sense::click()).clicked() {
+                state.open_progress_detail(ProgressDetailTarget::MediaCache);
+            }
+            ui.add_space(6.0);
+        }
+
+        for batch in filtered_batches {
+            let status_color = match batch.status {
+                TransferBatchStatus::Preparing | TransferBatchStatus::Running => palette.accent_primary,
+                TransferBatchStatus::Paused => palette.accent_amber,
+                TransferBatchStatus::Completed => palette.accent_teal,
+                TransferBatchStatus::Failed => palette.accent_danger,
+                TransferBatchStatus::Cancelled => palette.text_muted,
+            };
+            let dir_tag = match batch.direction {
+                TransferBatchDirection::Upload => "UPLOAD",
+                TransferBatchDirection::Download => "DOWNLOAD",
+            };
+
+            let resp = egui::Frame::new()
+                .fill(palette.bg_card)
+                .stroke(Stroke::new(1.0, palette.border_subtle))
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(10.0)
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        egui::Frame::new()
+                            .fill(palette.bg_surface_alt)
+                            .corner_radius(CornerRadius::same(4))
+                            .inner_margin(egui::Margin::symmetric(6, 2))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new(dir_tag)
+                                        .small()
+                                        .strong()
+                                        .color(palette.accent_primary),
+                                );
+                            });
+                        ui.label(RichText::new(&batch.title).strong());
+                        ui.label(
+                            RichText::new(format!(
+                                "{}/{} files",
+                                batch.completed_files, batch.total_files
+                            ))
+                            .small()
+                            .color(palette.text_muted),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.button("Details ›").clicked() {
+                                state.open_progress_detail(ProgressDetailTarget::Batch(
+                                    batch.id.clone(),
+                                ));
+                            }
+                            if batch.status.is_active() {
+                                if ui.button("Cancel").clicked() {
+                                    state.cancel_batch(&batch.id);
+                                }
+                                if ui.button("Pause").clicked() {
+                                    state.pause_batch(&batch.id);
+                                }
+                            } else if matches!(
+                                batch.status,
+                                TransferBatchStatus::Paused | TransferBatchStatus::Failed
+                            ) {
+                                if ui.button("Cancel").clicked() {
+                                    state.cancel_batch(&batch.id);
+                                }
+                                if ui
+                                    .button(
+                                        RichText::new("Resume")
+                                            .color(palette.accent_teal)
+                                            .strong(),
+                                    )
+                                    .clicked()
+                                {
+                                    state.resume_batch(&batch.id);
+                                }
                             }
                             ui.label(
-                                RichText::new(&job.status)
+                                RichText::new(batch.status.label())
                                     .small()
                                     .strong()
                                     .color(status_color),
@@ -94,61 +303,153 @@ pub fn render_transfers_screen(ui: &mut egui::Ui, state: &mut DesktopAppState) {
                     });
 
                     ui.add_space(4.0);
-                    let progress = if job.status == "completed" {
-                        1.0
-                    } else if job.total_bytes > 0 {
-                        (job.transferred_bytes as f32 / job.total_bytes as f32).clamp(0.0, 1.0)
-                    } else {
-                        0.0
-                    };
+                    let frac = batch.overall_progress();
+                    let transferred = batch.transferred_bytes_overall();
                     ui.add(
-                        ProgressBar::new(progress)
-                            .desired_height(6.0)
-                            .animate(job.status == "running"),
+                        egui::ProgressBar::new(frac)
+                            .desired_width(ui.available_width())
+                            .text(format!(
+                                "{:.0}% • {} / {}",
+                                frac * 100.0,
+                                format_bytes(transferred),
+                                format_bytes(batch.total_bytes)
+                            )),
                     );
+
                     ui.horizontal(|ui| {
-                        let mut parts: Vec<String> = Vec::new();
-                        if job.total_bytes > 0 {
-                            let pct = (progress * 100.0).round() as u32;
-                            parts.push(format!(
-                                "{} / {} ({}%)",
-                                format_bytes(job.transferred_bytes),
-                                format_bytes(job.total_bytes),
-                                pct
-                            ));
-                        } else if job.transferred_bytes > 0 {
-                            parts.push(format_bytes(job.transferred_bytes));
-                        }
-                        let speed = format_speed(job.speed_bytes_per_sec);
-                        if !speed.is_empty() {
-                            if job.status == "completed" {
-                                parts.push(format!("Avg {}", speed));
-                            } else {
-                                parts.push(speed);
-                            }
-                        }
-                        if job.status == "running"
-                            && job.total_bytes > job.transferred_bytes
-                            && job.speed_bytes_per_sec > 1.0
-                        {
-                            let eta_s = ((job.total_bytes - job.transferred_bytes) as f64
-                                / job.speed_bytes_per_sec)
-                                .ceil()
-                                .max(1.0) as u64;
-                            parts.push(format!("~{} left", format_duration(eta_s)));
-                        }
-                        let detail = parts.join(" • ");
-                        let detail_color = if job.status == "running" {
-                            ACCENT_PRIMARY
+                        let subtitle = if !batch.active_file_name.is_empty() {
+                            format!("Active: {}", batch.active_file_name)
                         } else {
-                            TEXT_MUTED
+                            batch.status_detail.clone()
                         };
-                        ui.label(RichText::new(detail).small().color(detail_color));
-                        if !job.error.is_empty() {
-                            ui.label(RichText::new(&job.error).small().color(ACCENT_DANGER));
-                        }
+                        ui.label(RichText::new(subtitle).small().color(palette.text_muted));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if let Some(eta) = batch.eta_seconds() {
+                                ui.label(
+                                    RichText::new(format!("ETA {}", format_duration(eta)))
+                                        .small()
+                                        .color(palette.text_muted),
+                                );
+                            }
+                            let speed = format_speed(batch.speed_bytes_per_sec);
+                            if !speed.is_empty() {
+                                ui.label(
+                                    RichText::new(speed)
+                                        .small()
+                                        .color(palette.accent_primary),
+                                );
+                            }
+                        });
                     });
-                });
+                })
+                .response;
+
+            if resp.interact(Sense::click()).clicked() {
+                state.open_progress_detail(ProgressDetailTarget::Batch(batch.id));
+            }
+            ui.add_space(6.0);
+        }
+
+        for job in filtered_jobs {
+            let status_color = match job.status.as_str() {
+                "completed" => palette.accent_teal,
+                "failed" => palette.accent_danger,
+                "cancelled" => palette.accent_amber,
+                _ => palette.accent_primary,
+            };
+
+            let resp = egui::Frame::new()
+                .fill(palette.bg_card)
+                .stroke(Stroke::new(1.0, palette.border_subtle))
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(10.0)
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        egui::Frame::new()
+                            .fill(palette.bg_surface_alt)
+                            .corner_radius(CornerRadius::same(4))
+                            .inner_margin(egui::Margin::symmetric(6, 2))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new(job.operation.to_uppercase())
+                                        .small()
+                                        .strong()
+                                        .color(palette.accent_primary),
+                                );
+                            });
+                        ui.label(
+                            RichText::new(format!(
+                                "{}:{} -> {}:{}",
+                                job.src_remote, job.src_path, job.dst_remote, job.dst_path
+                            ))
+                            .small(),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.button("Details ›").clicked() {
+                                state.open_progress_detail(ProgressDetailTarget::Job(
+                                    job.id.clone(),
+                                ));
+                            }
+                            if (job.status == "running" || job.status == "pending")
+                                && ui.button("Cancel").clicked()
+                            {
+                                state.cancel_transfer(&job.id);
+                            }
+                            ui.label(
+                                RichText::new(job.status.to_uppercase())
+                                    .small()
+                                    .strong()
+                                    .color(status_color),
+                            );
+                        });
+                    });
+
+                    ui.add_space(4.0);
+                    if job.total_bytes > 0 {
+                        let frac = job.progress_fraction().unwrap_or(0.0);
+                        ui.add(
+                            egui::ProgressBar::new(frac)
+                                .desired_width(ui.available_width())
+                                .text(format!(
+                                    "{:.0}% • {} / {}",
+                                    frac * 100.0,
+                                    format_bytes(job.transferred_bytes),
+                                    format_bytes(job.total_bytes)
+                                )),
+                        );
+                    }
+                    ui.horizontal(|ui| {
+                        if !job.error.is_empty() {
+                            ui.label(
+                                RichText::new(&job.error)
+                                    .small()
+                                    .color(palette.accent_danger),
+                            );
+                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if let Some(eta) = job.eta_seconds() {
+                                ui.label(
+                                    RichText::new(format!("ETA {}", format_duration(eta)))
+                                        .small()
+                                        .color(palette.text_muted),
+                                );
+                            }
+                            let speed = format_speed(job.speed_bytes_per_sec);
+                            if !speed.is_empty() {
+                                ui.label(
+                                    RichText::new(speed)
+                                        .small()
+                                        .color(palette.accent_primary),
+                                );
+                            }
+                        });
+                    });
+                })
+                .response;
+
+            if resp.interact(Sense::click()).clicked() {
+                state.open_progress_detail(ProgressDetailTarget::Job(job.id));
+            }
             ui.add_space(6.0);
         }
     });

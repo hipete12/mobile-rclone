@@ -927,3 +927,53 @@ async fn enabling_media_cache_reuses_existing_img_and_on_demand_cache() {
     assert_eq!(status2.processed_count, 0);
     assert_eq!(compressor.image_calls.load(Ordering::SeqCst), 2);
 }
+
+#[tokio::test]
+async fn load_existing_manifest_fast_populates_without_auto_sync() {
+    let backend = Arc::new(FakeBackend::new());
+    let compressor = Arc::new(StubCompressor::default());
+    let work_dir = TempDir::new().unwrap();
+    {
+        let mut st = backend.state.lock().unwrap();
+        st.put_file("cloud", "album/shot.jpg", vec![1u8; 4000], 1_700_000_000_000);
+        st.dirs.insert("cloud::album/.img".into());
+        let manifest = MediaCacheManifest {
+            schema_version: 1,
+            updated_at_millis: 1000,
+            entries: std::collections::BTreeMap::from([(
+                "shot.jpg".to_string(),
+                mobile_rclone_desktop::models::CachedMediaEntry {
+                    source_name: "shot.jpg".into(),
+                    source_size: 4000,
+                    source_mod_time_millis: 1_700_000_000_000,
+                    media_kind: mobile_rclone_desktop::models::MediaKind::Image,
+                    cached_file_name: "shot.jpg.webp".into(),
+                    cached_mime_type: "image/webp".into(),
+                    cached_size: 320,
+                    poster_file_name: String::new(),
+                    poster_size: 0,
+                    settings_fingerprint: "fp".into(),
+                    updated_at_millis: 1000,
+                },
+            )]),
+        };
+        let raw = serde_json::to_string(&manifest).unwrap();
+        st.put_file(
+            "cloud",
+            &format!("album/.img/{}", MEDIA_CACHE_MANIFEST_NAME),
+            raw.into_bytes(),
+            1_700_000_000_000,
+        );
+    }
+
+    let mgr = FolderMediaCacheManager::new(
+        Arc::clone(&backend) as Arc<dyn RcloneBackend>,
+        Arc::clone(&compressor) as Arc<dyn MediaCompressionEngine>,
+        work_dir.path(),
+        None,
+    );
+    let entries = backend.state.lock().unwrap().list_entries("cloud", "album");
+    let loaded = mgr.load_existing_manifest_fast("cloud", "album", &entries).await;
+    assert!(loaded.entries.contains_key("shot.jpg"));
+    assert_eq!(compressor.image_calls.load(Ordering::SeqCst), 0);
+}

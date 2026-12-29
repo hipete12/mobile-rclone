@@ -199,7 +199,7 @@ fn draw_masonry_preview(ui: &mut egui::Ui, columns: usize, spacing_px: u32) {
     let (rect, _) = ui.allocate_exact_size(desired, Sense::hover());
     let painter = ui.painter_at(rect);
 
-    painter.rect_filled(rect, CornerRadius::same(10), BG_CARD);
+    painter.rect_filled(rect, CornerRadius::same(10), ui.visuals().faint_bg_color);
     let inner = rect.shrink(8.0);
     let gap = (spacing_px as f32) * 0.45;
     let total_gap = gap * (cols.saturating_sub(1) as f32);
@@ -263,7 +263,7 @@ pub fn render_media_cache_modal(
                     );
                 });
                 ui.label(
-                    RichText::new("Creates a hidden .img folder containing compressed images, videos, and posters, automatically detecting folder changes on open.")
+                    RichText::new("Keeps your original folder & files completely untouched, and creates a hidden .img subfolder with compressed copies for fast previews.")
                         .small()
                         .color(TEXT_MUTED),
                 );
@@ -299,7 +299,7 @@ pub fn render_media_cache_modal(
                     if status.cached_item_count > 0 || status.read_only_skipped {
                         ui.add_space(6.0);
                         egui::Frame::new()
-                            .fill(BG_CARD)
+                            .fill(ui.visuals().faint_bg_color)
                             .corner_radius(CornerRadius::same(8))
                             .inner_margin(8.0)
                             .show(ui, |ui| {
@@ -317,7 +317,7 @@ pub fn render_media_cache_modal(
                                 } else {
                                     ui.label(
                                         RichText::new(format!(
-                                            "{} cached • {} -> {} (saved {})",
+                                            "{} cached • Originals untouched ({}) + {} in .img/ • Saves ~{}/view",
                                             status.cached_item_count,
                                             format_bytes(status.total_original_bytes),
                                             format_bytes(status.total_cached_bytes),

@@ -714,6 +714,12 @@ fn ctrl_c_x_v_z_a_f2_delete_and_drag_drop_move_with_undo() {
         h.state.current_path, "Projects",
         "double-click on folder in Grid View from empty selection must navigate into it"
     );
+    assert_eq!(
+        h.state.view_mode,
+        ExplorerViewMode::List,
+        "navigating into a folder from Grid View must automatically return to List View"
+    );
+    assert!(!h.state.is_grid_full_screen);
 }
 
 #[test]
@@ -779,5 +785,61 @@ fn grid_view_renders_pictures_above_folders_and_other_files() {
         sep_pos,
         folder_pos,
         note_pos
+    );
+}
+
+#[test]
+fn grid_button_enters_immediately_and_locks_loaded_tile_keys() {
+    use mobile_rclone_desktop::models::{CachedMediaEntry, MediaKind};
+
+    let mut h = Harness::new();
+    let img_entry = FileEntry {
+        name: "scene.jpg".into(),
+        path: "scene.jpg".into(),
+        size: 4096,
+        mime_type: "image/jpeg".into(),
+        mod_time_millis: 500,
+        is_dir: false,
+    };
+    h.state.entries = vec![img_entry.clone()];
+
+    // Clicking "Grid" must immediately enter Grid View using saved config without popping up config modal.
+    let list_out = h.step(vec![], Modifiers::NONE, 0.1);
+    let grid_btn = find_text_center(&list_out, "Grid").expect("Grid button visible in top bar");
+    h.click_at(grid_btn, Modifiers::NONE);
+    let _ = h.step(vec![], Modifiers::NONE, 0.1);
+    assert_eq!(h.state.view_mode, ExplorerViewMode::Grid);
+    assert!(!h.dialogs.show_grid_config);
+
+    // Seed original thumbnail key in active_grid_thumb_keys + decoded_thumbs, then update manifest with `.img`:
+    // the tile must stay locked to its already-rendered key (no blink).
+    let (orig_key, _) = h.state.prepare_thumbnail_key("local", &img_entry, 380, None);
+    h.state.decoded_thumbs.insert(orig_key.clone(), None);
+    h.state
+        .active_grid_thumb_keys
+        .insert(img_entry.path.clone(), orig_key.clone());
+
+    h.state.current_folder_cache_manifest.entries.insert(
+        "scene.jpg".into(),
+        CachedMediaEntry {
+            source_name: "scene.jpg".into(),
+            source_size: 4096,
+            source_mod_time_millis: 500,
+            media_kind: MediaKind::Image,
+            cached_file_name: "scene.jpg.webp".into(),
+            cached_mime_type: "image/webp".into(),
+            cached_size: 512,
+            poster_file_name: String::new(),
+            poster_size: 0,
+            settings_fingerprint: "fp".into(),
+            updated_at_millis: 1000,
+        },
+    );
+
+    let _ = h.step(vec![], Modifiers::NONE, 0.1);
+    assert_eq!(
+        h.state.active_grid_thumb_keys.get("scene.jpg").map(String::as_str),
+        Some(orig_key.as_str()),
+        "Already-rendered grid tile key must stay locked instead of swapping when .img manifest arrives"
     );
 }

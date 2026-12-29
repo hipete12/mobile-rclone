@@ -44,9 +44,12 @@ interface UploadSourceBridge {
     )
 
     fun takePersistablePermission(uriString: String) {}
+    fun takePersistableWritePermission(uriString: String) {}
     fun discoverSafTree(treeUriString: String): DiscoveredTree
     fun discoverSafFiles(uriStrings: List<String>): List<DiscoveredFile>
     fun copyUriToFile(uriString: String, destFile: File): Long
+    fun copyFileToSafTree(localFile: File, treeUriString: String, relativePath: String): Long =
+        throw UnsupportedOperationException("SAF tree download unavailable")
     fun localStorageFile(relPath: String): File?
 }
 
@@ -140,12 +143,13 @@ class UploadQueueManager(
                     }
                     UploadBatchStatus.PREPARING -> {
                         val canAutoPrepare = recomputed.sourceKind == UploadSourceKind.LOCAL_ENTRIES ||
+                            recomputed.sourceKind == UploadSourceKind.REMOTE_ENTRIES ||
                             (recomputed.sourceKind == UploadSourceKind.SAF_TREE && recomputed.sourceTreeUri.isNotBlank())
                         val next = if (recomputed.manifestPrepared) {
                             resumedAny = true
                             recomputed.copy(
                                 status = UploadBatchStatus.QUEUED,
-                                statusDetail = "Ready to continue (${recomputed.completedFiles}/${recomputed.totalFiles} uploaded)"
+                                statusDetail = "Ready to continue (${recomputed.completedFiles}/${recomputed.totalFiles} ${recomputed.verbPast})"
                             )
                         } else if (canAutoPrepare) {
                             resumedAny = true
@@ -153,8 +157,8 @@ class UploadQueueManager(
                         } else {
                             recomputed.copy(
                                 status = UploadBatchStatus.INTERRUPTED,
-                                lastError = "Upload preparation was interrupted before finishing",
-                                statusDetail = "Interrupted before upload started"
+                                lastError = "Preparation was interrupted before finishing",
+                                statusDetail = "Interrupted before transfer started"
                             )
                         }
                         saveBatchLocked(next)
@@ -231,6 +235,48 @@ class UploadQueueManager(
             sourceLocalEntries = entries,
             status = UploadBatchStatus.PREPARING,
             statusDetail = "Preparing \"$title\"…"
+        )
+        launchPrepareAndQueue(initial)
+        return batchId
+    }
+
+    fun enqueueRemoteDownload(
+        srcRemote: String,
+        srcDir: String,
+        entries: List<FileEntry>,
+        destLocalDirPath: String = "",
+        destTreeUri: String = ""
+    ): String {
+        if (entries.isEmpty()) return ""
+        if (destTreeUri.isNotBlank()) {
+            sourceBridge.takePersistableWritePermission(destTreeUri)
+        }
+        val batchId = newBatchId()
+        val title = when {
+            entries.size == 1 -> entries.first().name
+            entries.count { it.isDir } > 0 -> "${entries.size} selected items"
+            else -> "${entries.size} selected files"
+        }
+        val destLabel = if (destLocalDirPath.isNotBlank()) {
+            destLocalDirPath.substringAfterLast('/').ifBlank { "Device" }
+        } else {
+            "Selected folder"
+        }
+        val initial = UploadBatch(
+            id = batchId,
+            title = title,
+            sourceKind = UploadSourceKind.REMOTE_ENTRIES,
+            direction = TransferBatchDirection.DOWNLOAD,
+            dstRemote = "local",
+            dstDir = destLabel,
+            remoteRoot = srcDir.trim('/'),
+            srcRemote = srcRemote,
+            srcDir = srcDir.trim('/'),
+            sourceRemoteEntries = entries,
+            destLocalDirPath = destLocalDirPath,
+            destTreeUri = destTreeUri,
+            status = UploadBatchStatus.PREPARING,
+            statusDetail = "Scanning \"$title\" for download…"
         )
         launchPrepareAndQueue(initial)
         return batchId
@@ -429,14 +475,24 @@ class UploadQueueManager(
 
             // Step 3: Create all destination directories upfront.
             if (!working.dirsPrepared && working.dirsToCreate.isNotEmpty()) {
-                working = updateBatch(working.id) {
-                    it.copy(statusDetail = "Creating ${it.dirsToCreate.size} folder(s) on ${it.dstRemote}…")
-                } ?: working
-                for (dir in working.dirsToCreate) {
-                    if (cancelRequested[batchId] == true || pauseRequested[batchId] == true) return
-                    backend.mkdir(working.dstRemote, dir)
+                if (working.isDownload) {
+                    if (working.destLocalDirPath.isNotBlank()) {
+                        for (relDir in working.dirsToCreate) {
+                            if (cancelRequested[batchId] == true || pauseRequested[batchId] == true) return
+                            File(working.destLocalDirPath, relDir).mkdirs()
+                        }
+                    }
+                    working = updateBatch(working.id) { it.copy(dirsPrepared = true) } ?: working
+                } else {
+                    working = updateBatch(working.id) {
+                        it.copy(statusDetail = "Creating ${it.dirsToCreate.size} folder(s) on ${it.dstRemote}…")
+                    } ?: working
+                    for (dir in working.dirsToCreate) {
+                        if (cancelRequested[batchId] == true || pauseRequested[batchId] == true) return
+                        backend.mkdir(working.dstRemote, dir)
+                    }
+                    working = updateBatch(working.id) { it.copy(dirsPrepared = true) } ?: working
                 }
-                working = updateBatch(working.id) { it.copy(dirsPrepared = true) } ?: working
             } else if (!working.dirsPrepared) {
                 working = updateBatch(working.id) { it.copy(dirsPrepared = true) } ?: working
             }
@@ -448,14 +504,14 @@ class UploadQueueManager(
                     val done = cur.copy(
                         status = UploadBatchStatus.COMPLETED,
                         dirsPrepared = true,
-                        statusDetail = "Created empty folder \"${cur.title}\""
+                        statusDetail = "${if (cur.isDownload) "Downloaded" else "Created"} empty folder \"${cur.title}\""
                     )
                     saveBatchLocked(done)
                     cleanupBatchStagingDir(batchId)
                     publishBatchesLocked()
                 }
                 _events.tryEmit(UploadQueueEvent.BatchCompleted(working))
-                _events.tryEmit(UploadQueueEvent.BatchNotice("Uploaded folder \"${working.title}\" (0 files)"))
+                _events.tryEmit(UploadQueueEvent.BatchNotice("${if (working.isDownload) "Downloaded" else "Uploaded"} folder \"${working.title}\" (0 files)"))
                 return
             }
 
@@ -467,7 +523,7 @@ class UploadQueueManager(
                 }
                 val queued = recomputeMetrics(cur).copy(
                     status = UploadBatchStatus.QUEUED,
-                    statusDetail = "Prepared ${cur.totalFiles} file(s) — queued for upload"
+                    statusDetail = "Prepared ${cur.totalFiles} file(s) — queued for ${if (cur.isDownload) "download" else "upload"}"
                 )
                 saveBatchLocked(queued)
                 publishBatchesLocked()
@@ -498,7 +554,7 @@ class UploadQueueManager(
                 )
                 publishBatchesLocked()
             }
-            _events.tryEmit(UploadQueueEvent.BatchNotice("Upload paused: $shortErr", isError = true))
+            _events.tryEmit(UploadQueueEvent.BatchNotice("Transfer paused: $shortErr", isError = true))
         }
     }
 
@@ -622,11 +678,68 @@ class UploadQueueManager(
                     )
                 )
             }
+            UploadSourceKind.REMOTE_ENTRIES -> {
+                while (!engineReady && coroutineContext.isActive) {
+                    delay(100)
+                }
+                val dirs = linkedSetOf<String>()
+                val items = mutableListOf<UploadBatchItem>()
+
+                suspend fun walkRemoteDir(remoteDirPath: String, relPrefix: String) {
+                    dirs += relPrefix
+                    val children = backend.list(batch.srcRemote, remoteDirPath)
+                        .filterNot { RcloneConfigHelper.isHiddenMediaCacheFolder(it) }
+                        .sortedBy { it.name.lowercase() }
+                    for (child in children) {
+                        val childRel = RcloneConfigHelper.joinPath(relPrefix, child.name)
+                        if (child.isDir) {
+                            walkRemoteDir(child.path, childRel)
+                        } else {
+                            items += UploadBatchItem(
+                                index = items.size,
+                                displayName = child.name,
+                                relativePath = childRel,
+                                remotePath = child.path,
+                                sizeBytes = child.size.coerceAtLeast(0L)
+                            )
+                        }
+                    }
+                }
+
+                for (entry in batch.sourceRemoteEntries) {
+                    if (entry.isDir) {
+                        walkRemoteDir(entry.path, entry.name)
+                    } else {
+                        items += UploadBatchItem(
+                            index = items.size,
+                            displayName = entry.name,
+                            relativePath = entry.name,
+                            remotePath = entry.path,
+                            sizeBytes = entry.size.coerceAtLeast(0L)
+                        )
+                    }
+                }
+
+                val title = when {
+                    batch.sourceRemoteEntries.size == 1 -> batch.sourceRemoteEntries.first().name
+                    items.size == 1 -> items.first().displayName
+                    else -> "${items.size} items"
+                }
+                recomputeMetrics(
+                    batch.copy(
+                        title = title,
+                        dirsToCreate = dirs.toList(),
+                        items = items,
+                        manifestPrepared = true,
+                        statusDetail = "Found ${items.size} file(s) to download"
+                    )
+                )
+            }
         }
     }
 
     private suspend fun stagePendingSafItems(batch: UploadBatch): UploadBatch {
-        if (batch.sourceKind == UploadSourceKind.LOCAL_ENTRIES || batch.items.isEmpty()) {
+        if (batch.isDownload || batch.sourceKind == UploadSourceKind.LOCAL_ENTRIES || batch.sourceKind == UploadSourceKind.REMOTE_ENTRIES || batch.items.isEmpty()) {
             return batch
         }
         val batchStagingDir = File(stagingRootDir, batch.id).apply { mkdirs() }
@@ -711,7 +824,7 @@ class UploadQueueManager(
             val started = cur.copy(
                 status = UploadBatchStatus.UPLOADING,
                 lastError = "",
-                statusDetail = "Uploading ${cur.completedFiles}/${cur.totalFiles} files…"
+                statusDetail = "${cur.verbPresent} ${cur.completedFiles}/${cur.totalFiles} files…"
             )
             saveBatchLocked(started)
             publishBatchesLocked()
@@ -721,14 +834,27 @@ class UploadQueueManager(
 
         try {
             if (!batch.dirsPrepared && batch.dirsToCreate.isNotEmpty()) {
-                for (dir in batch.dirsToCreate) {
-                    if (pauseRequested[batchId] == true || cancelRequested[batchId] == true) {
-                        finalizePausedOrCancelled(batchId)
-                        return
+                if (batch.isDownload) {
+                    if (batch.destLocalDirPath.isNotBlank()) {
+                        for (relDir in batch.dirsToCreate) {
+                            if (pauseRequested[batchId] == true || cancelRequested[batchId] == true) {
+                                finalizePausedOrCancelled(batchId)
+                                return
+                            }
+                            File(batch.destLocalDirPath, relDir).mkdirs()
+                        }
                     }
-                    backend.mkdir(batch.dstRemote, dir)
+                    batch = updateBatch(batchId) { it.copy(dirsPrepared = true) } ?: batch
+                } else {
+                    for (dir in batch.dirsToCreate) {
+                        if (pauseRequested[batchId] == true || cancelRequested[batchId] == true) {
+                            finalizePausedOrCancelled(batchId)
+                            return
+                        }
+                        backend.mkdir(batch.dstRemote, dir)
+                    }
+                    batch = updateBatch(batchId) { it.copy(dirsPrepared = true) } ?: batch
                 }
-                batch = updateBatch(batchId) { it.copy(dirsPrepared = true) } ?: batch
             }
         } catch (ce: CancellationException) {
             throw ce
@@ -741,7 +867,7 @@ class UploadQueueManager(
                     statusDetail = "Paused (${cur.completedFiles}/${cur.totalFiles}): $shortErr"
                 )
             }
-            _events.tryEmit(UploadQueueEvent.BatchNotice("Upload paused: $shortErr", isError = true))
+            _events.tryEmit(UploadQueueEvent.BatchNotice("Transfer paused: $shortErr", isError = true))
             return
         }
 
@@ -759,26 +885,42 @@ class UploadQueueManager(
             var item = currentBatch.items.getOrNull(idx) ?: continue
             if (item.status == UploadItemStatus.COMPLETED) continue
 
-            // Resolve local file (or stage just-in-time if storage limit deferred pre-staging).
-            val resolvedFileResult = runCatching {
-                resolveUploadSourceFile(currentBatch, item, batchStagingDir)
-            }
-            if (resolvedFileResult.isFailure) {
-                val err = resolvedFileResult.exceptionOrNull()!!
-                if (err is CancellationException) throw err
-                val shortErr = summarizeError(err)
-                item = item.copy(status = UploadItemStatus.FAILED, error = shortErr)
-                updateItem(batchId, idx, item)
-                consecutiveFailures++
-                if (consecutiveFailures >= 2 || isConnectionOrAuthError(shortErr)) {
-                    pauseAsInterrupted(batchId, shortErr)
-                    return
+            val uploadFile: File
+            val isTemporaryStaging: Boolean
+            if (currentBatch.isDownload) {
+                if (currentBatch.destTreeUri.isNotBlank()) {
+                    uploadFile = stagedFileForItem(batchStagingDir, item)
+                    isTemporaryStaging = true
+                } else {
+                    val destRoot = File(currentBatch.destLocalDirPath.ifBlank { stagingRootDir.absolutePath })
+                    uploadFile = File(destRoot, item.relativePath)
+                    uploadFile.parentFile?.mkdirs()
+                    isTemporaryStaging = false
                 }
-                continue
+            } else {
+                // Resolve local file (or stage just-in-time if storage limit deferred pre-staging).
+                val resolvedFileResult = runCatching {
+                    resolveUploadSourceFile(currentBatch, item, batchStagingDir)
+                }
+                if (resolvedFileResult.isFailure) {
+                    val err = resolvedFileResult.exceptionOrNull()!!
+                    if (err is CancellationException) throw err
+                    val shortErr = summarizeError(err)
+                    item = item.copy(status = UploadItemStatus.FAILED, error = shortErr)
+                    updateItem(batchId, idx, item)
+                    consecutiveFailures++
+                    if (consecutiveFailures >= 2 || isConnectionOrAuthError(shortErr)) {
+                        pauseAsInterrupted(batchId, shortErr)
+                        return
+                    }
+                    continue
+                }
+                val pair = resolvedFileResult.getOrThrow()
+                uploadFile = pair.first
+                isTemporaryStaging = pair.second
             }
 
-            val (uploadFile, isTemporaryStaging) = resolvedFileResult.getOrThrow()
-            var uploaded = false
+            var transferredOk = false
             var lastItemError: String? = null
 
             for (attempt in 1..(retryDelaysMs.size + 1)) {
@@ -801,7 +943,7 @@ class UploadQueueManager(
                             activeFileIndex = idx,
                             activeFileTransferredBytes = 0L,
                             activeFileTotalBytes = item.sizeBytes,
-                            statusDetail = "Uploading ${cur.completedFiles}/${cur.totalFiles}: ${item.displayName}"
+                            statusDetail = "${cur.verbPresent} ${cur.completedFiles}/${cur.totalFiles}: ${item.displayName}"
                         )
                     )
                 }
@@ -824,15 +966,30 @@ class UploadQueueManager(
                     }
                 }
 
-                val uploadResult = try {
+                val transferResult = try {
                     runCatching {
-                        backend.uploadLocalTrackedWithId(
-                            localPath = uploadFile.absolutePath,
-                            remote = currentBatch.dstRemote,
-                            path = item.remotePath,
-                            transferId = transferId,
-                            hiddenFromList = true
-                        )
+                        if (currentBatch.isDownload) {
+                            val bytesDownloaded = backend.downloadLocalTrackedWithId(
+                                remote = currentBatch.srcRemote,
+                                path = item.remotePath,
+                                destLocalPath = uploadFile.absolutePath,
+                                transferId = transferId,
+                                hiddenFromList = true
+                            )
+                            if (currentBatch.destTreeUri.isNotBlank()) {
+                                sourceBridge.copyFileToSafTree(uploadFile, currentBatch.destTreeUri, item.relativePath)
+                            }
+                            bytesDownloaded
+                        } else {
+                            backend.uploadLocalTrackedWithId(
+                                localPath = uploadFile.absolutePath,
+                                remote = currentBatch.dstRemote,
+                                path = item.remotePath,
+                                transferId = transferId,
+                                hiddenFromList = true
+                            )
+                            item.sizeBytes
+                        }
                     }
                 } finally {
                     poller.cancel()
@@ -850,21 +1007,26 @@ class UploadQueueManager(
                     return
                 }
 
-                if (uploadResult.isSuccess) {
+                if (transferResult.isSuccess) {
                     if (isTemporaryStaging) {
                         runCatching { uploadFile.delete() }
                     }
+                    val actualSize = transferResult.getOrNull()?.takeIf { it > 0L } ?: item.sizeBytes
                     item = item.copy(
+                        sizeBytes = if (item.sizeBytes > 0L) item.sizeBytes else actualSize,
                         status = UploadItemStatus.COMPLETED,
                         stagedPath = "",
                         error = ""
                     )
                     updateItem(batchId, idx, item, clearActive = true)
-                    uploaded = true
+                    transferredOk = true
                     consecutiveFailures = 0
                     break
                 } else {
-                    val err = uploadResult.exceptionOrNull()
+                    if (isTemporaryStaging) {
+                        runCatching { uploadFile.delete() }
+                    }
+                    val err = transferResult.exceptionOrNull()
                     if (err is CancellationException) throw err
                     lastItemError = summarizeError(err)
                     if (attempt <= retryDelaysMs.size) {
@@ -896,8 +1058,8 @@ class UploadQueueManager(
                 }
             }
 
-            if (!uploaded) {
-                val shortErr = lastItemError ?: "Upload failed"
+            if (!transferredOk) {
+                val shortErr = lastItemError ?: "${if (currentBatch.isDownload) "Download" else "Upload"} failed"
                 val hasStaged = item.stagedPath.isNotBlank() && File(item.stagedPath).exists()
                 item = item.copy(
                     status = UploadItemStatus.FAILED,
@@ -928,18 +1090,19 @@ class UploadQueueManager(
                     speedBytesPerSec = 0.0
                 )
             )
+            val pastVerbCap = if (recomputed.isDownload) "Downloaded" else "Uploaded"
             val done = if (recomputed.failedFiles == 0 && recomputed.completedFiles >= recomputed.totalFiles) {
                 cleanupBatchStagingDir(batchId)
                 recomputed.copy(
                     status = UploadBatchStatus.COMPLETED,
                     lastError = "",
-                    statusDetail = "Uploaded ${recomputed.completedFiles}/${recomputed.totalFiles} file(s) to ${recomputed.dstRemote}"
+                    statusDetail = "$pastVerbCap ${recomputed.completedFiles}/${recomputed.totalFiles} file(s)"
                 )
             } else {
                 recomputed.copy(
                     status = UploadBatchStatus.FAILED,
                     lastError = recomputed.items.firstOrNull { it.error.isNotBlank() }?.error ?: "Some files failed",
-                    statusDetail = "Uploaded ${recomputed.completedFiles}/${recomputed.totalFiles} (${recomputed.failedFiles} failed)"
+                    statusDetail = "$pastVerbCap ${recomputed.completedFiles}/${recomputed.totalFiles} (${recomputed.failedFiles} failed)"
                 )
             }
             saveBatchLocked(done)
@@ -947,17 +1110,18 @@ class UploadQueueManager(
             done
         }
 
+        val pastCap = if (finalBatch.isDownload) "Downloaded" else "Uploaded"
         _events.tryEmit(UploadQueueEvent.BatchCompleted(finalBatch))
         if (finalBatch.status == UploadBatchStatus.COMPLETED) {
             _events.tryEmit(
                 UploadQueueEvent.BatchNotice(
-                    "Uploaded \"${finalBatch.title}\" (${finalBatch.completedFiles}/${finalBatch.totalFiles} files)"
+                    "$pastCap \"${finalBatch.title}\" (${finalBatch.completedFiles}/${finalBatch.totalFiles} files)"
                 )
             )
         } else {
             _events.tryEmit(
                 UploadQueueEvent.BatchNotice(
-                    "Uploaded ${finalBatch.completedFiles}/${finalBatch.totalFiles} files (${finalBatch.failedFiles} failed)",
+                    "$pastCap ${finalBatch.completedFiles}/${finalBatch.totalFiles} files (${finalBatch.failedFiles} failed)",
                     isError = true
                 )
             )

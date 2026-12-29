@@ -13,8 +13,8 @@ android {
         applicationId = "com.mobilerclone"
         minSdk = 26
         targetSdk = 35
-        versionCode = 13
-        versionName = "0.2.4"
+        versionCode = 14
+        versionName = "0.2.5"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }

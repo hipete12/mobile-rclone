@@ -7,6 +7,18 @@ import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.graphics.Color
 
+enum class AppThemeMode(val displayName: String) {
+    SYSTEM("System"),
+    DARK("Dark"),
+    LIGHT("Light");
+
+    fun resolveDark(systemInDark: Boolean): Boolean = when (this) {
+        SYSTEM -> systemInDark
+        DARK -> true
+        LIGHT -> false
+    }
+}
+
 private val DarkColors = darkColorScheme(
     primary = Color(0xFF38BDF8),
     onPrimary = Color(0xFF062030),
@@ -17,13 +29,24 @@ private val DarkColors = darkColorScheme(
     secondaryContainer = Color(0xFF065F46),
     onSecondaryContainer = Color(0xFFD1FAE5),
     tertiary = Color(0xFFA78BFA),
+    tertiaryContainer = Color(0xFF3B2466),
+    onTertiaryContainer = Color(0xFFEDE9FE),
     background = Color(0xFF0B1120),
-    surface = Color(0xFF111827),
-    surfaceVariant = Color(0xFF1E293B),
     onBackground = Color(0xFFF1F5F9),
+    surface = Color(0xFF101827),
     onSurface = Color(0xFFF1F5F9),
+    surfaceVariant = Color(0xFF1E293B),
     onSurfaceVariant = Color(0xFF94A3B8),
-    error = Color(0xFFF87171)
+    surfaceContainerLowest = Color(0xFF080D18),
+    surfaceContainerLow = Color(0xFF111B2D),
+    surfaceContainer = Color(0xFF162238),
+    surfaceContainerHigh = Color(0xFF1C2B45),
+    surfaceContainerHighest = Color(0xFF233554),
+    outline = Color(0xFF334155),
+    outlineVariant = Color(0xFF1E293B),
+    error = Color(0xFFF87171),
+    errorContainer = Color(0xFF5C1D24),
+    onErrorContainer = Color(0xFFFEE2E2)
 )
 
 private val LightColors = lightColorScheme(
@@ -36,12 +59,21 @@ private val LightColors = lightColorScheme(
     secondaryContainer = Color(0xFFD1FAE5),
     onSecondaryContainer = Color(0xFF064E3B),
     tertiary = Color(0xFF7C3AED),
+    tertiaryContainer = Color(0xFFEDE9FE),
+    onTertiaryContainer = Color(0xFF3B0764),
     background = Color(0xFFF8FAFC),
-    surface = Color.White,
-    surfaceVariant = Color(0xFFE2E8F0),
     onBackground = Color(0xFF0F172A),
+    surface = Color.White,
     onSurface = Color(0xFF0F172A),
-    onSurfaceVariant = Color(0xFF475569)
+    surfaceVariant = Color(0xFFE2E8F0),
+    onSurfaceVariant = Color(0xFF475569),
+    surfaceContainerLowest = Color.White,
+    surfaceContainerLow = Color(0xFFF1F5F9),
+    surfaceContainer = Color(0xFFEAF0F7),
+    surfaceContainerHigh = Color(0xFFE2E8F0),
+    surfaceContainerHighest = Color(0xFFD6E0EC),
+    outline = Color(0xFFCBD5E1),
+    outlineVariant = Color(0xFFE2E8F0)
 )
 
 @Composable

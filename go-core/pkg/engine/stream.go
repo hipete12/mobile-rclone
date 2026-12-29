@@ -36,6 +36,8 @@ type streamTarget struct {
 	mimeType string
 	size     int64
 	created  time.Time
+	ctx      context.Context
+	cancel   context.CancelFunc
 }
 
 // StreamServer serves remote files (including crypt remotes) over 127.0.0.1 with full
@@ -93,6 +95,8 @@ func (e *Engine) RegisterStream(ctx context.Context, remote, relPath string) (*S
 		return nil, errors.New("engine: stream server not running")
 	}
 
+	streamCtx, streamCancel := context.WithCancel(context.Background())
+
 	srv.mu.Lock()
 	srv.targets[token] = streamTarget{
 		remote:   remote,
@@ -101,6 +105,8 @@ func (e *Engine) RegisterStream(ctx context.Context, remote, relPath string) (*S
 		mimeType: mimeType,
 		size:     obj.Size(),
 		created:  time.Now(),
+		ctx:      streamCtx,
+		cancel:   streamCancel,
 	}
 	srv.mu.Unlock()
 
@@ -114,7 +120,7 @@ func (e *Engine) RegisterStream(ctx context.Context, remote, relPath string) (*S
 	}, nil
 }
 
-// RevokeStream invalidates a streaming token.
+// RevokeStream invalidates a streaming token and cancels any active range read for that stream.
 func (e *Engine) RevokeStream(token string) {
 	e.mu.RLock()
 	srv := e.streamSrv
@@ -123,8 +129,14 @@ func (e *Engine) RevokeStream(token string) {
 		return
 	}
 	srv.mu.Lock()
-	delete(srv.targets, token)
+	target, exists := srv.targets[token]
+	if exists {
+		delete(srv.targets, token)
+	}
 	srv.mu.Unlock()
+	if exists && target.cancel != nil {
+		target.cancel()
+	}
 }
 
 func newStreamServer(eng *Engine) (*StreamServer, error) {
@@ -160,8 +172,18 @@ func (s *StreamServer) Close() error {
 		return nil
 	}
 	s.closed = true
+	cancels := make([]context.CancelFunc, 0, len(s.targets))
+	for _, tgt := range s.targets {
+		if tgt.cancel != nil {
+			cancels = append(cancels, tgt.cancel)
+		}
+	}
 	s.targets = make(map[string]streamTarget)
 	s.mu.Unlock()
+
+	for _, c := range cancels {
+		c()
+	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
@@ -202,7 +224,17 @@ func (s *StreamServer) handleStream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ctx := r.Context()
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+	if target.ctx != nil {
+		stopAfterCancel := context.AfterFunc(target.ctx, cancel)
+		defer stopAfterCancel()
+		if target.ctx.Err() != nil {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
+	}
+
 	obj, err := s.engine.getObject(ctx, target.remote, target.relPath)
 	if err != nil {
 		http.Error(w, fmt.Sprintf("open remote object: %v", err), http.StatusBadGateway)

@@ -90,7 +90,7 @@ fun MediaCacheSettingsDialog(
                             fontWeight = FontWeight.SemiBold
                         )
                         Text(
-                            text = "Creates a hidden .img folder with compressed images, videos & posters, auto-syncing changes when folders open.",
+                            text = "Keeps originals untouched and stores compressed previews/posters in a hidden .img folder for faster browsing.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -153,7 +153,7 @@ fun MediaCacheSettingsDialog(
                                     )
                                 } else {
                                     Text(
-                                        text = "${status.cachedItemCount} cached • ${RcloneConfigHelper.formatBytes(status.totalOriginalBytes)} → ${RcloneConfigHelper.formatBytes(status.totalCachedBytes)} (saved ${RcloneConfigHelper.formatBytes(status.savedBytes)})",
+                                        text = "${status.cachedItemCount} item(s) in .img (${RcloneConfigHelper.formatBytes(status.totalCachedBytes)} added) • originals ${RcloneConfigHelper.formatBytes(status.totalOriginalBytes)} untouched • ~${RcloneConfigHelper.formatBytes(status.savedBytes)} bandwidth saved per view",
                                         style = MaterialTheme.typography.bodySmall
                                     )
                                 }

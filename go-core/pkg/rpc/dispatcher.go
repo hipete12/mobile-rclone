@@ -466,15 +466,25 @@ func (d *Dispatcher) dispatchInner(method string, payload []byte) (any, error) {
 
 	case "download_local":
 		var req struct {
-			Remote        string `json:"remote"`
-			Path          string `json:"path"`
-			DestLocalPath string `json:"dest_local_path"`
-			TrackTransfer bool   `json:"track_transfer"`
+			Remote         string `json:"remote"`
+			Path           string `json:"path"`
+			DestLocalPath  string `json:"dest_local_path"`
+			TrackTransfer  bool   `json:"track_transfer"`
+			TransferID     string `json:"transfer_id"`
+			HiddenFromList bool   `json:"hidden_from_list"`
 		}
 		if err := unmarshalPayload(payload, &req); err != nil {
 			return nil, err
 		}
-		n, err := eng.DownloadToLocalFileTracked(ctx, req.Remote, req.Path, req.DestLocalPath, req.TrackTransfer)
+		n, err := eng.DownloadToLocalFileTrackedWithOptions(
+			ctx,
+			req.Remote,
+			req.Path,
+			req.DestLocalPath,
+			req.TrackTransfer,
+			req.TransferID,
+			req.HiddenFromList,
+		)
 		if err != nil {
 			return nil, err
 		}

@@ -183,17 +183,15 @@ fun ImageViewerScreen(
     }
 
     // Load active full-res image (+ gentle prefetch of +/- 1 adjacent images).
-    val currentForceOrig = currentEntry.path in viewer.forceOriginalPaths
     val currentCachedRec = state.currentFolderCacheManifest.entries[currentEntry.name]
-    val currentCachedMediaPath = if (!currentForceOrig &&
-        state.mediaCacheConfig.enabled &&
-        state.mediaCacheConfig.preferCachedWhenOpening &&
+    val useCurrentCached = viewer.preferCached &&
+        currentEntry.path !in viewer.forceOriginalPaths &&
         currentCachedRec != null &&
         currentCachedRec.cachedFileName.isNotBlank()
-    ) {
+    val currentCachedMediaPath = if (useCurrentCached) {
         RcloneConfigHelper.joinPath(
             RcloneConfigHelper.mediaCacheDirPath(viewer.folderPath),
-            currentCachedRec.cachedFileName
+            currentCachedRec!!.cachedFileName
         )
     } else {
         null
@@ -203,7 +201,7 @@ fun ImageViewerScreen(
         viewer.remote,
         viewer.folderPath,
         currentIdx,
-        currentForceOrig,
+        viewer.preferCached,
         currentCachedMediaPath,
         state.mediaCacheConfig.enabled
     ) {
@@ -212,11 +210,9 @@ fun ImageViewerScreen(
             .distinct()
         for (idx in candidateIndices) {
             val item = entries[idx]
-            val forceOrig = item.path in viewer.forceOriginalPaths
+            val forceOrig = !viewer.preferCached || item.path in viewer.forceOriginalPaths
             val rec = controller.state.value.currentFolderCacheManifest.entries[item.name]
             val cachedPath = if (!forceOrig &&
-                controller.state.value.mediaCacheConfig.enabled &&
-                controller.state.value.mediaCacheConfig.preferCachedWhenOpening &&
                 rec != null &&
                 rec.cachedFileName.isNotBlank()
             ) {
@@ -267,11 +263,9 @@ fun ImageViewerScreen(
             modifier = Modifier.fillMaxSize()
         ) { pageIdx ->
             val pageEntry = entries[pageIdx]
-            val pageForceOrig = pageEntry.path in viewer.forceOriginalPaths
+            val pageForceOrig = !viewer.preferCached || pageEntry.path in viewer.forceOriginalPaths
             val pageRec = state.currentFolderCacheManifest.entries[pageEntry.name]
             val pageCachedPath = if (!pageForceOrig &&
-                state.mediaCacheConfig.enabled &&
-                state.mediaCacheConfig.preferCachedWhenOpening &&
                 pageRec != null &&
                 pageRec.cachedFileName.isNotBlank()
             ) {
@@ -299,7 +293,7 @@ fun ImageViewerScreen(
             )
         }
 
-        // Top translucent bar (Back, Name & X/N index, Full Res toggle, Zoom Reset, Open External)
+        // Top translucent bar (Back, Name & X/N index, .img Cache toggle, Zoom Reset, Open External)
         AnimatedVisibility(
             visible = showChrome,
             enter = fadeIn(),
@@ -337,7 +331,12 @@ fun ImageViewerScreen(
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
-                        val metaSuffix = if (currentCachedMediaPath != null) " • .img preview" else ""
+                        val hasCachedForCurrent = currentCachedRec != null && currentCachedRec.cachedFileName.isNotBlank()
+                        val metaSuffix = when {
+                            currentCachedMediaPath != null -> " • .img cache"
+                            hasCachedForCurrent -> " • Original"
+                            else -> ""
+                        }
                         Text(
                             text = "${currentIdx + 1} / ${entries.size} • ${RcloneConfigHelper.formatBytes(currentEntry.size)}$metaSuffix",
                             color = Color.White.copy(alpha = 0.78f),
@@ -362,14 +361,13 @@ fun ImageViewerScreen(
                         }
                     }
 
-                    if (currentCachedRec != null && currentCachedRec.cachedFileName.isNotBlank() && state.mediaCacheConfig.preferCachedWhenOpening) {
-                        IconButton(onClick = { controller.toggleImageViewerOriginal(currentEntry.path) }) {
-                            Icon(
-                                imageVector = if (currentForceOrig) Icons.Default.Cached else Icons.Default.HighQuality,
-                                contentDescription = if (currentForceOrig) "Switch to .img preview" else "Load full original",
-                                tint = if (currentForceOrig) Color(0xFF38BDF8) else Color.White
-                            )
-                        }
+                    val isUsingCache = viewer.preferCached
+                    IconButton(onClick = { controller.toggleImageViewerPreferCached() }) {
+                        Icon(
+                            imageVector = if (isUsingCache) Icons.Default.Cached else Icons.Default.HighQuality,
+                            contentDescription = if (isUsingCache) "Viewing .img cache (tap for original)" else "Viewing original (tap for .img cache)",
+                            tint = if (isUsingCache) Color(0xFF34D399) else Color.White.copy(alpha = 0.85f)
+                        )
                     }
 
                     IconButton(

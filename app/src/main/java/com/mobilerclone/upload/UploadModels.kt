@@ -25,10 +25,17 @@ enum class UploadItemStatus {
 }
 
 @Serializable
+enum class TransferBatchDirection {
+    UPLOAD,
+    DOWNLOAD
+}
+
+@Serializable
 enum class UploadSourceKind {
     SAF_TREE,
     SAF_FILES,
-    LOCAL_ENTRIES
+    LOCAL_ENTRIES,
+    REMOTE_ENTRIES
 }
 
 @Serializable
@@ -51,12 +58,18 @@ data class UploadBatch(
     val id: String,
     val title: String,
     val sourceKind: UploadSourceKind,
+    val direction: TransferBatchDirection = TransferBatchDirection.UPLOAD,
     val dstRemote: String,
     val dstDir: String,
     val remoteRoot: String,
+    val srcRemote: String = "",
+    val srcDir: String = "",
     val sourceTreeUri: String = "",
     val sourceFileUris: List<String> = emptyList(),
     val sourceLocalEntries: List<FileEntry> = emptyList(),
+    val sourceRemoteEntries: List<FileEntry> = emptyList(),
+    val destLocalDirPath: String = "",
+    val destTreeUri: String = "",
     val status: UploadBatchStatus = UploadBatchStatus.PREPARING,
     val dirsToCreate: List<String> = emptyList(),
     val dirsPrepared: Boolean = false,
@@ -78,6 +91,15 @@ data class UploadBatch(
     val createdAtMillis: Long = System.currentTimeMillis(),
     val updatedAtMillis: Long = System.currentTimeMillis()
 ) {
+    val isDownload: Boolean
+        get() = direction == TransferBatchDirection.DOWNLOAD
+
+    val verbPresent: String
+        get() = if (isDownload) "Downloading" else "Uploading"
+
+    val verbPast: String
+        get() = if (isDownload) "downloaded" else "uploaded"
+
     val isActive: Boolean
         get() = status == UploadBatchStatus.PREPARING ||
             status == UploadBatchStatus.QUEUED ||
@@ -100,7 +122,7 @@ data class UploadBatch(
     val progressFraction: Float?
         get() = when {
             status == UploadBatchStatus.COMPLETED -> 1f
-            status == UploadBatchStatus.PREPARING && totalFiles > 0 ->
+            status == UploadBatchStatus.PREPARING && totalFiles > 0 && !isDownload ->
                 (stagedFiles.toFloat() / totalFiles.toFloat()).coerceIn(0f, 1f)
             totalBytes > 0L -> (aggregateTransferredBytes.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f)
             totalFiles > 0 -> (completedFiles.toFloat() / totalFiles.toFloat()).coerceIn(0f, 1f)
