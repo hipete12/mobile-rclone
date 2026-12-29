@@ -4,7 +4,7 @@
 
 !define APP_NAME "Mobile Rclone Desktop"
 !define APP_PUBLISHER "mobile-rclone"
-!define APP_VERSION "0.2.6"
+!define APP_VERSION "0.2.7"
 !define APP_EXE "mobile-rclone-desktop.exe"
 !define UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\MobileRcloneDesktop"
 
