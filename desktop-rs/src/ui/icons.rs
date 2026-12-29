@@ -62,6 +62,8 @@ icons! {
     CLOSE = X;
     SEARCH = MAGNIFYING_GLASS;
     MORE = DOTS_THREE_VERTICAL;
+    /// Folders left out of a long path.
+    ELLIPSIS = DOTS_THREE;
 
     // Actions
     ADD = PLUS;

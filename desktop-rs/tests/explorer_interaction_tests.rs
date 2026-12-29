@@ -537,12 +537,13 @@ fn single_click_selects_double_click_navigates_and_three_dots_menu_works_on_ever
     h.click_at(dots[0], Modifiers::NONE);
     let menu_out_0 = h.step(vec![], Modifiers::NONE, 0.05);
     assert!(
-        find_text_center(&menu_out_0, "Open Folder").is_some(),
-        "clicking ••• on row 0 must open folder menu with 'Open Folder'"
+        find_text_center(&menu_out_0, "Open folder").is_some(),
+        "clicking ••• on row 0 must open folder menu with 'Open folder'"
     );
     assert!(
-        find_text_center(&menu_out_0, "Rename (F2)").is_some(),
-        "clicking ••• on row 0 must render 'Rename (F2)'"
+        find_text_center(&menu_out_0, "Rename").is_some()
+            && find_text_center(&menu_out_0, "F2").is_some(),
+        "clicking ••• on row 0 must render 'Rename' with its shortcut 'F2'"
     );
 
     // Close menu by clicking empty space, then click ••• on row 1
@@ -552,7 +553,7 @@ fn single_click_selects_double_click_navigates_and_three_dots_menu_works_on_ever
     h.click_at(dots2[1], Modifiers::NONE);
     let menu_out_1 = h.step(vec![], Modifiers::NONE, 0.05);
     assert!(
-        find_text_center(&menu_out_1, "Open Folder").is_some(),
+        find_text_center(&menu_out_1, "Open folder").is_some(),
         "clicking ••• on row 1 must ALSO open folder menu"
     );
     h.click_at(Pos2::new(500.0, 650.0), Modifiers::NONE);
@@ -708,8 +709,8 @@ fn ctrl_c_x_v_z_a_f2_delete_and_drag_drop_move_with_undo() {
     h.click_at(grid_dots[0], Modifiers::NONE);
     let grid_menu_out = h.step(vec![], Modifiers::NONE, 0.05);
     assert!(
-        find_text_center(&grid_menu_out, "Open Folder").is_some(),
-        "clicking ••• on Grid View folder tile must open menu with 'Open Folder'"
+        find_text_center(&grid_menu_out, "Open folder").is_some(),
+        "clicking ••• on Grid View folder tile must open menu with 'Open folder'"
     );
     // Close menu and double-click Projects from empty selection
     h.click_at(Pos2::new(1050.0, 720.0), Modifiers::NONE);
@@ -775,7 +776,7 @@ fn grid_view_renders_pictures_above_folders_and_other_files() {
 
     let pic_a_pos = find_text_center(&out, "alpha_pic.jpg").expect("alpha_pic.jpg painted");
     let pic_b_pos = find_text_center(&out, "beta_pic.png").expect("beta_pic.png painted");
-    let sep_pos = find_text_center(&out, "Folders & Other Files").expect("section divider painted");
+    let sep_pos = find_text_center(&out, "Folders and other files").expect("section divider painted");
     let folder_pos = find_text_center(&out, "AlbumFolder").expect("AlbumFolder painted");
     let note_pos = find_text_center(&out, "notes.txt").expect("notes.txt painted");
 
@@ -788,7 +789,7 @@ fn grid_view_renders_pictures_above_folders_and_other_files() {
     );
     assert!(
         sep_pos.y < folder_pos.y && sep_pos.y < note_pos.y,
-        "Folders & Other Files must render cleanly below pictures divider: sep={:?}, folder={:?}, note={:?}",
+        "Folders and other files must render cleanly below pictures divider: sep={:?}, folder={:?}, note={:?}",
         sep_pos,
         folder_pos,
         note_pos
