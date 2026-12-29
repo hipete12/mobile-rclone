@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/accounting"
 )
 
@@ -91,6 +92,15 @@ func (mj *managedJob) updateProgressLocked(transferred, total int64, rcloneSpeed
 	}
 }
 
+// markStartedLocked restarts the clock, so that waiting time doesn't lower the reported speed.
+func (mj *managedJob) markStartedLocked() {
+	now := time.Now()
+	mj.job.Status = TransferRunning
+	mj.job.StartedAt = now.UnixMilli()
+	mj.startedTime = now
+	mj.lastSampleTime = now
+}
+
 func (mj *managedJob) finishLocked(err error, ctxErr error) {
 	now := time.Now()
 	mj.job.FinishedAt = now.UnixMilli()
@@ -125,6 +135,9 @@ type TransferManager struct {
 
 	mu   sync.RWMutex
 	jobs map[string]*managedJob
+
+	uploads   fileLimiter
+	downloads fileLimiter
 }
 
 func NewTransferManager(eng *Engine) *TransferManager {
@@ -278,7 +291,29 @@ func (e *Engine) StartTransfer(op, srcRemote, srcPath, dstRemote, dstPath string
 	go func() {
 		defer mj.cancel()
 
-		jobCtx := accounting.WithStatsGroup(ctx, mj.job.ID)
+		workCtx := ctx
+		if limiter := e.transfers.limiterFor(srcRemote, dstRemote); limiter != nil {
+			// A folder transfers several files at once, up to rclone's default when nothing is set.
+			want := 1
+			if isDir {
+				if want = limiter.current(); want == 0 {
+					want = fs.GetConfig(ctx).Transfers
+				}
+			}
+			slots, err := e.transfers.waitForSlots(ctx, mj, limiter, want)
+			if err != nil {
+				e.transfers.finishTrackedJob(mj, err, ctx.Err())
+				return
+			}
+			defer limiter.release(slots)
+			if isDir {
+				var ci *fs.ConfigInfo
+				workCtx, ci = fs.AddConfig(ctx)
+				ci.Transfers = slots
+			}
+		}
+
+		jobCtx := accounting.WithStatsGroup(workCtx, mj.job.ID)
 		stats := accounting.StatsGroup(jobCtx, mj.job.ID)
 		stats.ResetCounters()
 

@@ -799,6 +799,15 @@ func (e *Engine) DownloadToLocalFileTrackedWithOptions(
 		}
 	}
 
+	if mj != nil {
+		slots, err := e.transfers.waitForSlots(workCtx, mj, &e.transfers.downloads, 1)
+		if err != nil {
+			finishJob(err)
+			return 0, err
+		}
+		defer e.transfers.downloads.release(slots)
+	}
+
 	rc, err := obj.Open(workCtx)
 	if err != nil {
 		outErr := fmt.Errorf("engine: open %s:%s: %w", remote, relPath, err)
@@ -903,6 +912,13 @@ func (e *Engine) UploadFromLocalFileTrackedWithOptions(
 
 	var reader io.ReadCloser = in
 	if mj != nil {
+		slots, err := e.transfers.waitForSlots(workCtx, mj, &e.transfers.uploads, 1)
+		if err != nil {
+			e.transfers.finishTrackedJob(mj, err, workCtx.Err())
+			mj.cancel()
+			return err
+		}
+		defer e.transfers.uploads.release(slots)
 		reader = newProgressReader(in, e.transfers, mj, totalBytes)
 	}
 	_, err = operations.RcatSize(workCtx, f, clean, reader, totalBytes, st.ModTime(), nil)

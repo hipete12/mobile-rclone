@@ -566,6 +566,17 @@ func (d *Dispatcher) dispatchInner(method string, payload []byte) (any, error) {
 		}
 		return eng.StartTransfer(req.Operation, req.SrcRemote, req.SrcPath, req.DstRemote, req.DstPath, req.IsDir)
 
+	case "set_transfer_limits":
+		var req struct {
+			Uploads   int `json:"uploads"`
+			Downloads int `json:"downloads"`
+		}
+		if err := unmarshalPayload(payload, &req); err != nil {
+			return nil, err
+		}
+		eng.SetTransferLimits(req.Uploads, req.Downloads)
+		return map[string]any{"applied": true}, nil
+
 	case "get_transfer":
 		var req struct {
 			ID string `json:"id"`
