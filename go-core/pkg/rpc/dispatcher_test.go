@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/rclone/gofakes3"
@@ -144,5 +145,41 @@ func TestRPCFullEndToEndCustomEndpointWorkflow(t *testing.T) {
 	_ = json.Unmarshal([]byte(errRaw), &errResp)
 	if errResp.OK || errResp.Error == "" {
 		t.Fatalf("expected error response for unknown method, got %s", errRaw)
+	}
+}
+
+func TestStartedCallsReturnAtOnceAndReportTheirResults(t *testing.T) {
+	d := NewDispatcher()
+	const calls = 300
+	for i := range calls {
+		method := "generate_secret"
+		if i%2 == 1 {
+			method = "does_not_exist"
+		}
+		req, _ := json.Marshal(map[string]any{"id": i, "method": method, "payload": `{"bits":128}`})
+		if raw := d.Dispatch("start_call", string(req)); !strings.Contains(raw, `"ok":true`) {
+			t.Fatal(raw)
+		}
+	}
+	seen := map[uint64]bool{}
+	for range calls {
+		var env struct {
+			OK   bool         `json:"ok"`
+			Data finishedCall `json:"data"`
+		}
+		if err := json.Unmarshal([]byte(d.Dispatch("finished_call", "{}")), &env); err != nil || !env.OK {
+			t.Fatal(env, err)
+		}
+		var res Response
+		if err := json.Unmarshal([]byte(env.Data.Response), &res); err != nil {
+			t.Fatal(err)
+		}
+		if res.OK != (env.Data.ID%2 == 0) {
+			t.Fatalf("call %d: %s", env.Data.ID, env.Data.Response)
+		}
+		seen[env.Data.ID] = true
+	}
+	if len(seen) != calls {
+		t.Fatalf("%d of %d results", len(seen), calls)
 	}
 }
