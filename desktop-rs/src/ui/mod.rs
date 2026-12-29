@@ -2,18 +2,18 @@ pub mod dialogs;
 pub mod editor;
 pub mod explorer;
 pub mod image_viewer;
+pub mod progress_detail;
 pub mod remotes;
 pub mod transfers;
 
-use crate::models::{AppTab, ExplorerViewMode, GridViewConfig};
+use crate::models::{AppTab, ExplorerViewMode, GridViewConfig, ThemeMode};
 use crate::state::DesktopAppState;
-use crate::theme::{
-    apply_modern_dark_theme, ACCENT_DANGER, ACCENT_TEAL, BG_SURFACE, TEXT_MUTED,
-};
+use crate::theme::ThemePalette;
 use crate::ui::dialogs::ExplorerDialogState;
 use crate::ui::editor::render_text_editor;
 use crate::ui::explorer::render_explorer_screen;
 use crate::ui::image_viewer::render_image_viewer;
+use crate::ui::progress_detail::render_progress_detail_modal;
 use crate::ui::remotes::{render_remotes_screen, RemotesDialogState};
 use crate::ui::transfers::render_transfers_screen;
 use egui::{Color32, ColorImage, RichText, TextureHandle, TextureOptions, Vec2};
@@ -42,6 +42,7 @@ enum TourPhase {
     StepEditor,
     StepTransfers,
     StepImageViewer,
+    StepLightMode,
     Done,
 }
 
@@ -73,6 +74,7 @@ pub struct DesktopApp {
     brand_icon: Option<TextureHandle>,
     textures: HashMap<String, (TextureHandle, f32)>,
     viewer_textures: HashMap<String, (TextureHandle, f32)>,
+    applied_theme_mode: Option<ThemeMode>,
     last_fullscreen_sent: bool,
     last_transfer_poll: Instant,
     tour: Option<TourRunner>,
@@ -84,7 +86,8 @@ impl DesktopApp {
         mut state: DesktopAppState,
         tour_cfg: Option<ScreenshotTourConfig>,
     ) -> Self {
-        apply_modern_dark_theme(&cc.egui_ctx);
+        let initial_theme = state.theme_mode;
+        crate::theme::apply_theme(&cc.egui_ctx, initial_theme);
         let brand_icon = image::load_from_memory(include_bytes!("../../assets/icon.png"))
             .ok()
             .map(|img| {
@@ -108,6 +111,7 @@ impl DesktopApp {
             brand_icon,
             textures: HashMap::new(),
             viewer_textures: HashMap::new(),
+            applied_theme_mode: Some(initial_theme),
             last_fullscreen_sent: false,
             last_transfer_poll: Instant::now(),
             tour: tour_cfg.map(TourRunner::new),
@@ -361,8 +365,8 @@ impl DesktopApp {
                     if let Some(img_entry) = first_img {
                         self.state.open_image_viewer(img_entry, false);
                     } else {
-                        tour.phase = TourPhase::Done;
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        tour.phase = TourPhase::StepLightMode;
+                        tour.frames_in_phase = 0;
                         return;
                     }
                 }
@@ -370,6 +374,18 @@ impl DesktopApp {
                     && self.state.in_flight_viewer_images.is_empty()
                 {
                     tour.pending_filename = Some("11_image_viewer.png");
+                    tour.screenshot_requested = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));
+                }
+            }
+            TourPhase::StepLightMode => {
+                if tour.frames_in_phase == 1 {
+                    self.state.close_image_viewer();
+                    self.state.select_tab(AppTab::Explorer);
+                    self.state.set_theme_mode(ThemeMode::Light);
+                }
+                if tour.frames_in_phase >= 8 {
+                    tour.pending_filename = Some("12_light_mode.png");
                     tour.screenshot_requested = true;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));
                 }
@@ -394,13 +410,21 @@ fn next_tour_phase(p: TourPhase) -> TourPhase {
         TourPhase::StepCryptWizard => TourPhase::StepEditor,
         TourPhase::StepEditor => TourPhase::StepTransfers,
         TourPhase::StepTransfers => TourPhase::StepImageViewer,
-        TourPhase::StepImageViewer | TourPhase::Done => TourPhase::Done,
+        TourPhase::StepImageViewer => TourPhase::StepLightMode,
+        TourPhase::StepLightMode | TourPhase::Done => TourPhase::Done,
     }
 }
 
 impl eframe::App for DesktopApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if self.applied_theme_mode != Some(self.state.theme_mode) {
+            crate::theme::apply_theme(ctx, self.state.theme_mode);
+            self.applied_theme_mode = Some(self.state.theme_mode);
+        }
+        let palette = ThemePalette::for_mode(self.state.theme_mode);
+
         self.state.poll_messages();
+        self.state.poll_stream_child();
         self.sync_textures(ctx);
         self.handle_keyboard_shortcuts(ctx);
 
@@ -417,7 +441,8 @@ impl eframe::App for DesktopApp {
             .state
             .transfers
             .iter()
-            .any(|t| t.status == "running" || t.status == "pending");
+            .any(|t| t.status == "running" || t.status == "pending")
+            || self.state.batches.iter().any(|b| b.status.is_active());
         if (self.state.active_tab == AppTab::Transfers || has_active_transfers)
             && self.last_transfer_poll.elapsed() >= Duration::from_millis(750)
         {
@@ -469,7 +494,7 @@ impl eframe::App for DesktopApp {
                 .exact_width(176.0)
                 .frame(
                     egui::Frame::new()
-                        .fill(BG_SURFACE)
+                        .fill(palette.bg_surface)
                         .inner_margin(egui::Margin::symmetric(10, 10)),
                 )
                 .show(ctx, |ui| {
@@ -479,7 +504,11 @@ impl eframe::App for DesktopApp {
                         }
                         ui.label(RichText::new("mobile-rclone").strong().size(15.0));
                     });
-                    ui.label(RichText::new("Desktop • PQ Vault").small().color(ACCENT_TEAL));
+                    ui.label(
+                        RichText::new("Desktop • PQ Vault")
+                            .small()
+                            .color(palette.accent_teal),
+                    );
                     ui.add_space(10.0);
 
                     let running_tx = self
@@ -487,11 +516,17 @@ impl eframe::App for DesktopApp {
                         .transfers
                         .iter()
                         .filter(|t| t.status == "running")
-                        .count();
+                        .count()
+                        + self
+                            .state
+                            .batches
+                            .iter()
+                            .filter(|b| b.status.is_active())
+                            .count();
 
                     let nav_btn = |ui: &mut egui::Ui, active: bool, label: String| {
                         let fill = if active {
-                            Color32::from_rgb(24, 118, 186)
+                            palette.accent_primary_btn
                         } else {
                             Color32::TRANSPARENT
                         };
@@ -535,27 +570,46 @@ impl eframe::App for DesktopApp {
 
                     ui.add_space(12.0);
                     ui.separator();
-                    ui.label(RichText::new("REMOTES").small().color(TEXT_MUTED));
+                    ui.label(RichText::new("REMOTES").small().color(palette.text_muted));
                     ui.add_space(4.0);
 
                     let remotes_snap = self.state.remotes.clone();
-                    egui::ScrollArea::vertical().show(ui, |ui| {
-                        for r in &remotes_snap {
-                            let active = self.state.active_tab == AppTab::Explorer
-                                && self.state.current_remote == r.name;
-                            let icon = if r.is_default_local {
-                                "💻"
-                            } else if r.is_crypt {
-                                "🔒"
-                            } else {
-                                "☁"
-                            };
-                            if ui
-                                .selectable_label(active, format!("{} {}", icon, r.name))
-                                .clicked()
-                            {
-                                self.state.open_remote(&r.name, "");
+                    egui::ScrollArea::vertical()
+                        .max_height((ui.available_height() - 44.0).max(80.0))
+                        .show(ui, |ui| {
+                            for r in &remotes_snap {
+                                let active = self.state.active_tab == AppTab::Explorer
+                                    && self.state.current_remote == r.name;
+                                let icon = if r.is_default_local {
+                                    "💻"
+                                } else if r.is_crypt {
+                                    "🔒"
+                                } else {
+                                    "☁"
+                                };
+                                if ui
+                                    .selectable_label(active, format!("{} {}", icon, r.name))
+                                    .clicked()
+                                {
+                                    self.state.open_remote(&r.name, "");
+                                }
                             }
+                        });
+
+                    ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
+                        let theme_label = match self.state.theme_mode {
+                            ThemeMode::Dark => "☀ Light Mode",
+                            ThemeMode::Light => "🌙 Dark Mode",
+                        };
+                        if ui
+                            .add_sized(
+                                Vec2::new(ui.available_width(), 28.0),
+                                egui::Button::new(RichText::new(theme_label).small()),
+                            )
+                            .on_hover_text("Switch between Dark and Light appearance")
+                            .clicked()
+                        {
+                            self.state.toggle_theme_mode();
                         }
                     });
                 });
@@ -569,18 +623,26 @@ impl eframe::App for DesktopApp {
                 .frame(
                     egui::Frame::new()
                         .fill(if self.state.error_message.is_some() {
-                            Color32::from_rgb(64, 22, 26)
+                            palette.danger_banner_bg
                         } else {
-                            Color32::from_rgb(16, 44, 48)
+                            palette.teal_banner_bg
                         })
                         .inner_margin(egui::Margin::symmetric(12, 6)),
                 )
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
                         if let Some(err) = &self.state.error_message {
-                            ui.label(RichText::new(format!("⚠ {}", err)).small().color(ACCENT_DANGER));
+                            ui.label(
+                                RichText::new(format!("⚠ {}", err))
+                                    .small()
+                                    .color(palette.accent_danger),
+                            );
                         } else if let Some(msg) = &self.state.status_message {
-                            ui.label(RichText::new(msg).small().color(ACCENT_TEAL));
+                            ui.label(
+                                RichText::new(msg)
+                                    .small()
+                                    .color(palette.accent_teal),
+                            );
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui.small_button("Dismiss").clicked() {
@@ -594,7 +656,7 @@ impl eframe::App for DesktopApp {
 
         // Central view
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(crate::theme::BG_BASE).inner_margin(0.0))
+            .frame(egui::Frame::new().fill(palette.bg_base).inner_margin(0.0))
             .show(ctx, |ui| match self.state.active_tab {
                 AppTab::Explorer => render_explorer_screen(
                     ctx,
@@ -612,6 +674,7 @@ impl eframe::App for DesktopApp {
                 AppTab::Transfers => render_transfers_screen(ui, &mut self.state),
             });
 
+        render_progress_detail_modal(ctx, &mut self.state);
         self.advance_screenshot_tour(ctx);
     }
 }

@@ -1,8 +1,9 @@
 use crate::state::DesktopAppState;
-use crate::theme::{ACCENT_AMBER, ACCENT_PRIMARY, BG_SURFACE, TEXT_MUTED};
+use crate::theme::ThemePalette;
 use egui::{Align, Layout, RichText};
 
 pub fn render_text_editor(ctx: &egui::Context, state: &mut DesktopAppState) {
+    let palette = ThemePalette::for_mode(state.theme_mode);
     // Ctrl+S shortcut to save
     if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::S)) && !state.is_saving_editor
     {
@@ -14,7 +15,11 @@ pub fn render_text_editor(ctx: &egui::Context, state: &mut DesktopAppState) {
     };
 
     egui::TopBottomPanel::top("editor_top_bar")
-        .frame(egui::Frame::new().fill(BG_SURFACE).inner_margin(egui::Margin::symmetric(12, 8)))
+        .frame(
+            egui::Frame::new()
+                .fill(palette.bg_surface)
+                .inner_margin(egui::Margin::symmetric(12, 8)),
+        )
         .show(ctx, |ui| {
             ui.horizontal(|ui| {
                 if ui.button("< Back").clicked() {
@@ -25,10 +30,10 @@ pub fn render_text_editor(ctx: &egui::Context, state: &mut DesktopAppState) {
                 ui.label(
                     RichText::new(format!("{}:/{}", doc_snap.remote, doc_snap.path))
                         .small()
-                        .color(TEXT_MUTED),
+                        .color(palette.text_muted),
                 );
                 if doc_snap.is_dirty() {
-                    ui.label(RichText::new("• Modified").small().color(ACCENT_AMBER));
+                    ui.label(RichText::new("• Modified").small().color(palette.accent_amber));
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui
@@ -39,7 +44,7 @@ pub fn render_text_editor(ctx: &egui::Context, state: &mut DesktopAppState) {
                                     .color(egui::Color32::WHITE)
                                     .strong(),
                             )
-                            .fill(egui::Color32::from_rgb(24, 118, 186)),
+                            .fill(palette.accent_primary_btn),
                         )
                         .clicked()
                     {
@@ -63,7 +68,11 @@ pub fn render_text_editor(ctx: &egui::Context, state: &mut DesktopAppState) {
         });
 
     egui::TopBottomPanel::bottom("editor_status_bar")
-        .frame(egui::Frame::new().fill(BG_SURFACE).inner_margin(egui::Margin::symmetric(12, 5)))
+        .frame(
+            egui::Frame::new()
+                .fill(palette.bg_surface)
+                .inner_margin(egui::Margin::symmetric(12, 5)),
+        )
         .show(ctx, |ui| {
             if let Some(doc) = &state.editor_doc {
                 let lines = doc.content.lines().count().max(1);
@@ -72,10 +81,14 @@ pub fn render_text_editor(ctx: &egui::Context, state: &mut DesktopAppState) {
                     ui.label(
                         RichText::new(format!("{} line(s) • {} character(s)", lines, chars))
                             .small()
-                            .color(TEXT_MUTED),
+                            .color(palette.text_muted),
                     );
                     if doc.is_new {
-                        ui.label(RichText::new("New file").small().color(ACCENT_PRIMARY));
+                        ui.label(
+                            RichText::new("New file")
+                                .small()
+                                .color(palette.accent_primary),
+                        );
                     }
                 });
             }

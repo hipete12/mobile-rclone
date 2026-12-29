@@ -143,6 +143,30 @@ class FolderMediaCacheManager(
     }
 
     /**
+     * Loads any existing `<folderPath>/.img/.manifest.json` immediately on folder entry
+     * (without triggering compression or requiring caching to be enabled) so frame-1
+     * thumbnails in Grid/List/Image Viewer can reuse `.img` previews immediately without flicker.
+     */
+    suspend fun loadExistingManifestFast(
+        remote: String,
+        folderPath: String,
+        folderEntries: List<FileEntry>
+    ): MediaCacheManifest = withContext(ioDispatcher) {
+        val clean = folderPath.trim().trim('/')
+        if (RcloneConfigHelper.isInsideMediaCachePath(clean)) return@withContext MediaCacheManifest()
+        val key = folderKey(remote, clean)
+        manifestsByFolder[key]?.let { return@withContext it }
+        if (folderEntries.none { RcloneConfigHelper.isHiddenMediaCacheFolder(it) }) {
+            return@withContext MediaCacheManifest()
+        }
+        val mutex = manifestMutexes.computeIfAbsent(key) { Mutex() }
+        mutex.withLock {
+            manifestsByFolder[key]?.let { return@withLock it }
+            loadManifestIfPresent(remote, clean, folderEntries) ?: MediaCacheManifest()
+        }
+    }
+
+    /**
      * Synchronizes `<folderPath>/.img` on [remote] against [folderEntries] using [config].
      * Safe to invoke automatically whenever a folder is opened; serializes per folder and
      * respects coroutine cancellation.

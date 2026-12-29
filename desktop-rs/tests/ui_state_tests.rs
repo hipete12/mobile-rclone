@@ -361,3 +361,172 @@ fn builtin_image_viewer_default_and_toggle() {
     app.open_file(two, None, false, false);
     assert!(app.image_viewer.is_none());
 }
+
+#[test]
+fn theme_mode_progress_detail_prefer_cached_and_grid_auto_exit() {
+    use mobile_rclone_desktop::backend::FfiRcloneBackend;
+    use mobile_rclone_desktop::media_cache::FolderMediaCacheManager;
+    use mobile_rclone_desktop::models::{ExplorerViewMode, ProgressDetailTarget, ThemeMode};
+    use mobile_rclone_desktop::state::DesktopAppState;
+    use mobile_rclone_desktop::thumbnail_cache::ThumbnailCache;
+    use std::sync::Arc;
+
+    let tmp = TempDir::new().unwrap();
+    let local = TempDir::new().unwrap();
+    std::fs::create_dir_all(local.path().join("SubFolder")).unwrap();
+    let paths = DesktopPaths::resolve(Some(tmp.path()), Some(local.path()));
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let backend: Arc<dyn mobile_rclone_desktop::backend::RcloneBackend> =
+        Arc::new(FfiRcloneBackend::load(None).expect("load FFI bridge"));
+    let thumb_cache = Arc::new(ThumbnailCache::new(
+        Arc::clone(&backend),
+        &paths.cache_dir,
+        Some(local.path().to_path_buf()),
+        2,
+        16,
+        1024 * 1024,
+    ));
+    let compressor = Arc::new(mobile_rclone_desktop::media_cache::RustMediaCompressor);
+    let cache_mgr = Arc::new(FolderMediaCacheManager::new(
+        Arc::clone(&backend),
+        compressor,
+        &paths.cache_dir,
+        Some(local.path().to_path_buf()),
+    ));
+    let mut app = DesktopAppState::new(backend, paths.clone(), rt.handle().clone(), thumb_cache, cache_mgr);
+
+    assert_eq!(app.theme_mode, ThemeMode::Dark);
+    app.toggle_theme_mode();
+    assert_eq!(app.theme_mode, ThemeMode::Light);
+    assert_eq!(paths.load_settings().theme_mode, ThemeMode::Light);
+    app.set_theme_mode(ThemeMode::Dark);
+    assert_eq!(paths.load_settings().theme_mode, ThemeMode::Dark);
+
+    app.open_progress_detail(ProgressDetailTarget::MediaCache);
+    assert_eq!(app.progress_detail_target, Some(ProgressDetailTarget::MediaCache));
+    app.close_progress_detail();
+    assert_eq!(app.progress_detail_target, None);
+
+    // Grid View exits automatically to List View upon directory navigation
+    app.enter_grid_view(GridViewConfig { columns: 5, spacing_px: 8, show_labels: true }, true);
+    assert_eq!(app.view_mode, ExplorerViewMode::Grid);
+    assert!(app.is_grid_full_screen);
+    app.navigate_to("SubFolder");
+    assert_eq!(app.view_mode, ExplorerViewMode::List);
+    assert!(!app.is_grid_full_screen);
+    assert_eq!(app.grid_config.columns, 5);
+
+    // Viewer prefer_cached toggle
+    app.entries = vec![FileEntry {
+        name: "photo.jpg".into(),
+        path: "photo.jpg".into(),
+        size: 100,
+        mime_type: "image/jpeg".into(),
+        mod_time_millis: 1,
+        is_dir: false,
+    }];
+    app.open_image_viewer(app.entries[0].clone(), false);
+    let initial_pref = app.image_viewer.as_ref().unwrap().prefer_cached;
+    app.toggle_image_viewer_prefer_cached();
+    assert_eq!(app.image_viewer.as_ref().unwrap().prefer_cached, !initial_pref);
+}
+
+#[test]
+fn bulk_folder_download_downloads_recursively_and_skips_img() {
+    use mobile_rclone_desktop::backend::FfiRcloneBackend;
+    use mobile_rclone_desktop::media_cache::FolderMediaCacheManager;
+    use mobile_rclone_desktop::models::TransferBatchStatus;
+    use mobile_rclone_desktop::state::DesktopAppState;
+    use mobile_rclone_desktop::thumbnail_cache::ThumbnailCache;
+    use std::sync::Arc;
+
+    let tmp = TempDir::new().unwrap();
+    let local_root = TempDir::new().unwrap();
+    let dest_root = TempDir::new().unwrap();
+    let album = local_root.path().join("Album");
+    std::fs::create_dir_all(album.join("Day1")).unwrap();
+    std::fs::create_dir_all(album.join(".img")).unwrap();
+    std::fs::write(album.join("Day1/pic.jpg"), b"jpeg-payload").unwrap();
+    std::fs::write(album.join(".img/pic.jpg.webp"), b"cached-skip").unwrap();
+    std::fs::write(local_root.path().join("notes.txt"), b"top-note").unwrap();
+
+    let paths = DesktopPaths::resolve(Some(tmp.path()), Some(local_root.path()));
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let backend: Arc<dyn mobile_rclone_desktop::backend::RcloneBackend> =
+        Arc::new(FfiRcloneBackend::load(None).expect("load FFI bridge"));
+    rt.block_on(backend.init(
+        &paths.vault_path().to_string_lossy(),
+        "",
+        &local_root.path().to_string_lossy(),
+    ))
+    .unwrap();
+    let thumb_cache = Arc::new(ThumbnailCache::new(
+        Arc::clone(&backend),
+        &paths.cache_dir,
+        Some(local_root.path().to_path_buf()),
+        2,
+        16,
+        1024 * 1024,
+    ));
+    let compressor = Arc::new(mobile_rclone_desktop::media_cache::RustMediaCompressor);
+    let cache_mgr = Arc::new(FolderMediaCacheManager::new(
+        Arc::clone(&backend),
+        compressor,
+        &paths.cache_dir,
+        Some(local_root.path().to_path_buf()),
+    ));
+    let mut app = DesktopAppState::new(backend, paths, rt.handle().clone(), thumb_cache, cache_mgr);
+    app.current_remote = "local".to_string();
+
+    let entries = vec![
+        FileEntry {
+            name: "Album".into(),
+            path: "Album".into(),
+            size: 0,
+            mime_type: "inode/directory".into(),
+            mod_time_millis: 1,
+            is_dir: true,
+        },
+        FileEntry {
+            name: "notes.txt".into(),
+            path: "notes.txt".into(),
+            size: 8,
+            mime_type: "text/plain".into(),
+            mod_time_millis: 1,
+            is_dir: false,
+        },
+    ];
+    app.download_remote_entries_to_dir(entries, dest_root.path().to_path_buf());
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while std::time::Instant::now() < deadline {
+        app.poll_messages();
+        if app
+            .batches
+            .first()
+            .is_some_and(|b| b.status == TransferBatchStatus::Completed)
+        {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+
+    let done = app.batches.first().expect("batch present");
+    assert_eq!(done.status, TransferBatchStatus::Completed);
+    assert_eq!(done.completed_files, 2);
+    assert_eq!(
+        std::fs::read(dest_root.path().join("Album/Day1/pic.jpg")).unwrap(),
+        b"jpeg-payload"
+    );
+    assert_eq!(
+        std::fs::read(dest_root.path().join("notes.txt")).unwrap(),
+        b"top-note"
+    );
+    assert!(!dest_root.path().join("Album/.img/pic.jpg.webp").exists());
+}

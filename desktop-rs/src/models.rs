@@ -255,6 +255,24 @@ pub struct TransferJob {
     pub error: String,
 }
 
+impl TransferJob {
+    pub fn progress_fraction(&self) -> Option<f32> {
+        if self.total_bytes <= 0 {
+            None
+        } else {
+            Some((self.transferred_bytes as f64 / self.total_bytes as f64).clamp(0.0, 1.0) as f32)
+        }
+    }
+
+    pub fn eta_seconds(&self) -> Option<u64> {
+        if self.status != "running" || self.speed_bytes_per_sec <= 1.0 || self.total_bytes <= 0 {
+            return None;
+        }
+        let rem = (self.total_bytes - self.transferred_bytes).max(0);
+        Some((rem as f64 / self.speed_bytes_per_sec).ceil().max(0.0) as u64)
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct GeneratedSecret {
     #[serde(default)]
@@ -757,12 +775,152 @@ impl EditorDocument {
     }
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub enum ThemeMode {
+    #[default]
+    Dark,
+    Light,
+}
+
+impl ThemeMode {
+    pub fn toggled(self) -> Self {
+        match self {
+            Self::Dark => Self::Light,
+            Self::Light => Self::Dark,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Dark => "Dark",
+            Self::Light => "Light",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProgressDetailTarget {
+    Batch(String),
+    Job(String),
+    MediaCache,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransferBatchDirection {
+    Upload,
+    Download,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransferBatchStatus {
+    Preparing,
+    Running,
+    Paused,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+impl TransferBatchStatus {
+    pub fn is_active(self) -> bool {
+        matches!(self, Self::Preparing | Self::Running)
+    }
+
+    pub fn is_terminal(self) -> bool {
+        matches!(self, Self::Completed | Self::Cancelled | Self::Failed)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Preparing => "Preparing",
+            Self::Running => "Running",
+            Self::Paused => "Paused",
+            Self::Completed => "Completed",
+            Self::Failed => "Failed",
+            Self::Cancelled => "Cancelled",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransferBatchItemStatus {
+    Pending,
+    Running,
+    Completed,
+    Failed,
+}
+
+#[derive(Debug, Clone)]
+pub struct DesktopBatchItem {
+    pub index: usize,
+    pub display_name: String,
+    pub source_local_path: String,
+    pub remote_path: String,
+    pub local_dest_path: String,
+    pub size_bytes: i64,
+    pub status: TransferBatchItemStatus,
+    pub error: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct DesktopTransferBatch {
+    pub id: String,
+    pub title: String,
+    pub direction: TransferBatchDirection,
+    pub src_remote: String,
+    pub src_dir: String,
+    pub dst_remote: String,
+    pub dst_dir: String,
+    pub status: TransferBatchStatus,
+    pub status_detail: String,
+    pub last_error: String,
+    pub created_at_ms: i64,
+    pub total_files: usize,
+    pub completed_files: usize,
+    pub failed_files: usize,
+    pub total_bytes: i64,
+    pub completed_bytes: i64,
+    pub active_file_name: String,
+    pub active_file_transferred: i64,
+    pub active_file_total: i64,
+    pub speed_bytes_per_sec: f64,
+    pub items: Vec<DesktopBatchItem>,
+}
+
+impl DesktopTransferBatch {
+    pub fn transferred_bytes_overall(&self) -> i64 {
+        (self.completed_bytes + self.active_file_transferred).min(self.total_bytes.max(0))
+    }
+
+    pub fn overall_progress(&self) -> f32 {
+        if self.total_bytes > 0 {
+            (self.transferred_bytes_overall() as f64 / self.total_bytes as f64).clamp(0.0, 1.0)
+                as f32
+        } else if self.total_files > 0 {
+            (self.completed_files as f32 / self.total_files as f32).clamp(0.0, 1.0)
+        } else if self.status == TransferBatchStatus::Completed {
+            1.0
+        } else {
+            0.0
+        }
+    }
+
+    pub fn eta_seconds(&self) -> Option<u64> {
+        if !self.status.is_active() || self.speed_bytes_per_sec <= 1.0 || self.total_bytes <= 0 {
+            return None;
+        }
+        let rem = (self.total_bytes - self.transferred_bytes_overall()).max(0);
+        Some((rem as f64 / self.speed_bytes_per_sec).ceil().max(0.0) as u64)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ImageViewerState {
     pub remote: String,
     pub folder_path: String,
     pub entries: Vec<FileEntry>,
     pub current_index: usize,
+    pub prefer_cached: bool,
     pub force_original_paths: HashSet<String>,
     pub zoom: f32,
     pub pan: [f32; 2],
@@ -776,7 +934,7 @@ impl ImageViewerState {
 }
 
 /// Persistent desktop settings (grid options, `.img` media cache config, built-in viewer preference,
-/// and "Always use this app" defaults per extension).
+/// theme mode, and "Always use this app" defaults per extension).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DesktopSettings {
     #[serde(default)]
@@ -789,6 +947,8 @@ pub struct DesktopSettings {
     pub default_apps_by_ext: HashMap<String, String>,
     #[serde(default = "default_true")]
     pub use_builtin_image_viewer: bool,
+    #[serde(default)]
+    pub theme_mode: ThemeMode,
 }
 
 impl Default for DesktopSettings {
@@ -798,6 +958,7 @@ impl Default for DesktopSettings {
             media_cache_config: MediaCacheConfig::default(),
             default_apps_by_ext: HashMap::new(),
             use_builtin_image_viewer: true,
+            theme_mode: ThemeMode::Dark,
         }
     }
 }

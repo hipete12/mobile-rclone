@@ -47,10 +47,12 @@ import androidx.compose.material.icons.filled.AudioFile
 import androidx.compose.material.icons.filled.Cached
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.ContentCut
 import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.CreateNewFolder
+import androidx.compose.material.icons.filled.DarkMode
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.DriveFileRenameOutline
@@ -60,6 +62,7 @@ import androidx.compose.material.icons.filled.Fullscreen
 import androidx.compose.material.icons.filled.FullscreenExit
 import androidx.compose.material.icons.filled.GridView
 import androidx.compose.material.icons.filled.Image
+import androidx.compose.material.icons.filled.LightMode
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.PhoneAndroid
@@ -119,6 +122,7 @@ import com.mobilerclone.rclone.ClipboardMode
 import com.mobilerclone.rclone.FileEntry
 import com.mobilerclone.rclone.OpenStrategy
 import com.mobilerclone.rclone.RcloneConfigHelper
+import com.mobilerclone.ui.theme.AppThemeMode
 import kotlin.math.roundToInt
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
@@ -130,7 +134,8 @@ fun ExplorerScreen(
     needsStoragePermission: Boolean,
     onRequestStoragePermission: () -> Unit,
     onPickUploadFiles: () -> Unit,
-    onPickUploadFolder: () -> Unit
+    onPickUploadFolder: () -> Unit,
+    onPickDownloadFolder: (List<FileEntry>) -> Unit = {}
 ) {
     var showNewFolderDialog by remember { mutableStateOf(false) }
     var showNewFileDialog by remember { mutableStateOf(false) }
@@ -177,6 +182,17 @@ fun ExplorerScreen(
                         )
                         IconButton(onClick = { controller.selectAllVisible() }, modifier = Modifier.size(40.dp)) {
                             Icon(Icons.Default.SelectAll, contentDescription = "Select all", modifier = Modifier.size(20.dp))
+                        }
+                        IconButton(
+                            onClick = {
+                                val targets = state.entries.filter { it.path in state.selectedPaths }
+                                if (targets.isNotEmpty()) {
+                                    onPickDownloadFolder(targets)
+                                }
+                            },
+                            modifier = Modifier.size(40.dp)
+                        ) {
+                            Icon(Icons.Default.CloudDownload, contentDescription = "Download selected", modifier = Modifier.size(20.dp))
                         }
                         IconButton(onClick = { controller.copySelectionToClipboard(ClipboardMode.COPY) }, modifier = Modifier.size(40.dp)) {
                             Icon(Icons.Default.ContentCopy, contentDescription = "Copy", modifier = Modifier.size(20.dp))
@@ -290,7 +306,7 @@ fun ExplorerScreen(
                                 },
                                 modifier = Modifier.size(38.dp)
                             ) {
-                                Icon(Icons.Default.Tune, contentDescription = "Grid options", modifier = Modifier.size(20.dp))
+                                Icon(Icons.Default.Tune, contentDescription = "Grid settings", modifier = Modifier.size(20.dp))
                             }
                             IconButton(
                                 onClick = { controller.exitGridView() },
@@ -300,10 +316,7 @@ fun ExplorerScreen(
                             }
                         } else {
                             IconButton(
-                                onClick = {
-                                    isEnteringGridDialog = true
-                                    showGridConfigDialog = true
-                                },
+                                onClick = { controller.enterGridView(state.gridConfig, fullScreen = false) },
                                 modifier = Modifier.size(38.dp)
                             ) {
                                 Icon(Icons.Default.GridView, contentDescription = "Open grid view", modifier = Modifier.size(20.dp))
@@ -406,6 +419,20 @@ fun ExplorerScreen(
                                     },
                                     onClick = {
                                         controller.setUseBuiltinImageViewer(!state.useBuiltinImageViewer)
+                                        showSortMenu = false
+                                    }
+                                )
+                                DropdownMenuItem(
+                                    leadingIcon = {
+                                        Icon(
+                                            imageVector = if (state.themeMode == AppThemeMode.LIGHT) Icons.Default.LightMode else Icons.Default.DarkMode,
+                                            contentDescription = null,
+                                            tint = if (state.themeMode == AppThemeMode.DARK) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    },
+                                    text = { Text("Theme: ${state.themeMode.displayName}") },
+                                    onClick = {
+                                        controller.cycleThemeMode()
                                         showSortMenu = false
                                     }
                                 )
@@ -681,6 +708,8 @@ fun ExplorerScreen(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .padding(horizontal = 10.dp, vertical = 2.dp)
+                                    .clip(MaterialTheme.shapes.small)
+                                    .clickable { controller.openProgressDetail(ProgressDetailTarget.MediaCache) }
                             ) {
                                 Row(
                                     modifier = Modifier
@@ -709,7 +738,7 @@ fun ExplorerScreen(
                                                 "Caching .img (${cacheStatus.processedCount}/${cacheStatus.totalToProcess})$suffix"
                                             }
                                             cacheStatus.readOnlySkipped -> ".img cache skipped (read-only remote)"
-                                            else -> ".img cached ${cacheStatus.cachedItemCount} item(s) • saved ${RcloneConfigHelper.formatBytes(cacheStatus.savedBytes)}"
+                                            else -> ".img: ${cacheStatus.cachedItemCount} item(s) • ${RcloneConfigHelper.formatBytes(cacheStatus.totalCachedBytes)} cache (~${RcloneConfigHelper.formatBytes(cacheStatus.savedBytes)}/view saved)"
                                         },
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
@@ -750,6 +779,8 @@ fun ExplorerScreen(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .padding(horizontal = 10.dp, vertical = 2.dp)
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable { controller.openProgressDetail(ProgressDetailTarget.MediaCache) }
                         ) {
                             Row(
                                 modifier = Modifier
@@ -797,6 +828,10 @@ fun ExplorerScreen(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .padding(horizontal = 10.dp, vertical = 2.dp)
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable {
+                                    controller.openProgressDetail(ProgressDetailTarget.Batch(activeOrResumableBatch.id))
+                                }
                         ) {
                             Row(
                                 modifier = Modifier
@@ -821,12 +856,12 @@ fun ExplorerScreen(
                                     UploadBatchStatus.PAUSED,
                                     UploadBatchStatus.INTERRUPTED,
                                     UploadBatchStatus.FAILED ->
-                                        "Upload paused: ${activeOrResumableBatch.completedFiles}/${activeOrResumableBatch.totalFiles} files"
+                                        "${if (activeOrResumableBatch.isDownload) "Download" else "Upload"} paused: ${activeOrResumableBatch.completedFiles}/${activeOrResumableBatch.totalFiles} files"
                                     else -> {
                                         val suffix = if (activeOrResumableBatch.activeFileName.isNotBlank()) {
                                             " • ${activeOrResumableBatch.activeFileName}"
                                         } else ""
-                                        "Uploading ${activeOrResumableBatch.title} (${activeOrResumableBatch.completedFiles}/${activeOrResumableBatch.totalFiles})$suffix"
+                                        "${activeOrResumableBatch.verbPresent} ${activeOrResumableBatch.title} (${activeOrResumableBatch.completedFiles}/${activeOrResumableBatch.totalFiles})$suffix"
                                     }
                                 }
                                 Text(
@@ -849,13 +884,15 @@ fun ExplorerScreen(
                                     )
                                 }
                                 Text(
-                                    text = "Transfers",
+                                    text = "Details",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.primary,
                                     fontWeight = FontWeight.Medium,
                                     modifier = Modifier
                                         .clip(RoundedCornerShape(4.dp))
-                                        .clickable { controller.selectTab(AppTab.TRANSFERS) }
+                                        .clickable {
+                                            controller.openProgressDetail(ProgressDetailTarget.Batch(activeOrResumableBatch.id))
+                                        }
                                         .padding(horizontal = 6.dp, vertical = 2.dp)
                                 )
                             }
@@ -889,15 +926,48 @@ fun ExplorerScreen(
                         thumbnailCache = thumbnailCache,
                         controller = controller,
                         onRename = { renameTarget = it },
-                        onDelete = { deleteTargets = listOf(it) }
+                        onDelete = { deleteTargets = listOf(it) },
+                        onDownload = { onPickDownloadFolder(listOf(it)) }
                     )
                 } else {
                     LazyColumn(modifier = Modifier.fillMaxSize()) {
                         items(visible, key = { "${state.currentRemote}:${it.path}" }) { entry ->
                             val isSelected = entry.path in state.selectedPaths
-                            val hasCachedVersion = state.mediaCacheConfig.enabled &&
-                                state.currentFolderCacheManifest.entries[entry.name]?.cachedFileName?.isNotBlank() == true
+                            val cachedRec = state.currentFolderCacheManifest.entries[entry.name]
+                            val cachedThumbPath = cachedRec?.preferredThumbnailFileName()
+                                ?.takeIf { it.isNotBlank() }
+                                ?.let { thumbFile ->
+                                    RcloneConfigHelper.joinPath(RcloneConfigHelper.mediaCacheDirPath(state.currentPath), thumbFile)
+                                }
+                            val hasCachedVersion = cachedRec?.cachedFileName?.isNotBlank() == true
                             var showMenu by remember { mutableStateOf(false) }
+
+                            val canListThumb = !entry.isDir && (RcloneConfigHelper.isImageEntry(entry) || !cachedThumbPath.isNullOrBlank())
+                            val listThumbBmp by produceState<Bitmap?>(
+                                initialValue = if (canListThumb) {
+                                    thumbnailCache.peekMemory(state.currentRemote, entry, 128, cachedThumbPath)
+                                        ?: thumbnailCache.peekMemory(state.currentRemote, entry, 128, null)
+                                } else {
+                                    null
+                                },
+                                key1 = state.currentRemote,
+                                key2 = "${entry.path}|${entry.modTimeMillis}|${entry.size}",
+                                key3 = cachedThumbPath
+                            ) {
+                                if (!canListThumb) {
+                                    value = null
+                                    return@produceState
+                                }
+                                val hit = thumbnailCache.peekMemory(state.currentRemote, entry, 128, cachedThumbPath)
+                                if (hit != null) {
+                                    value = hit
+                                    return@produceState
+                                }
+                                val loaded = thumbnailCache.loadThumbnail(state.currentRemote, entry, 128, cachedThumbPath)
+                                if (loaded != null) {
+                                    value = loaded
+                                }
+                            }
 
                             ListItem(
                                 modifier = Modifier.combinedClickable(
@@ -920,6 +990,15 @@ fun ExplorerScreen(
                                 leadingContent = {
                                     if (isSelected) {
                                         Icon(Icons.Default.CheckCircle, null, tint = MaterialTheme.colorScheme.primary)
+                                    } else if (listThumbBmp != null) {
+                                        Image(
+                                            bitmap = listThumbBmp!!.asImageBitmap(),
+                                            contentDescription = entry.name,
+                                            contentScale = ContentScale.Crop,
+                                            modifier = Modifier
+                                                .size(38.dp)
+                                                .clip(RoundedCornerShape(6.dp))
+                                        )
                                     } else {
                                         Icon(
                                             imageVector = fileIconFor(entry),
@@ -940,7 +1019,7 @@ fun ExplorerScreen(
                                         text = if (entry.isDir) {
                                             "Folder"
                                         } else {
-                                            val cachedTag = if (hasCachedVersion) " • .img cached" else ""
+                                            val cachedTag = if (hasCachedVersion) " • .img" else ""
                                             "${RcloneConfigHelper.formatBytes(entry.size)} • ${entry.mimeType}$cachedTag"
                                         },
                                         style = MaterialTheme.typography.bodySmall,
@@ -960,7 +1039,8 @@ fun ExplorerScreen(
                                             controller = controller,
                                             onDismiss = { showMenu = false },
                                             onRename = { renameTarget = entry },
-                                            onDelete = { deleteTargets = listOf(entry) }
+                                            onDelete = { deleteTargets = listOf(entry) },
+                                            onDownload = { onPickDownloadFolder(listOf(entry)) }
                                         )
                                     }
                                 }
@@ -1392,7 +1472,8 @@ private fun FileEntryActionsDropdown(
     controller: MainController,
     onDismiss: () -> Unit,
     onRename: () -> Unit,
-    onDelete: () -> Unit
+    onDelete: () -> Unit,
+    onDownload: () -> Unit
 ) {
     DropdownMenu(expanded = expanded, onDismissRequest = onDismiss) {
         if (!entry.isDir) {
@@ -1455,6 +1536,14 @@ private fun FileEntryActionsDropdown(
             HorizontalDivider()
         }
         DropdownMenuItem(
+            leadingIcon = { Icon(Icons.Default.CloudDownload, null) },
+            text = { Text(if (entry.isDir) "Download Folder to Device" else "Download to Device") },
+            onClick = {
+                onDismiss()
+                onDownload()
+            }
+        )
+        DropdownMenuItem(
             leadingIcon = { Icon(Icons.Default.ContentCopy, null) },
             text = { Text("Copy") },
             onClick = {
@@ -1510,7 +1599,8 @@ private fun ExplorerGridView(
     thumbnailCache: ImageThumbnailCache,
     controller: MainController,
     onRename: (FileEntry) -> Unit,
-    onDelete: (FileEntry) -> Unit
+    onDelete: (FileEntry) -> Unit,
+    onDownload: (FileEntry) -> Unit
 ) {
     val spacing = gridConfig.spacingDp.dp
     val targetThumbPx = remember(gridConfig.columns) {
@@ -1547,13 +1637,13 @@ private fun ExplorerGridView(
                 items = pictureEntries,
                 key = { "$remote:${it.path}" }
             ) { entry ->
-                val cachedRecord = if (mediaCacheEnabled) cacheManifest.entries[entry.name] else null
+                val cachedRecord = cacheManifest.entries[entry.name]
                 val cachedThumbPath = cachedRecord?.preferredThumbnailFileName()
                     ?.takeIf { it.isNotBlank() }
                     ?.let { thumbFile ->
                         RcloneConfigHelper.joinPath(RcloneConfigHelper.mediaCacheDirPath(currentPath), thumbFile)
                     }
-                val hasCachedVersion = cachedRecord?.cachedFileName?.isNotBlank() == true
+                val hasCachedVersion = mediaCacheEnabled && cachedRecord?.cachedFileName?.isNotBlank() == true
 
                 ExplorerGridTile(
                     remote = remote,
@@ -1567,7 +1657,8 @@ private fun ExplorerGridView(
                     thumbnailCache = thumbnailCache,
                     controller = controller,
                     onRename = { onRename(entry) },
-                    onDelete = { onDelete(entry) }
+                    onDelete = { onDelete(entry) },
+                    onDownload = { onDownload(entry) }
                 )
             }
         }
@@ -1589,13 +1680,13 @@ private fun ExplorerGridView(
                 items = otherEntries,
                 key = { "$remote:${it.path}" }
             ) { entry ->
-                val cachedRecord = if (mediaCacheEnabled) cacheManifest.entries[entry.name] else null
+                val cachedRecord = cacheManifest.entries[entry.name]
                 val cachedThumbPath = cachedRecord?.preferredThumbnailFileName()
                     ?.takeIf { it.isNotBlank() }
                     ?.let { thumbFile ->
                         RcloneConfigHelper.joinPath(RcloneConfigHelper.mediaCacheDirPath(currentPath), thumbFile)
                     }
-                val hasCachedVersion = cachedRecord?.cachedFileName?.isNotBlank() == true
+                val hasCachedVersion = mediaCacheEnabled && cachedRecord?.cachedFileName?.isNotBlank() == true
 
                 ExplorerGridTile(
                     remote = remote,
@@ -1609,7 +1700,8 @@ private fun ExplorerGridView(
                     thumbnailCache = thumbnailCache,
                     controller = controller,
                     onRename = { onRename(entry) },
-                    onDelete = { onDelete(entry) }
+                    onDelete = { onDelete(entry) },
+                    onDownload = { onDownload(entry) }
                 )
             }
         }
@@ -1635,7 +1727,8 @@ private fun ExplorerGridTile(
     thumbnailCache: ImageThumbnailCache,
     controller: MainController,
     onRename: () -> Unit,
-    onDelete: () -> Unit
+    onDelete: () -> Unit,
+    onDownload: () -> Unit
 ) {
     val isImage = remember(entry.name, entry.mimeType, entry.isDir) {
         RcloneConfigHelper.isImageEntry(entry)
@@ -1648,21 +1741,27 @@ private fun ExplorerGridTile(
 
     val thumbState by produceState<ThumbnailLoadState>(
         initialValue = if (canLoadThumb) {
-            thumbnailCache.peekMemory(remote, entry, targetThumbPx, cachedThumbPath)
+            (thumbnailCache.peekMemory(remote, entry, targetThumbPx, cachedThumbPath)
+                ?: thumbnailCache.peekMemory(remote, entry, targetThumbPx, null))
                 ?.let { ThumbnailLoadState.Loaded(it) }
                 ?: ThumbnailLoadState.Loading
         } else {
             ThumbnailLoadState.Fallback
         },
         key1 = remote,
-        key2 = "${entry.path}|${entry.modTimeMillis}|${entry.size}|${cachedThumbPath.orEmpty()}",
+        key2 = "${entry.path}|${entry.modTimeMillis}|${entry.size}|${if (isVideo) cachedThumbPath.orEmpty() else ""}",
         key3 = targetThumbPx
     ) {
         if (!canLoadThumb) {
             value = ThumbnailLoadState.Fallback
             return@produceState
         }
+        // Never overwrite or reload an already-rendered image tile in the grid view (prevents blink when `.img` finishes caching).
+        if (value is ThumbnailLoadState.Loaded) {
+            return@produceState
+        }
         val memHit = thumbnailCache.peekMemory(remote, entry, targetThumbPx, cachedThumbPath)
+            ?: thumbnailCache.peekMemory(remote, entry, targetThumbPx, null)
         if (memHit != null) {
             value = ThumbnailLoadState.Loaded(memHit)
             return@produceState
@@ -1861,7 +1960,8 @@ private fun ExplorerGridTile(
                             controller = controller,
                             onDismiss = { showMenu = false },
                             onRename = onRename,
-                            onDelete = onDelete
+                            onDelete = onDelete,
+                            onDownload = onDownload
                         )
                     }
                 }

@@ -754,6 +754,18 @@ func (e *Engine) DownloadToLocalFile(ctx context.Context, remote, relPath, destL
 // DownloadToLocalFileTracked streams a remote file to a local path and optionally registers a live
 // "download" job in TransferManager reporting real-time bytes, speed, and cancellation.
 func (e *Engine) DownloadToLocalFileTracked(ctx context.Context, remote, relPath, destLocalPath string, trackTransfer bool) (int64, error) {
+	return e.DownloadToLocalFileTrackedWithOptions(ctx, remote, relPath, destLocalPath, trackTransfer, "", false)
+}
+
+// DownloadToLocalFileTrackedWithOptions streams a remote file to a local path with optional
+// caller-supplied transferID and hiddenFromList visibility flag.
+func (e *Engine) DownloadToLocalFileTrackedWithOptions(
+	ctx context.Context,
+	remote, relPath, destLocalPath string,
+	trackTransfer bool,
+	transferID string,
+	hiddenFromList bool,
+) (int64, error) {
 	obj, err := e.getObject(ctx, remote, relPath)
 	if err != nil {
 		return 0, err
@@ -766,7 +778,7 @@ func (e *Engine) DownloadToLocalFileTracked(ctx context.Context, remote, relPath
 	workCtx := ctx
 	totalBytes := obj.Size()
 	if trackTransfer {
-		workCtx, mj = e.transfers.registerTrackedJob(
+		workCtx, mj = e.transfers.registerTrackedJobWithOptions(
 			ctx,
 			"download",
 			remote,
@@ -775,6 +787,8 @@ func (e *Engine) DownloadToLocalFileTracked(ctx context.Context, remote, relPath
 			filepath.Base(destLocalPath),
 			totalBytes,
 			false,
+			transferID,
+			hiddenFromList,
 		)
 	}
 

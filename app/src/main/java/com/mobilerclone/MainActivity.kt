@@ -14,6 +14,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.browser.customtabs.CustomTabsIntent
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.WindowInsets
@@ -61,10 +62,12 @@ import com.mobilerclone.ui.GridViewConfig
 import com.mobilerclone.ui.ImageThumbnailCache
 import com.mobilerclone.ui.ImageViewerScreen
 import com.mobilerclone.ui.MainController
+import com.mobilerclone.ui.ProgressDetailDialog
 import com.mobilerclone.ui.RemotesScreen
 import com.mobilerclone.ui.TextEditorScreen
 import com.mobilerclone.ui.TransfersScreen
 import com.mobilerclone.ui.UiEvent
+import com.mobilerclone.ui.theme.AppThemeMode
 import com.mobilerclone.ui.theme.MobileRcloneTheme
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -80,6 +83,9 @@ class MainActivity : ComponentActivity() {
     private lateinit var controller: MainController
     private val activityScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val prefsJson = Json { ignoreUnknownKeys = true; encodeDefaults = true }
+
+    @Volatile
+    private var leftActivityWhileStreaming = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -97,6 +103,9 @@ class MainActivity : ComponentActivity() {
             ?: MediaCacheConfig()
 
         val savedUseBuiltinImageViewer = prefs.getBoolean(KEY_USE_BUILTIN_IMAGE_VIEWER, true)
+        val savedThemeMode = prefs.getString(KEY_THEME_MODE, null)
+            ?.let { raw -> runCatching { AppThemeMode.valueOf(raw) }.getOrNull() }
+            ?: AppThemeMode.SYSTEM
 
         controller = MainController(
             backend = app.backend,
@@ -120,19 +129,31 @@ class MainActivity : ComponentActivity() {
             initialUseBuiltinImageViewer = savedUseBuiltinImageViewer,
             onUseBuiltinImageViewerChanged = { enabled ->
                 prefs.edit().putBoolean(KEY_USE_BUILTIN_IMAGE_VIEWER, enabled).apply()
+            },
+            initialThemeMode = savedThemeMode,
+            onThemeModeChanged = { mode ->
+                prefs.edit().putString(KEY_THEME_MODE, mode.name).apply()
             }
         )
         controller.start()
 
         setContent {
-            MobileRcloneTheme {
+            val state by controller.state.collectAsState()
+            val isDark = state.themeMode.resolveDark(isSystemInDarkTheme())
+            LaunchedEffect(isDark) {
+                WindowCompat.getInsetsController(window, window.decorView).apply {
+                    isAppearanceLightStatusBars = !isDark
+                    isAppearanceLightNavigationBars = !isDark
+                }
+            }
+            MobileRcloneTheme(darkTheme = isDark) {
                 MobileRcloneRoot(
                     controller = controller,
                     thumbnailCache = app.thumbnailCache,
                     hasAllFilesPermission = { hasAllFilesAccess() },
                     requestAllFilesPermission = { openAllFilesAccessSettings() },
-                    onOpenExternalStream = { url, mimeType, fileName, alwaysChoose ->
-                        TransferAndStreamService.notifyStreamActive(this, fileName)
+                    onOpenExternalStream = { url, mimeType, fileName, token, alwaysChoose ->
+                        TransferAndStreamService.notifyStreamActive(this, fileName, token)
                         launchViewIntent(
                             uri = Uri.parse(url),
                             mimeType = mimeType,
@@ -177,7 +198,27 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onStop() {
+        if (::controller.isInitialized && controller.state.value.activeStream != null) {
+            leftActivityWhileStreaming = true
+        }
+        super.onStop()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (::controller.isInitialized && leftActivityWhileStreaming) {
+            leftActivityWhileStreaming = false
+            controller.stopActiveStream(silent = true)
+            TransferAndStreamService.stopStream(this)
+        }
+    }
+
     override fun onDestroy() {
+        if (::controller.isInitialized) {
+            controller.stopActiveStream(silent = true)
+        }
+        TransferAndStreamService.stopStream(this)
         activityScope.cancel()
         controller.dispose()
         super.onDestroy()
@@ -307,6 +348,7 @@ class MainActivity : ComponentActivity() {
         private const val KEY_GRID_SHOW_LABELS = "grid_show_labels"
         private const val KEY_MEDIA_CACHE_CONFIG_JSON = "media_cache_config_json"
         private const val KEY_USE_BUILTIN_IMAGE_VIEWER = "use_builtin_image_viewer"
+        private const val KEY_THEME_MODE = "theme_mode"
     }
 }
 
@@ -316,7 +358,7 @@ private fun MobileRcloneRoot(
     thumbnailCache: ImageThumbnailCache,
     hasAllFilesPermission: () -> Boolean,
     requestAllFilesPermission: () -> Unit,
-    onOpenExternalStream: (url: String, mimeType: String, fileName: String, alwaysChoose: Boolean) -> Unit,
+    onOpenExternalStream: (url: String, mimeType: String, fileName: String, token: String, alwaysChoose: Boolean) -> Unit,
     onOpenProxyContent: (remote: String, entry: FileEntry, alwaysChoose: Boolean) -> Unit,
     onDownloadAndOpen: (remote: String, entry: FileEntry, alwaysChoose: Boolean) -> Unit,
     onLaunchOAuth: (authUrl: String) -> Unit,
@@ -328,6 +370,7 @@ private fun MobileRcloneRoot(
     val state by controller.state.collectAsState()
     val snackbarHostState = remember { SnackbarHostState() }
     var importedConfText by remember { mutableStateOf<String?>(null) }
+    var pendingDownloadEntries by remember { mutableStateOf<List<FileEntry>>(emptyList()) }
 
     // Request notification permission on Android 13+ for foreground transfer/streaming notifications.
     val notifLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {}
@@ -365,11 +408,26 @@ private fun MobileRcloneRoot(
         }
     }
 
+    // System destination folder picker for bulk downloads (folders + files)
+    val downloadFolderLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { treeUri ->
+        val entries = pendingDownloadEntries
+        pendingDownloadEntries = emptyList()
+        if (treeUri != null && entries.isNotEmpty()) {
+            controller.downloadRemoteEntries(entries, destTreeUri = treeUri.toString())
+        }
+    }
+
     LaunchedEffect(controller) {
         controller.events.collect { event ->
             when (event) {
                 is UiEvent.OpenStreamUrl ->
-                    onOpenExternalStream(event.registration.url, event.registration.mimeType, event.registration.fileName, event.alwaysChoose)
+                    onOpenExternalStream(
+                        event.registration.url,
+                        event.registration.mimeType,
+                        event.registration.fileName,
+                        event.registration.token,
+                        event.alwaysChoose
+                    )
                 is UiEvent.OpenProxyContent ->
                     onOpenProxyContent(event.remote, event.entry, event.alwaysChoose)
                 is UiEvent.DownloadAndOpen ->
@@ -417,14 +475,16 @@ private fun MobileRcloneRoot(
         }
     }
 
-    // Handle Android Back button cleanly inside image viewer, explorer folders, fullscreen grid, and editor.
+    // Handle Android Back button cleanly inside progress detail, image viewer, explorer folders, fullscreen grid, and editor.
     BackHandler(
-        enabled = state.imageViewer != null ||
+        enabled = state.progressDetailTarget != null ||
+            state.imageViewer != null ||
             state.editorDoc != null ||
             isImmersiveGrid ||
             (state.activeTab == AppTab.EXPLORER && state.currentPath.isNotEmpty())
     ) {
         when {
+            state.progressDetailTarget != null -> controller.closeProgressDetail()
             state.imageViewer != null -> controller.closeImageViewer()
             state.editorDoc != null -> controller.closeEditor()
             state.activeTab == AppTab.EXPLORER && state.currentPath.isNotEmpty() -> controller.navigateUp()
@@ -464,7 +524,8 @@ private fun MobileRcloneRoot(
         return
     }
 
-    val hasActiveTransfers = state.transfers.any { it.status == "running" || it.status == "pending" }
+    val hasActiveTransfers = state.transfers.any { it.status == "running" || it.status == "pending" } ||
+        state.uploadBatches.any { it.isActive }
     LaunchedEffect(hasActiveTransfers) {
         while (hasActiveTransfers) {
             kotlinx.coroutines.delay(750)
@@ -513,7 +574,11 @@ private fun MobileRcloneRoot(
                     needsStoragePermission = !hasAllFilesPermission(),
                     onRequestStoragePermission = requestAllFilesPermission,
                     onPickUploadFiles = { uploadFilesLauncher.launch(arrayOf("*/*")) },
-                    onPickUploadFolder = { uploadFolderLauncher.launch(null) }
+                    onPickUploadFolder = { uploadFolderLauncher.launch(null) },
+                    onPickDownloadFolder = { entries ->
+                        pendingDownloadEntries = entries
+                        downloadFolderLauncher.launch(null)
+                    }
                 )
                 AppTab.REMOTES -> RemotesScreen(
                     state = state,
@@ -529,5 +594,18 @@ private fun MobileRcloneRoot(
                 )
             }
         }
+    }
+
+    state.progressDetailTarget?.let { target ->
+        ProgressDetailDialog(
+            target = target,
+            state = state,
+            controller = controller,
+            onOpenCacheSettings = {
+                controller.closeProgressDetail()
+                controller.selectTab(AppTab.EXPLORER)
+            },
+            onDismiss = { controller.closeProgressDetail() }
+        )
     }
 }

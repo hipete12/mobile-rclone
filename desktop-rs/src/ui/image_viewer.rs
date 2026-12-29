@@ -1,12 +1,21 @@
 use crate::helpers::{format_bytes, join_path, media_cache_dir_path};
 use crate::state::DesktopAppState;
-use crate::theme::{ACCENT_PRIMARY, BG_SURFACE, TEXT_MUTED};
-use crate::thumbnail_cache::ThumbnailCache;
-use egui::{
-    Align, Color32, CornerRadius, Key, Layout, Pos2, Rect, RichText, Sense, Stroke, StrokeKind,
-    TextureHandle, Vec2,
-};
+use crate::theme::ThemePalette;
+use egui::{Align, Color32, CornerRadius, Key, Layout, Rect, RichText, Sense, Stroke, TextureHandle, Vec2};
 use std::collections::HashMap;
+
+fn center_crop_uv(tex_aspect: f32, target_aspect: f32) -> Rect {
+    if tex_aspect <= 0.0 || target_aspect <= 0.0 {
+        return Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+    }
+    if tex_aspect > target_aspect {
+        let half_u = 0.5 * (target_aspect / tex_aspect);
+        Rect::from_min_max(egui::pos2(0.5 - half_u, 0.0), egui::pos2(0.5 + half_u, 1.0))
+    } else {
+        let half_v = 0.5 * (tex_aspect / target_aspect);
+        Rect::from_min_max(egui::pos2(0.0, 0.5 - half_v), egui::pos2(1.0, 0.5 + half_v))
+    }
+}
 
 pub fn render_image_viewer(
     ctx: &egui::Context,
@@ -14,370 +23,348 @@ pub fn render_image_viewer(
     thumb_textures: &HashMap<String, (TextureHandle, f32)>,
     viewer_textures: &HashMap<String, (TextureHandle, f32)>,
 ) {
-    let Some(mut viewer) = state.image_viewer.clone() else {
+    let palette = ThemePalette::for_mode(state.theme_mode);
+    let Some(viewer_snap) = state.image_viewer.clone() else {
         return;
     };
-    if viewer.entries.is_empty() {
+
+    if ctx.input(|i| i.key_pressed(Key::Escape)) {
         state.close_image_viewer();
         return;
     }
-    let total = viewer.entries.len();
-    let idx = viewer.current_index.min(total - 1);
-    viewer.current_index = idx;
-    let entry = viewer.entries[idx].clone();
-    let force_orig = viewer.force_original_paths.contains(&entry.path);
-    let cached_media_path =
-        state.viewer_cached_media_path_for(&viewer.folder_path, &entry, force_orig);
-    let full_key = state.viewer_image_key(&viewer.remote, &entry, cached_media_path.as_deref());
-    let is_cached_preview = cached_media_path.is_some();
-    let has_cached_entry = state
+    if ctx.input(|i| i.key_pressed(Key::ArrowLeft)) && viewer_snap.current_index > 0 {
+        state.set_image_viewer_index(viewer_snap.current_index - 1);
+    }
+    if ctx.input(|i| i.key_pressed(Key::ArrowRight))
+        && viewer_snap.current_index + 1 < viewer_snap.entries.len()
+    {
+        state.set_image_viewer_index(viewer_snap.current_index + 1);
+    }
+
+    let Some(viewer_snap) = state.image_viewer.clone() else {
+        return;
+    };
+    let Some(current) = viewer_snap.current_entry().cloned() else {
+        state.close_image_viewer();
+        return;
+    };
+
+    let manifest_entry = state
         .current_folder_cache_manifest
         .entries
-        .get(&entry.name)
-        .map(|r| !r.cached_file_name.is_empty())
-        .unwrap_or(false)
-        && state.media_cache_config.enabled
-        && state.media_cache_config.prefer_cached_when_opening;
+        .get(&current.name)
+        .cloned();
+    let has_cached = manifest_entry
+        .as_ref()
+        .is_some_and(|m| !m.cached_file_name.is_empty());
+    let force_orig = viewer_snap.force_original_paths.contains(&current.path);
+    let cached_path = state.viewer_cached_media_path_for(
+        &viewer_snap.folder_path,
+        &current,
+        viewer_snap.prefer_cached,
+        force_orig,
+    );
+    let viewer_key = state.viewer_image_key(&viewer_snap.remote, &current, cached_path.as_deref());
+    let is_showing_cached = cached_path.is_some();
 
-    let mut action_close = false;
-    let mut next_index: Option<usize> = None;
-    let mut toggle_orig = false;
-    let mut open_external = false;
+    let mut zoom = viewer_snap.zoom;
+    let mut pan = viewer_snap.pan;
+    let mut toggle_chrome = false;
+    let mut delta_index: isize = 0;
 
-    // Keyboard shortcuts inside viewer
-    let is_zoomed = viewer.zoom > 1.02;
-    ctx.input(|i| {
-        if !is_zoomed && i.key_pressed(Key::ArrowLeft) && idx > 0 {
-            next_index = Some(idx - 1);
-        }
-        if !is_zoomed && i.key_pressed(Key::ArrowRight) && idx + 1 < total {
-            next_index = Some(idx + 1);
-        }
-        if i.key_pressed(Key::Plus) || i.key_pressed(Key::Equals) {
-            viewer.zoom = (viewer.zoom * 1.25).clamp(1.0, 8.0);
-        }
-        if i.key_pressed(Key::Minus) {
-            viewer.zoom = (viewer.zoom / 1.25).clamp(1.0, 8.0);
-            if viewer.zoom <= 1.02 {
-                viewer.zoom = 1.0;
-                viewer.pan = [0.0, 0.0];
-            }
-        }
-        if i.key_pressed(Key::Num0) {
-            viewer.zoom = 1.0;
-            viewer.pan = [0.0, 0.0];
-        }
-    });
-
-    if viewer.show_chrome {
-        egui::TopBottomPanel::top("image_viewer_top_bar")
-            .frame(
-                egui::Frame::new()
-                    .fill(Color32::from_rgba_unmultiplied(15, 21, 33, 240))
-                    .inner_margin(egui::Margin::symmetric(12, 8)),
-            )
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    if ui.button("← Back").clicked() {
-                        action_close = true;
-                    }
-                    ui.separator();
-                    ui.vertical(|ui| {
-                        ui.label(RichText::new(&entry.name).strong().size(14.5));
-                        let suffix = if is_cached_preview {
-                            " • .img preview"
-                        } else {
-                            ""
-                        };
-                        ui.label(
-                            RichText::new(format!(
-                                "{} / {} • {}{}",
-                                idx + 1,
-                                total,
-                                format_bytes(entry.size),
-                                suffix
-                            ))
-                            .small()
-                            .color(TEXT_MUTED),
-                        );
-                    });
-
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.button("Open External…").clicked() {
-                            open_external = true;
-                        }
-                        if has_cached_entry {
-                            let label = if force_orig {
-                                "Use .img Preview"
-                            } else {
-                                "Full Original"
-                            };
-                            if ui.button(label).clicked() {
-                                toggle_orig = true;
-                            }
-                        }
-                        ui.separator();
-                        if ui
-                            .add_enabled(idx + 1 < total, egui::Button::new("Next ›"))
-                            .clicked()
-                        {
-                            next_index = Some(idx + 1);
-                        }
-                        if ui
-                            .add_enabled(idx > 0, egui::Button::new("‹ Prev"))
-                            .clicked()
-                        {
-                            next_index = Some(idx - 1);
-                        }
-                        ui.separator();
-                        if ui.button("+").on_hover_text("Zoom In").clicked() {
-                            viewer.zoom = (viewer.zoom * 1.25).clamp(1.0, 8.0);
-                        }
-                        let zoom_lbl = if viewer.zoom <= 1.02 {
-                            "Fit".to_string()
-                        } else {
-                            format!("{}%", (viewer.zoom * 100.0).round() as i32)
-                        };
-                        if ui.button(zoom_lbl).on_hover_text("Reset Zoom (0)").clicked() {
-                            viewer.zoom = 1.0;
-                            viewer.pan = [0.0, 0.0];
-                        }
-                        if ui.button("−").on_hover_text("Zoom Out").clicked() {
-                            viewer.zoom = (viewer.zoom / 1.25).clamp(1.0, 8.0);
-                            if viewer.zoom <= 1.02 {
-                                viewer.zoom = 1.0;
-                                viewer.pan = [0.0, 0.0];
-                            }
-                        }
-                    });
-                });
-            });
-    }
-
-    if viewer.show_chrome && total > 1 {
-        let strip_target_px: u32 = 180;
-        egui::TopBottomPanel::bottom("image_viewer_filmstrip")
-            .exact_height(84.0)
-            .frame(
-                egui::Frame::new()
-                    .fill(Color32::from_rgba_unmultiplied(15, 21, 33, 240))
-                    .inner_margin(egui::Margin::symmetric(12, 8)),
-            )
-            .show(ctx, |ui| {
-                egui::ScrollArea::horizontal()
-                    .id_salt("viewer_filmstrip_scroll")
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 8.0;
-                            for (i, item) in viewer.entries.iter().enumerate() {
-                                let selected = i == idx;
-                                let size = if selected { 64.0 } else { 56.0 };
-                                let cached_thumb_path = state
-                                    .current_folder_cache_manifest
-                                    .entries
-                                    .get(&item.name)
-                                    .and_then(|r| {
-                                        let name = r.preferred_thumbnail_file_name();
-                                        if name.is_empty() {
-                                            None
-                                        } else {
-                                            Some(join_path(
-                                                &media_cache_dir_path(&viewer.folder_path),
-                                                name,
-                                            ))
-                                        }
-                                    });
-                                let t_key_cached = ThumbnailCache::compute_key(
-                                    &viewer.remote,
-                                    item,
-                                    strip_target_px,
-                                    cached_thumb_path.as_deref(),
-                                );
-                                let t_key_orig = ThumbnailCache::compute_key(
-                                    &viewer.remote,
-                                    item,
-                                    strip_target_px,
-                                    None,
-                                );
-                                let thumb_handle = thumb_textures
-                                    .get(&t_key_cached)
-                                    .or_else(|| thumb_textures.get(&t_key_orig))
-                                    .map(|(h, _)| h);
-
-                                let (rect, resp) = ui.allocate_exact_size(
-                                    Vec2::splat(size),
-                                    Sense::click(),
-                                );
-                                if ui.is_rect_visible(rect) && selected {
-                                    state.update_viewer_strip_focus(i);
-                                }
-                                let painter = ui.painter();
-                                painter.rect_filled(rect, CornerRadius::same(6), BG_SURFACE);
-                                if let Some(tex) = thumb_handle {
-                                    painter.image(
-                                        tex.id(),
-                                        rect.shrink(2.0),
-                                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                                        if selected {
-                                            Color32::WHITE
-                                        } else {
-                                            Color32::from_rgba_unmultiplied(255, 255, 255, 190)
-                                        },
-                                    );
-                                } else {
-                                    painter.text(
-                                        rect.center(),
-                                        egui::Align2::CENTER_CENTER,
-                                        "🖼",
-                                        egui::FontId::proportional(18.0),
-                                        TEXT_MUTED,
-                                    );
-                                }
-                                let border = if selected {
-                                    Stroke::new(2.5_f32, ACCENT_PRIMARY)
-                                } else {
-                                    Stroke::new(1.0_f32, Color32::from_white_alpha(40))
-                                };
-                                painter.rect_stroke(
-                                    rect,
-                                    CornerRadius::same(6),
-                                    border,
-                                    StrokeKind::Inside,
-                                );
-                                if resp.clicked() {
-                                    next_index = Some(i);
-                                }
-                                if resp.hovered() {
-                                    state.update_viewer_strip_focus(i);
-                                    resp.on_hover_text(&item.name);
-                                }
-                            }
-                        });
-                    });
-            });
-    }
-
+    let backdrop = Color32::from_rgb(7, 10, 16);
     egui::CentralPanel::default()
-        .frame(
-            egui::Frame::new()
-                .fill(Color32::from_rgb(8, 11, 18))
-                .inner_margin(0.0),
-        )
+        .frame(egui::Frame::new().fill(backdrop).inner_margin(0.0))
         .show(ctx, |ui| {
-            let canvas_rect = ui.available_rect_before_wrap();
-            let resp = ui.allocate_rect(canvas_rect, Sense::click_and_drag());
+            let full_rect = ui.max_rect();
+
+            let resp = ui.interact(
+                full_rect,
+                egui::Id::new("viewer_canvas_interact"),
+                Sense::click_and_drag(),
+            );
 
             if resp.hovered() {
-                let scroll = ctx.input(|i| i.raw_scroll_delta);
-                if viewer.zoom <= 1.02 && scroll.x.abs() > scroll.y.abs() * 1.3 && scroll.x.abs() > 14.0 {
-                    if scroll.x < 0.0 && idx + 1 < total {
-                        next_index = Some(idx + 1);
-                    } else if scroll.x > 0.0 && idx > 0 {
-                        next_index = Some(idx - 1);
-                    }
-                } else if scroll.y.abs() > 0.01 {
-                    viewer.zoom = (viewer.zoom * 1.003_f32.powf(scroll.y)).clamp(1.0, 8.0);
-                    if viewer.zoom <= 1.02 {
-                        viewer.zoom = 1.0;
-                        viewer.pan = [0.0, 0.0];
-                    }
+                let scroll_y = ctx.input(|i| i.smooth_scroll_delta.y);
+                let zoom_gesture = ctx.input(|i| i.zoom_delta());
+                if (zoom_gesture - 1.0).abs() > 0.005 {
+                    zoom = (zoom * zoom_gesture).clamp(1.0, 6.0);
+                } else if ctx.input(|i| i.modifiers.ctrl) && scroll_y.abs() > 0.5 {
+                    let factor = 1.0 + (scroll_y * 0.003).clamp(-0.3, 0.3);
+                    zoom = (zoom * factor).clamp(1.0, 6.0);
                 }
             }
 
             if resp.double_clicked() {
-                if viewer.zoom > 1.02 {
-                    viewer.zoom = 1.0;
-                    viewer.pan = [0.0, 0.0];
+                if zoom > 1.2 {
+                    zoom = 1.0;
+                    pan = [0.0, 0.0];
                 } else {
-                    viewer.zoom = 2.5;
+                    zoom = 2.5;
                 }
             } else if resp.clicked() {
-                viewer.show_chrome = !viewer.show_chrome;
+                toggle_chrome = true;
             }
 
-            if resp.dragged() && viewer.zoom > 1.02 {
-                let delta = resp.drag_delta();
-                let max_x = (canvas_rect.width() * (viewer.zoom - 1.0) * 0.5).max(0.0);
-                let max_y = (canvas_rect.height() * (viewer.zoom - 1.0) * 0.5).max(0.0);
-                viewer.pan[0] = (viewer.pan[0] + delta.x).clamp(-max_x, max_x);
-                viewer.pan[1] = (viewer.pan[1] + delta.y).clamp(-max_y, max_y);
-            }
-
-            let strip_target_px: u32 = 180;
-            let cached_thumb_path = state
-                .current_folder_cache_manifest
-                .entries
-                .get(&entry.name)
-                .and_then(|r| {
-                    let name = r.preferred_thumbnail_file_name();
-                    if name.is_empty() {
-                        None
-                    } else {
-                        Some(join_path(&media_cache_dir_path(&viewer.folder_path), name))
+            if zoom > 1.05 {
+                let drag = resp.drag_delta();
+                pan[0] += drag.x;
+                pan[1] += drag.y;
+                let max_x = full_rect.width() * 0.5 * (zoom - 1.0);
+                let max_y = full_rect.height() * 0.5 * (zoom - 1.0);
+                pan[0] = pan[0].clamp(-max_x, max_x);
+                pan[1] = pan[1].clamp(-max_y, max_y);
+            } else {
+                pan = [0.0, 0.0];
+                if resp.drag_stopped() {
+                    let total_dx = resp.interact_pointer_pos()
+                        .zip(ctx.input(|i| i.pointer.press_origin()))
+                        .map(|(cur, orig)| cur.x - orig.x)
+                        .unwrap_or(0.0);
+                    if total_dx <= -72.0 {
+                        delta_index = 1;
+                    } else if total_dx >= 72.0 {
+                        delta_index = -1;
                     }
-                });
-            let t_key_cached = ThumbnailCache::compute_key(
-                &viewer.remote,
-                &entry,
-                strip_target_px,
-                cached_thumb_path.as_deref(),
-            );
-            let t_key_orig =
-                ThumbnailCache::compute_key(&viewer.remote, &entry, strip_target_px, None);
+                }
+            }
 
-            let full_tex = viewer_textures.get(&full_key);
-            let fallback_tex = thumb_textures
-                .get(&t_key_cached)
-                .or_else(|| thumb_textures.get(&t_key_orig));
-            let active_tex = full_tex.or(fallback_tex);
-
-            let painter = ui.painter_at(canvas_rect);
-            if let Some((tex, _aspect)) = active_tex {
-                let tex_size = tex.size_vec2();
-                let fit_scale = (canvas_rect.width() / tex_size.x.max(1.0))
-                    .min(canvas_rect.height() / tex_size.y.max(1.0))
-                    .min(4.0);
-                let draw_size = tex_size * fit_scale * viewer.zoom;
-                let center = canvas_rect.center() + Vec2::new(viewer.pan[0], viewer.pan[1]);
-                let img_rect = Rect::from_center_size(center, draw_size);
-                painter.image(
+            if let Some((tex, tex_aspect)) = viewer_textures.get(&viewer_key) {
+                let avail_w = full_rect.width().max(64.0);
+                let avail_h = full_rect.height().max(64.0);
+                let box_aspect = avail_w / avail_h;
+                let (base_w, base_h) = if *tex_aspect > box_aspect {
+                    (avail_w, avail_w / tex_aspect.max(0.1))
+                } else {
+                    (avail_h * tex_aspect, avail_h)
+                };
+                let draw_w = base_w * zoom;
+                let draw_h = base_h * zoom;
+                let center = full_rect.center() + egui::vec2(pan[0], pan[1]);
+                let img_rect = Rect::from_center_size(center, egui::vec2(draw_w, draw_h));
+                ui.painter().image(
                     tex.id(),
                     img_rect,
-                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                    Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
                     Color32::WHITE,
                 );
-                if full_tex.is_none() && state.in_flight_viewer_images.contains(&full_key) {
-                    ui.put(
-                        Rect::from_center_size(canvas_rect.center(), Vec2::splat(32.0)),
-                        egui::Spinner::new().size(28.0),
-                    );
-                }
-            } else if state.in_flight_viewer_images.contains(&full_key) {
-                ui.put(
-                    Rect::from_center_size(canvas_rect.center(), Vec2::splat(36.0)),
-                    egui::Spinner::new().size(32.0),
-                );
             } else {
-                painter.text(
-                    canvas_rect.center(),
-                    egui::Align2::CENTER_CENTER,
-                    "Unable to decode image",
-                    egui::FontId::proportional(15.0),
-                    TEXT_MUTED,
+                ui.allocate_new_ui(egui::UiBuilder::new().max_rect(full_rect), |ui| {
+                    ui.centered_and_justified(|ui| {
+                        ui.vertical_centered(|ui| {
+                            ui.spinner();
+                            ui.add_space(6.0);
+                            ui.label(
+                                RichText::new(format!("Loading {}…", current.name))
+                                    .color(Color32::WHITE),
+                            );
+                        });
+                    });
+                });
+            }
+
+            if viewer_snap.show_chrome {
+                // Top translucent toolbar
+                let top_rect = Rect::from_min_max(
+                    full_rect.min,
+                    egui::pos2(full_rect.max.x, full_rect.min.y + 48.0),
                 );
+                ui.allocate_new_ui(egui::UiBuilder::new().max_rect(top_rect), |ui| {
+                    egui::Frame::new()
+                        .fill(Color32::from_rgba_unmultiplied(12, 16, 24, 215))
+                        .inner_margin(egui::Margin::symmetric(12, 8))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                if ui.button("← Back").clicked() {
+                                    state.close_image_viewer();
+                                    return;
+                                }
+                                ui.add_space(6.0);
+                                ui.label(RichText::new(&current.name).strong().color(Color32::WHITE));
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{}/{} • {}",
+                                        viewer_snap.current_index + 1,
+                                        viewer_snap.entries.len(),
+                                        format_bytes(current.size)
+                                    ))
+                                    .small()
+                                    .color(Color32::from_rgb(185, 198, 216)),
+                                );
+
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if ui.button("Open Externally").clicked() {
+                                        state.open_file(
+                                            current.clone(),
+                                            Some(crate::models::OpenStrategy::DownloadCache),
+                                            false,
+                                            force_orig || !viewer_snap.prefer_cached,
+                                        );
+                                    }
+                                    let cache_label = if viewer_snap.prefer_cached && has_cached {
+                                        "⚡ .img Preview ON"
+                                    } else if viewer_snap.prefer_cached {
+                                        "⚡ .img ON (No Cache Yet)"
+                                    } else {
+                                        "🖼 .img Cache OFF (Original)"
+                                    };
+                                    let cache_btn_fill = if viewer_snap.prefer_cached && has_cached {
+                                        palette.accent_teal_btn
+                                    } else if viewer_snap.prefer_cached {
+                                        palette.accent_primary_btn
+                                    } else {
+                                        Color32::from_rgb(44, 54, 72)
+                                    };
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new(cache_label)
+                                                    .small()
+                                                    .strong()
+                                                    .color(Color32::WHITE),
+                                            )
+                                            .fill(cache_btn_fill),
+                                        )
+                                        .on_hover_text(
+                                            "Toggle viewing .img compressed preview vs original quality across the viewer",
+                                        )
+                                        .clicked()
+                                    {
+                                        state.toggle_image_viewer_prefer_cached();
+                                    }
+                                    if is_showing_cached && !force_orig {
+                                        if ui
+                                            .button("HD Once")
+                                            .on_hover_text("Load full original resolution for this image only")
+                                            .clicked()
+                                        {
+                                            state.toggle_image_viewer_original(&current.path);
+                                        }
+                                    } else if force_orig && viewer_snap.prefer_cached && has_cached {
+                                        if ui.button("Back to .img").clicked() {
+                                            state.toggle_image_viewer_original(&current.path);
+                                        }
+                                    }
+                                });
+                            });
+                        });
+                });
+
+                // Bottom filmstrip & prev/next controls
+                let strip_h = if viewer_snap.entries.len() > 1 { 92.0 } else { 40.0 };
+                let bot_rect = Rect::from_min_max(
+                    egui::pos2(full_rect.min.x, full_rect.max.y - strip_h),
+                    full_rect.max,
+                );
+                ui.allocate_new_ui(egui::UiBuilder::new().max_rect(bot_rect), |ui| {
+                    egui::Frame::new()
+                        .fill(Color32::from_rgba_unmultiplied(12, 16, 24, 215))
+                        .inner_margin(egui::Margin::symmetric(10, 6))
+                        .show(ui, |ui| {
+                            if viewer_snap.entries.len() > 1 {
+                                ui.horizontal(|ui| {
+                                    if ui
+                                        .add_enabled(
+                                            viewer_snap.current_index > 0,
+                                            egui::Button::new("◀ Prev"),
+                                        )
+                                        .clicked()
+                                    {
+                                        delta_index = -1;
+                                    }
+                                    egui::ScrollArea::horizontal()
+                                        .id_salt("viewer_filmstrip_scroll")
+                                        .max_height(64.0)
+                                        .show(ui, |ui| {
+                                            ui.horizontal(|ui| {
+                                                for (idx, item) in viewer_snap.entries.iter().enumerate() {
+                                                    let selected = idx == viewer_snap.current_index;
+                                                    let thumb_size = Vec2::splat(56.0);
+                                                    let (rect, item_resp) = ui.allocate_exact_size(
+                                                        thumb_size,
+                                                        Sense::click(),
+                                                    );
+                                                    let cached_p = state
+                                                        .current_folder_cache_manifest
+                                                        .entries
+                                                        .get(&item.name)
+                                                        .filter(|m| !m.cached_file_name.is_empty())
+                                                        .map(|m| {
+                                                            join_path(
+                                                                &media_cache_dir_path(&viewer_snap.folder_path),
+                                                                &m.cached_file_name,
+                                                            )
+                                                        });
+                                                    let (thumb_key, _) = state.prepare_thumbnail_key(
+                                                        &viewer_snap.remote,
+                                                        item,
+                                                        180,
+                                                        cached_p.as_deref(),
+                                                    );
+                                                    if let Some((tex, tex_ar)) = thumb_textures.get(&thumb_key) {
+                                                        // Center-crop to square thumbnail
+                                                        let uv = center_crop_uv(*tex_ar, 1.0);
+                                                        ui.painter().image(
+                                                            tex.id(),
+                                                            rect,
+                                                            uv,
+                                                            Color32::WHITE,
+                                                        );
+                                                    } else {
+                                                        ui.painter().rect_filled(
+                                                            rect,
+                                                            CornerRadius::same(6),
+                                                            Color32::from_rgb(28, 36, 50),
+                                                        );
+                                                    }
+                                                    ui.painter().rect_stroke(
+                                                        rect,
+                                                        CornerRadius::same(6),
+                                                        if selected {
+                                                            Stroke::new(2.5, palette.accent_primary)
+                                                        } else {
+                                                            Stroke::new(1.0, Color32::from_rgb(60, 74, 96))
+                                                        },
+                                                        egui::StrokeKind::Inside,
+                                                    );
+                                                    if selected {
+                                                        item_resp.scroll_to_me(Some(Align::Center));
+                                                    }
+                                                    if item_resp.clicked() {
+                                                        state.set_image_viewer_index(idx);
+                                                    }
+                                                }
+                                            });
+                                        });
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if ui
+                                            .add_enabled(
+                                                viewer_snap.current_index + 1 < viewer_snap.entries.len(),
+                                                egui::Button::new("Next ▶"),
+                                            )
+                                            .clicked()
+                                        {
+                                            delta_index = 1;
+                                        }
+                                    });
+                                });
+                            }
+                        });
+                });
             }
         });
 
-    state.image_viewer = Some(viewer);
-
-    if action_close {
-        state.close_image_viewer();
-    } else if toggle_orig {
-        state.toggle_image_viewer_original(&entry.path);
-    } else if open_external {
-        state.open_file(entry, None, true, true);
-    } else if let Some(target_idx) = next_index {
-        state.set_image_viewer_index(target_idx);
+    if let Some(viewer) = &mut state.image_viewer {
+        viewer.zoom = zoom;
+        viewer.pan = pan;
+        if toggle_chrome {
+            viewer.show_chrome = !viewer.show_chrome;
+        }
+    }
+    if delta_index != 0 {
+        let next = (viewer_snap.current_index as isize + delta_index)
+            .clamp(0, viewer_snap.entries.len().saturating_sub(1) as isize)
+            as usize;
+        state.set_image_viewer_index(next);
     }
 }

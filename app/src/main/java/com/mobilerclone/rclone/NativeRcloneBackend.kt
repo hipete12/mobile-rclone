@@ -273,11 +273,28 @@ class NativeRcloneBackend : RcloneBackend {
     override suspend fun downloadLocalTracked(remote: String, path: String, destLocalPath: String): Long =
         downloadLocalInternal(remote, path, destLocalPath, trackTransfer = true)
 
+    override suspend fun downloadLocalTrackedWithId(
+        remote: String,
+        path: String,
+        destLocalPath: String,
+        transferId: String,
+        hiddenFromList: Boolean
+    ): Long = downloadLocalInternal(
+        remote = remote,
+        path = path,
+        destLocalPath = destLocalPath,
+        trackTransfer = true,
+        transferId = transferId,
+        hiddenFromList = hiddenFromList
+    )
+
     private suspend fun downloadLocalInternal(
         remote: String,
         path: String,
         destLocalPath: String,
-        trackTransfer: Boolean
+        trackTransfer: Boolean,
+        transferId: String = "",
+        hiddenFromList: Boolean = false
     ): Long {
         val el = callRaw(
             "download_local",
@@ -286,6 +303,8 @@ class NativeRcloneBackend : RcloneBackend {
                 put("path", path)
                 put("dest_local_path", destLocalPath)
                 if (trackTransfer) put("track_transfer", true)
+                if (transferId.isNotBlank()) put("transfer_id", transferId)
+                if (hiddenFromList) put("hidden_from_list", true)
             }
         )
         return el.jsonObject["bytes"]?.jsonPrimitive?.long ?: 0L

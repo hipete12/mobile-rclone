@@ -662,17 +662,19 @@ class MainControllerTest {
         assertEquals(4, savedConfigs.last().columns)
         assertEquals(12, savedConfigs.last().spacingDp)
 
-        // Navigating into a folder preserves grid mode, fullscreen mode, & layout settings
+        // Navigating into a folder automatically exits grid view & fullscreen while preserving remembered grid settings
         val photosDir = controller.state.value.entries.first { it.name == "Photos" }
         controller.openFile(photosDir)
         advanceUntilIdle()
         assertEquals("Photos", controller.state.value.currentPath)
-        assertEquals(ExplorerViewMode.GRID, controller.state.value.viewMode)
-        assertTrue(controller.state.value.isGridFullScreen)
+        assertEquals(ExplorerViewMode.LIST, controller.state.value.viewMode)
+        assertFalse(controller.state.value.isGridFullScreen)
         assertEquals(4, controller.state.value.gridConfig.columns)
         assertEquals(2, controller.state.value.entries.size)
 
-        // Toggling fullscreen & switching tabs resets fullscreen cleanly
+        // Re-entering grid view uses the remembered settings directly; toggling fullscreen & switching tabs resets fullscreen cleanly
+        controller.enterGridView(controller.state.value.gridConfig, fullScreen = true)
+        assertTrue(controller.state.value.isGridFullScreen)
         controller.toggleGridFullScreen()
         assertFalse(controller.state.value.isGridFullScreen)
         controller.toggleGridFullScreen()
@@ -689,7 +691,7 @@ class MainControllerTest {
         assertEquals(GridViewConfig.MIN_COLUMNS, controller.state.value.gridConfig.columns)
         assertEquals(GridViewConfig.MAX_SPACING_DP, controller.state.value.gridConfig.spacingDp)
         assertFalse(controller.state.value.gridConfig.showLabels)
-        assertEquals(2, savedConfigs.size)
+        assertEquals(3, savedConfigs.size)
 
         // Exiting grid view returns to LIST mode, exits fullscreen, and remembers last GridViewConfig
         controller.exitGridView()
@@ -952,5 +954,148 @@ class MainControllerTest {
 
         collectJob.cancel()
         controller.dispose()
+    }
+
+    @Test
+    fun `themeMode and progressDetailTarget state transitions and callbacks work`() = runTest {
+        val backend = FakeRcloneBackend()
+        val persistedThemes = mutableListOf<com.mobilerclone.ui.theme.AppThemeMode>()
+        val controller = MainController(
+            backend = backend,
+            dispatcher = StandardTestDispatcher(testScheduler),
+            initialThemeMode = com.mobilerclone.ui.theme.AppThemeMode.SYSTEM,
+            onThemeModeChanged = { persistedThemes += it }
+        )
+        controller.start()
+        advanceUntilIdle()
+
+        assertEquals(com.mobilerclone.ui.theme.AppThemeMode.SYSTEM, controller.state.value.themeMode)
+        controller.setThemeMode(com.mobilerclone.ui.theme.AppThemeMode.DARK)
+        assertEquals(com.mobilerclone.ui.theme.AppThemeMode.DARK, controller.state.value.themeMode)
+        assertEquals(listOf(com.mobilerclone.ui.theme.AppThemeMode.DARK), persistedThemes)
+
+        controller.openProgressDetail(ProgressDetailTarget.MediaCache)
+        assertEquals(ProgressDetailTarget.MediaCache, controller.state.value.progressDetailTarget)
+        controller.openProgressDetail(ProgressDetailTarget.Batch("batch-1"))
+        assertEquals(ProgressDetailTarget.Batch("batch-1"), controller.state.value.progressDetailTarget)
+        controller.closeProgressDetail()
+        assertNull(controller.state.value.progressDetailTarget)
+
+        controller.dispose()
+    }
+
+    @Test
+    fun `imageViewer preferCached toggle flips session preference`() = runTest {
+        val backend = FakeRcloneBackend()
+        backend.files["local"]!!["img1.jpg"] = ByteArray(100)
+        backend.files["local"]!!["img2.jpg"] = ByteArray(100)
+
+        val controller = MainController(
+            backend = backend,
+            dispatcher = StandardTestDispatcher(testScheduler)
+        )
+        controller.start()
+        advanceUntilIdle()
+
+        val img1 = controller.state.value.visibleEntries.first { it.name == "img1.jpg" }
+        controller.openFile(img1)
+        advanceUntilIdle()
+
+        val viewer = controller.state.value.imageViewer!!
+        val initialPreferCached = viewer.preferCached
+        controller.toggleImageViewerPreferCached()
+        assertEquals(!initialPreferCached, controller.state.value.imageViewer?.preferCached)
+        controller.toggleImageViewerPreferCached()
+        assertEquals(initialPreferCached, controller.state.value.imageViewer?.preferCached)
+
+        controller.dispose()
+    }
+
+    @Test
+    fun `fast manifest preload populates img thumbnails even when auto cache disabled`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val workRoot = java.nio.file.Files.createTempDirectory("ctrl_fast_manifest_test").toFile()
+        try {
+            val fake = FakeRcloneBackend()
+            fake.files["local"]!!["Gallery"] = null
+            fake.files["local"]!!["Gallery/pic.jpg"] = ByteArray(2048) { 4 }
+            fake.files["local"]!!["Gallery/.img"] = null
+            val manifestJson = """
+                {
+                  "schema_version": 1,
+                  "updated_at_millis": 1000,
+                  "entries": {
+                    "pic.jpg": {
+                      "source_name": "pic.jpg",
+                      "source_size": 2048,
+                      "source_mod_time_millis": 0,
+                      "media_kind": "IMAGE",
+                      "cached_file_name": "pic.jpg.webp",
+                      "cached_mime_type": "image/webp",
+                      "cached_size": 256
+                    }
+                  }
+                }
+            """.trimIndent()
+            fake.files["local"]!!["Gallery/.img/.manifest.json"] = manifestJson.toByteArray()
+            fake.files["local"]!!["Gallery/.img/pic.jpg.webp"] = ByteArray(256) { 2 }
+
+            val ioBackend = object : RcloneBackend by fake {
+                override suspend fun downloadLocal(remote: String, path: String, destLocalPath: String): Long {
+                    val bytes = fake.files[remote]?.get(path.trim('/')) ?: ByteArray(0)
+                    java.io.File(destLocalPath).apply { parentFile?.mkdirs(); writeBytes(bytes) }
+                    return bytes.size.toLong()
+                }
+            }
+            val mockCompressor = object : com.mobilerclone.cache.MediaCompressionEngine {
+                override suspend fun compressImage(
+                    sourceFile: java.io.File,
+                    destFile: java.io.File,
+                    algorithm: com.mobilerclone.cache.ImageCompressionAlgorithm,
+                    qualityPercent: Int,
+                    maxDimensionPx: Int
+                ) = error("unused")
+                override suspend fun extractVideoPoster(
+                    sourceFileOrUrl: String,
+                    isHttpUrl: Boolean,
+                    destFile: java.io.File,
+                    imageAlgorithm: com.mobilerclone.cache.ImageCompressionAlgorithm,
+                    qualityPercent: Int,
+                    maxDimensionPx: Int
+                ) = null
+                override suspend fun compressVideo(
+                    sourceFile: java.io.File,
+                    destFile: java.io.File,
+                    algorithm: com.mobilerclone.cache.VideoCompressionAlgorithm,
+                    qualityPercent: Int,
+                    maxWidthPx: Int
+                ) = error("unused")
+            }
+            val cacheMgr = com.mobilerclone.cache.FolderMediaCacheManager(
+                backend = ioBackend,
+                compressor = mockCompressor,
+                workRootDir = workRoot,
+                ioDispatcher = dispatcher
+            )
+            val controller = MainController(
+                backend = ioBackend,
+                dispatcher = dispatcher,
+                mediaCacheManager = cacheMgr,
+                initialMediaCacheConfig = com.mobilerclone.cache.MediaCacheConfig(enabled = false)
+            )
+            controller.start()
+            advanceUntilIdle()
+
+            val galleryDir = controller.state.value.visibleEntries.first { it.name == "Gallery" }
+            controller.openFile(galleryDir)
+            advanceUntilIdle()
+
+            val manifest = controller.state.value.currentFolderCacheManifest
+            assertNotNull(manifest)
+            assertTrue(manifest!!.entries.containsKey("pic.jpg"))
+            controller.dispose()
+        } finally {
+            workRoot.deleteRecursively()
+        }
     }
 }

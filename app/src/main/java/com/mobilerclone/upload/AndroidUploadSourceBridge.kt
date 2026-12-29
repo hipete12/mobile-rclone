@@ -122,6 +122,104 @@ class AndroidUploadSourceBridge(
         }
     }
 
+    override fun takePersistableWritePermission(uriString: String) {
+        runCatching {
+            context.contentResolver.takePersistableUriPermission(
+                Uri.parse(uriString),
+                Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+            )
+        }
+    }
+
+    override fun copyFileToSafTree(localFile: File, treeUriString: String, relativePath: String): Long {
+        val treeUri = Uri.parse(treeUriString)
+        val rootDocId = DocumentsContract.getTreeDocumentId(treeUri)
+        val cleanRel = relativePath.trim().trimStart('/')
+        val parts = cleanRel.split('/').filter { it.isNotBlank() }
+        if (parts.isEmpty()) {
+            throw IllegalArgumentException("Empty destination relative path")
+        }
+
+        var parentDocId = rootDocId
+        for (dirName in parts.dropLast(1)) {
+            parentDocId = findOrCreateSafDir(treeUri, parentDocId, dirName)
+        }
+        val fileName = parts.last()
+        findChildDocId(treeUri, parentDocId, fileName)?.let { existingId ->
+            val existingUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, existingId)
+            runCatching { DocumentsContract.deleteDocument(context.contentResolver, existingUri) }
+        }
+        val parentUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, parentDocId)
+        val createdUri = DocumentsContract.createDocument(
+            context.contentResolver,
+            parentUri,
+            guessMimeForName(fileName),
+            fileName
+        ) ?: throw IllegalStateException("Unable to create $fileName in selected folder")
+
+        var copied = 0L
+        val out = context.contentResolver.openOutputStream(createdUri, "wt")
+            ?: context.contentResolver.openOutputStream(createdUri)
+            ?: throw IllegalStateException("Unable to write $fileName in selected folder")
+        out.use { dst ->
+            localFile.inputStream().use { src ->
+                copied = src.copyTo(dst)
+            }
+        }
+        return copied
+    }
+
+    private fun findOrCreateSafDir(treeUri: Uri, parentDocId: String, dirName: String): String {
+        findChildDocId(treeUri, parentDocId, dirName)?.let { return it }
+        val parentUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, parentDocId)
+        val created = DocumentsContract.createDocument(
+            context.contentResolver,
+            parentUri,
+            DocumentsContract.Document.MIME_TYPE_DIR,
+            dirName
+        ) ?: throw IllegalStateException("Unable to create folder $dirName")
+        return DocumentsContract.getDocumentId(created)
+    }
+
+    private fun findChildDocId(treeUri: Uri, parentDocId: String, displayName: String): String? {
+        val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId)
+        val projection = arrayOf(
+            DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+            DocumentsContract.Document.COLUMN_DISPLAY_NAME
+        )
+        return runCatching {
+            context.contentResolver.query(childrenUri, projection, null, null, null)?.use { cursor ->
+                val idCol = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+                val nameCol = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+                while (cursor.moveToNext()) {
+                    val name = cursor.getString(nameCol)
+                    if (name == displayName) {
+                        return@use cursor.getString(idCol)
+                    }
+                }
+                null
+            }
+        }.getOrNull()
+    }
+
+    private fun guessMimeForName(name: String): String {
+        val ext = name.substringAfterLast('.', "").lowercase()
+        return when (ext) {
+            "jpg", "jpeg" -> "image/jpeg"
+            "png" -> "image/png"
+            "webp" -> "image/webp"
+            "gif" -> "image/gif"
+            "mp4" -> "video/mp4"
+            "mkv" -> "video/x-matroska"
+            "mov" -> "video/quicktime"
+            "mp3" -> "audio/mpeg"
+            "pdf" -> "application/pdf"
+            "txt", "md" -> "text/plain"
+            "json" -> "application/json"
+            else -> "application/octet-stream"
+        }
+    }
+
     override fun localStorageFile(relPath: String): File? {
         val root = localStorageRoot ?: return null
         val cleaned = relPath.trim().trimStart('/')

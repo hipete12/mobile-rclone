@@ -8,16 +8,18 @@ use crate::helpers::{
 use crate::media_cache::{FolderMediaCacheManager, PriorityMediaCacheScheduler};
 use crate::models::{
     AppTab, BackendSchema, BackendTemplate, BackgroundCacheStatus, ClipboardEntry, ClipboardMode,
-    ClipboardState, CryptSetupRequest, DesktopSettings, EditorDocument, EntropyEstimate,
-    ExplorerViewMode, FileEntry, FolderCacheStatus, GeneratedSecret, GridViewConfig,
-    ImageViewerState, MediaCacheConfig, MediaCacheManifest, OpenStrategy, RemoteInfo,
-    SecuritySummary, SortOrder, StreamRegistration, TransferJob, ValidationResult,
+    ClipboardState, CryptSetupRequest, DesktopBatchItem, DesktopSettings, DesktopTransferBatch,
+    EditorDocument, EntropyEstimate, ExplorerViewMode, FileEntry, FolderCacheStatus,
+    GeneratedSecret, GridViewConfig, ImageViewerState, MediaCacheConfig, MediaCacheManifest,
+    OpenStrategy, ProgressDetailTarget, RemoteInfo, SecuritySummary, SortOrder,
+    StreamRegistration, ThemeMode, TransferBatchDirection, TransferBatchItemStatus,
+    TransferBatchStatus, TransferJob, ValidationResult,
 };
 use crate::thumbnail_cache::{decode_sampled_image, DecodedThumb, ThumbnailCache};
 use crate::vault_seed::DesktopPaths;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use tokio::runtime::Handle;
 use tokio::sync::mpsc;
@@ -37,9 +39,11 @@ pub enum AppMessage {
         remote: String,
         path: String,
         entries: Vec<FileEntry>,
+        fast_manifest: MediaCacheManifest,
     },
     DirectoryFailed(String),
     TransfersLoaded(Vec<TransferJob>),
+    BatchUpdated(DesktopTransferBatch),
     TextLoaded {
         remote: String,
         entry: FileEntry,
@@ -170,6 +174,9 @@ pub struct DesktopAppState {
     pub view_mode: ExplorerViewMode,
     pub grid_config: GridViewConfig,
     pub is_grid_full_screen: bool,
+    pub theme_mode: ThemeMode,
+    pub progress_detail_target: Option<ProgressDetailTarget>,
+    pub active_grid_thumb_keys: HashMap<String, String>,
     pub selected_paths: HashSet<String>,
     pub selection_anchor: Option<String>,
     pub dragging_entries: Option<Vec<FileEntry>>,
@@ -194,7 +201,11 @@ pub struct DesktopAppState {
 
     // Transfers & streaming state
     pub transfers: Vec<TransferJob>,
+    pub batches: Vec<DesktopTransferBatch>,
+    pub batch_controls: HashMap<String, (Arc<AtomicBool>, Arc<AtomicBool>)>,
+    pub next_batch_seq: u64,
     pub active_stream: Option<StreamRegistration>,
+    pub active_stream_child: Option<std::process::Child>,
 
     // Remote editor / schema / validation / crypt helper state
     pub active_schema: Option<BackendSchema>,
@@ -316,6 +327,9 @@ impl DesktopAppState {
             view_mode: ExplorerViewMode::List,
             grid_config: settings.grid_config.normalized(),
             is_grid_full_screen: false,
+            theme_mode: settings.theme_mode,
+            progress_detail_target: None,
+            active_grid_thumb_keys: HashMap::new(),
             selected_paths: HashSet::new(),
             selection_anchor: None,
             dragging_entries: None,
@@ -332,7 +346,11 @@ impl DesktopAppState {
             editor_doc: None,
             is_saving_editor: false,
             transfers: Vec::new(),
+            batches: Vec::new(),
+            batch_controls: HashMap::new(),
+            next_batch_seq: 1,
             active_stream: None,
+            active_stream_child: None,
             active_schema: None,
             active_validation: None,
             loaded_edit_config: None,
@@ -360,6 +378,24 @@ impl DesktopAppState {
         }
     }
 
+    pub fn set_theme_mode(&mut self, mode: ThemeMode) {
+        self.theme_mode = mode;
+        self.persist_settings();
+    }
+
+    pub fn toggle_theme_mode(&mut self) {
+        self.theme_mode = self.theme_mode.toggled();
+        self.persist_settings();
+    }
+
+    pub fn open_progress_detail(&mut self, target: ProgressDetailTarget) {
+        self.progress_detail_target = Some(target);
+    }
+
+    pub fn close_progress_detail(&mut self) {
+        self.progress_detail_target = None;
+    }
+
 
     fn emit_from(
         tx: &mpsc::UnboundedSender<AppMessage>,
@@ -378,6 +414,7 @@ impl DesktopAppState {
             media_cache_config: self.media_cache_config.normalized(),
             default_apps_by_ext: self.default_apps_by_ext.clone(),
             use_builtin_image_viewer: self.use_builtin_image_viewer,
+            theme_mode: self.theme_mode,
         };
         let _ = self.paths.save_settings(&settings);
     }
@@ -542,9 +579,12 @@ impl DesktopAppState {
                     remote,
                     path,
                     entries,
+                    fast_manifest,
                 } => {
                     if remote == self.current_remote && path == self.current_path {
                         self.entries = entries.clone();
+                        self.current_folder_cache_manifest = fast_manifest;
+                        self.active_grid_thumb_keys.clear();
                         self.is_loading_files = false;
                         self.trigger_folder_cache_sync(&remote, &path, &entries, false);
                     }
@@ -555,6 +595,9 @@ impl DesktopAppState {
                 }
                 AppMessage::TransfersLoaded(jobs) => {
                     self.transfers = jobs;
+                }
+                AppMessage::BatchUpdated(batch) => {
+                    self.upsert_batch(batch);
                 }
                 AppMessage::TextLoaded {
                     remote,
@@ -589,6 +632,7 @@ impl DesktopAppState {
                     registration,
                     always_choose,
                 } => {
+                    self.stop_active_stream_silent();
                     let ext = file_extension_lower(&registration.file_name);
                     self.active_stream = Some(registration.clone());
                     if always_choose {
@@ -601,7 +645,8 @@ impl DesktopAppState {
                     } else {
                         let custom = self.default_apps_by_ext.get(&ext).map(String::as_str);
                         match open_target(&registration.url, custom) {
-                            Ok(()) => {
+                            Ok(child_opt) => {
+                                self.active_stream_child = child_opt;
                                 self.status_message =
                                     Some(format!("Streaming {}", registration.file_name));
                             }
@@ -629,7 +674,7 @@ impl DesktopAppState {
                     } else {
                         let custom = self.default_apps_by_ext.get(&ext).map(String::as_str);
                         match open_target(&target, custom) {
-                            Ok(()) => {
+                            Ok(_child_opt) => {
                                 self.status_message = Some(format!("Opened {}", entry.name));
                             }
                             Err(err) => {
@@ -749,6 +794,9 @@ impl DesktopAppState {
 
     pub fn open_remote(&mut self, remote: &str, path: &str) {
         self.close_image_viewer();
+        self.view_mode = ExplorerViewMode::List;
+        self.is_grid_full_screen = false;
+        self.active_grid_thumb_keys.clear();
         self.active_tab = AppTab::Explorer;
         self.current_remote = remote.to_string();
         self.current_path = path.trim().trim_matches('/').to_string();
@@ -759,6 +807,9 @@ impl DesktopAppState {
 
     pub fn navigate_to(&mut self, path: &str) {
         self.close_image_viewer();
+        self.view_mode = ExplorerViewMode::List;
+        self.is_grid_full_screen = false;
+        self.active_grid_thumb_keys.clear();
         self.current_path = path.trim().trim_matches('/').to_string();
         self.selected_paths.clear();
         self.load_directory(&self.current_remote.clone(), &self.current_path.clone(), false);
@@ -774,6 +825,7 @@ impl DesktopAppState {
     }
 
     pub fn refresh_current_directory(&mut self) {
+        self.active_grid_thumb_keys.clear();
         self.load_directory(&self.current_remote.clone(), &self.current_path.clone(), false);
     }
 
@@ -789,6 +841,7 @@ impl DesktopAppState {
         self.is_loading_files = true;
         self.error_message = None;
         let backend = Arc::clone(&self.backend);
+        let media_cache = Arc::clone(&self.media_cache_manager);
         let remote_s = remote.to_string();
         let path_s = path.to_string();
         let tx = self.tx.clone();
@@ -796,16 +849,24 @@ impl DesktopAppState {
 
         self.rt.spawn(async move {
             match backend.list(&remote_s, &path_s).await {
-                Ok(entries) => Self::emit_from(
-                    &tx,
-                    &notify,
-                    AppMessage::DirectoryLoaded {
-                        remote: remote_s,
-                        path: path_s,
-                        entries,
-                    },
-                ),
-                Err(err) => Self::emit_from(&tx, &notify, AppMessage::DirectoryFailed(err.to_string())),
+                Ok(entries) => {
+                    let fast_manifest = media_cache
+                        .load_existing_manifest_fast(&remote_s, &path_s, &entries)
+                        .await;
+                    Self::emit_from(
+                        &tx,
+                        &notify,
+                        AppMessage::DirectoryLoaded {
+                            remote: remote_s,
+                            path: path_s,
+                            entries,
+                            fast_manifest,
+                        },
+                    );
+                }
+                Err(err) => {
+                    Self::emit_from(&tx, &notify, AppMessage::DirectoryFailed(err.to_string()))
+                }
             }
         });
     }
@@ -814,11 +875,13 @@ impl DesktopAppState {
         self.grid_config = config.normalized();
         self.view_mode = ExplorerViewMode::Grid;
         self.is_grid_full_screen = full_screen;
+        self.active_grid_thumb_keys.clear();
         self.persist_settings();
     }
 
     pub fn update_grid_config(&mut self, config: GridViewConfig) {
         self.grid_config = config.normalized();
+        self.active_grid_thumb_keys.clear();
         self.persist_settings();
     }
 
@@ -833,6 +896,7 @@ impl DesktopAppState {
     pub fn exit_grid_view(&mut self) {
         self.view_mode = ExplorerViewMode::List;
         self.is_grid_full_screen = false;
+        self.active_grid_thumb_keys.clear();
     }
 
     pub fn update_media_cache_config(&mut self, config: MediaCacheConfig) {
@@ -847,7 +911,6 @@ impl DesktopAppState {
             self.trigger_folder_cache_sync(&remote, &path, &entries, true);
         } else {
             self.folder_cache_status = None;
-            self.current_folder_cache_manifest = MediaCacheManifest::default();
             self.background_cache_status = BackgroundCacheStatus::default();
         }
     }
@@ -1565,27 +1628,353 @@ impl DesktopAppState {
         });
     }
 
+    fn alloc_batch_id(&mut self) -> String {
+        let id = format!("batch-{}", self.next_batch_seq);
+        self.next_batch_seq += 1;
+        id
+    }
+
+    fn upsert_batch(&mut self, batch: DesktopTransferBatch) {
+        if let Some(pos) = self.batches.iter().position(|b| b.id == batch.id) {
+            self.batches[pos] = batch;
+        } else {
+            self.batches.insert(0, batch);
+        }
+    }
+
+    pub fn pause_batch(&mut self, batch_id: &str) {
+        if let Some((pause_flag, _)) = self.batch_controls.get(batch_id) {
+            pause_flag.store(true, Ordering::Relaxed);
+        }
+        if let Some(batch) = self.batches.iter_mut().find(|b| b.id == batch_id) {
+            if batch.status.is_active() {
+                batch.status = TransferBatchStatus::Paused;
+                batch.speed_bytes_per_sec = 0.0;
+                batch.status_detail = format!(
+                    "Paused ({}/{} files)",
+                    batch.completed_files, batch.total_files
+                );
+            }
+        }
+    }
+
+    pub fn cancel_batch(&mut self, batch_id: &str) {
+        if let Some((_, cancel_flag)) = self.batch_controls.get(batch_id) {
+            cancel_flag.store(true, Ordering::Relaxed);
+        }
+        if let Some(batch) = self.batches.iter_mut().find(|b| b.id == batch_id) {
+            if !batch.status.is_terminal() {
+                batch.status = TransferBatchStatus::Cancelled;
+                batch.speed_bytes_per_sec = 0.0;
+                batch.status_detail = format!(
+                    "Cancelled ({}/{} files)",
+                    batch.completed_files, batch.total_files
+                );
+            }
+        }
+    }
+
+    pub fn resume_batch(&mut self, batch_id: &str) {
+        let Some(idx) = self.batches.iter().position(|b| b.id == batch_id) else {
+            return;
+        };
+        if !matches!(
+            self.batches[idx].status,
+            TransferBatchStatus::Paused | TransferBatchStatus::Failed
+        ) {
+            return;
+        }
+        for item in &mut self.batches[idx].items {
+            if matches!(
+                item.status,
+                TransferBatchItemStatus::Failed | TransferBatchItemStatus::Running
+            ) {
+                item.status = TransferBatchItemStatus::Pending;
+                item.error.clear();
+            }
+        }
+        self.batches[idx].failed_files = 0;
+        self.batches[idx].last_error.clear();
+        self.batches[idx].status = TransferBatchStatus::Running;
+        let snapshot = self.batches[idx].clone();
+        let pause_flag = Arc::new(AtomicBool::new(false));
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        self.batch_controls.insert(
+            batch_id.to_string(),
+            (Arc::clone(&pause_flag), Arc::clone(&cancel_flag)),
+        );
+
+        let backend = Arc::clone(&self.backend);
+        let tx = self.tx.clone();
+        let notify = self.on_notify.clone();
+        self.rt.spawn(async move {
+            Self::execute_desktop_batch(backend, tx, notify, snapshot, pause_flag, cancel_flag)
+                .await;
+        });
+    }
+
+    pub fn remove_batch(&mut self, batch_id: &str) {
+        self.cancel_batch(batch_id);
+        self.batches.retain(|b| b.id != batch_id);
+        self.batch_controls.remove(batch_id);
+    }
+
+    pub fn clear_finished_batches(&mut self) {
+        let remove_ids: Vec<String> = self
+            .batches
+            .iter()
+            .filter(|b| b.status.is_terminal())
+            .map(|b| b.id.clone())
+            .collect();
+        for id in &remove_ids {
+            self.batch_controls.remove(id);
+        }
+        self.batches.retain(|b| !b.status.is_terminal());
+    }
+
+    async fn execute_desktop_batch(
+        backend: Arc<dyn RcloneBackend>,
+        tx: mpsc::UnboundedSender<AppMessage>,
+        notify: Option<Arc<dyn Fn() + Send + Sync>>,
+        mut batch: DesktopTransferBatch,
+        pause_flag: Arc<AtomicBool>,
+        cancel_flag: Arc<AtomicBool>,
+    ) {
+        let is_download = batch.direction == TransferBatchDirection::Download;
+        let past_verb = if is_download { "Downloaded" } else { "Uploaded" };
+        let pres_verb = if is_download { "Downloading" } else { "Uploading" };
+
+        let len = batch.items.len();
+        for idx in 0..len {
+            if cancel_flag.load(Ordering::Relaxed) || pause_flag.load(Ordering::Relaxed) {
+                break;
+            }
+            if batch.items[idx].status == TransferBatchItemStatus::Completed {
+                continue;
+            }
+            let item_name = batch.items[idx].display_name.clone();
+            let item_size = batch.items[idx].size_bytes;
+            let src_local = batch.items[idx].source_local_path.clone();
+            let remote_path = batch.items[idx].remote_path.clone();
+            let local_dest = batch.items[idx].local_dest_path.clone();
+
+            batch.items[idx].status = TransferBatchItemStatus::Running;
+            batch.items[idx].error.clear();
+            batch.active_file_name = item_name.clone();
+            batch.active_file_transferred = 0;
+            batch.active_file_total = item_size;
+            batch.status_detail = format!(
+                "{} {}/{}: {}",
+                pres_verb,
+                batch.completed_files + 1,
+                batch.total_files,
+                item_name
+            );
+            Self::emit_from(&tx, &notify, AppMessage::BatchUpdated(batch.clone()));
+
+            let transfer_id = format!("{}#{}", batch.id, idx);
+            let poller_done = Arc::new(AtomicBool::new(false));
+            let p_done = Arc::clone(&poller_done);
+            let p_backend = Arc::clone(&backend);
+            let p_tx = tx.clone();
+            let p_notify = notify.clone();
+            let p_pause = Arc::clone(&pause_flag);
+            let p_cancel = Arc::clone(&cancel_flag);
+            let p_tid = transfer_id.clone();
+            let mut p_batch = batch.clone();
+
+            let poller_handle = tokio::spawn(async move {
+                while !p_done.load(Ordering::Relaxed) {
+                    if p_pause.load(Ordering::Relaxed) || p_cancel.load(Ordering::Relaxed) {
+                        let _ = p_backend.cancel_transfer(&p_tid).await;
+                        break;
+                    }
+                    if let Ok(job) = p_backend.get_transfer(&p_tid).await {
+                        p_batch.active_file_transferred = job.transferred_bytes.max(0);
+                        if job.total_bytes > 0 {
+                            p_batch.active_file_total = job.total_bytes;
+                        }
+                        p_batch.speed_bytes_per_sec = job.speed_bytes_per_sec;
+                        Self::emit_from(&p_tx, &p_notify, AppMessage::BatchUpdated(p_batch.clone()));
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                }
+            });
+
+            let res: Result<i64, String> = if is_download {
+                if let Some(parent) = PathBuf::from(&local_dest).parent() {
+                    let _ = tokio::fs::create_dir_all(parent).await;
+                }
+                backend
+                    .download_local_tracked_with_id(
+                        &batch.src_remote,
+                        &remote_path,
+                        &local_dest,
+                        &transfer_id,
+                        true,
+                    )
+                    .await
+                    .map_err(|e| e.to_string())
+            } else {
+                backend
+                    .upload_local_tracked_with_id(
+                        &src_local,
+                        &batch.dst_remote,
+                        &remote_path,
+                        &transfer_id,
+                        true,
+                    )
+                    .await
+                    .map(|_| item_size)
+                    .map_err(|e| e.to_string())
+            };
+
+            poller_done.store(true, Ordering::Relaxed);
+            let _ = poller_handle.await;
+
+            match res {
+                Ok(actual_bytes) => {
+                    batch.items[idx].status = TransferBatchItemStatus::Completed;
+                    batch.completed_files += 1;
+                    let delta = if item_size > 0 { item_size } else { actual_bytes.max(0) };
+                    batch.completed_bytes += delta;
+                    batch.active_file_transferred = 0;
+                    batch.active_file_total = 0;
+                }
+                Err(err) => {
+                    if pause_flag.load(Ordering::Relaxed) || cancel_flag.load(Ordering::Relaxed) {
+                        batch.items[idx].status = TransferBatchItemStatus::Pending;
+                    } else {
+                        batch.items[idx].status = TransferBatchItemStatus::Failed;
+                        batch.items[idx].error = err.clone();
+                        batch.failed_files += 1;
+                        batch.last_error = err;
+                    }
+                    batch.active_file_transferred = 0;
+                    batch.active_file_total = 0;
+                }
+            }
+            Self::emit_from(&tx, &notify, AppMessage::BatchUpdated(batch.clone()));
+        }
+
+        batch.active_file_name.clear();
+        batch.active_file_transferred = 0;
+        batch.active_file_total = 0;
+        batch.speed_bytes_per_sec = 0.0;
+
+        if cancel_flag.load(Ordering::Relaxed) {
+            batch.status = TransferBatchStatus::Cancelled;
+            batch.status_detail = format!(
+                "Cancelled ({}/{} files)",
+                batch.completed_files, batch.total_files
+            );
+        } else if pause_flag.load(Ordering::Relaxed) {
+            batch.status = TransferBatchStatus::Paused;
+            batch.status_detail = format!(
+                "Paused ({}/{} files)",
+                batch.completed_files, batch.total_files
+            );
+        } else if batch.failed_files == 0 && batch.completed_files >= batch.total_files {
+            batch.status = TransferBatchStatus::Completed;
+            batch.status_detail = format!(
+                "{} {}/{} file(s)",
+                past_verb, batch.completed_files, batch.total_files
+            );
+            Self::emit_from(
+                &tx,
+                &notify,
+                AppMessage::Status(format!(
+                    "{} \"{}\" ({}/{} files)",
+                    past_verb, batch.title, batch.completed_files, batch.total_files
+                )),
+            );
+        } else {
+            batch.status = TransferBatchStatus::Failed;
+            batch.status_detail = format!(
+                "{} {}/{} ({} failed)",
+                past_verb, batch.completed_files, batch.total_files, batch.failed_files
+            );
+            Self::emit_from(
+                &tx,
+                &notify,
+                AppMessage::Error(format!(
+                    "{} {}/{} file(s): {}",
+                    past_verb, batch.completed_files, batch.total_files, batch.last_error
+                )),
+            );
+        }
+        Self::emit_from(&tx, &notify, AppMessage::BatchUpdated(batch));
+        Self::emit_from(&tx, &notify, AppMessage::RefreshDirectory);
+    }
+
     pub fn upload_host_paths(&mut self, paths: Vec<PathBuf>) {
         if paths.is_empty() {
             return;
         }
         let dst_remote = self.current_remote.clone();
         let dst_dir = self.current_path.clone();
+        let title = if paths.len() == 1 {
+            paths[0]
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("Upload")
+                .to_string()
+        } else {
+            format!("{} selected items", paths.len())
+        };
+        let batch_id = self.alloc_batch_id();
+        let pause_flag = Arc::new(AtomicBool::new(false));
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        self.batch_controls.insert(
+            batch_id.clone(),
+            (Arc::clone(&pause_flag), Arc::clone(&cancel_flag)),
+        );
+
+        let initial = DesktopTransferBatch {
+            id: batch_id,
+            title: title.clone(),
+            direction: TransferBatchDirection::Upload,
+            src_remote: "local".to_string(),
+            src_dir: String::new(),
+            dst_remote: dst_remote.clone(),
+            dst_dir: dst_dir.clone(),
+            status: TransferBatchStatus::Preparing,
+            status_detail: format!("Scanning \"{}\"…", title),
+            last_error: String::new(),
+            created_at_ms: crate::media_cache::now_millis(),
+            total_files: 0,
+            completed_files: 0,
+            failed_files: 0,
+            total_bytes: 0,
+            completed_bytes: 0,
+            active_file_name: String::new(),
+            active_file_transferred: 0,
+            active_file_total: 0,
+            speed_bytes_per_sec: 0.0,
+            items: Vec::new(),
+        };
+        self.upsert_batch(initial.clone());
+        self.status_message = Some(format!("Preparing upload for \"{}\"…", title));
+
         let backend = Arc::clone(&self.backend);
         let tx = self.tx.clone();
         let notify = self.on_notify.clone();
 
-        self.status_message = Some(format!("Uploading {} item(s)…", paths.len()));
         self.rt.spawn(async move {
-            let mut uploaded = 0usize;
-            let mut first_err = None;
+            let mut items = Vec::<DesktopBatchItem>::new();
+            let mut dirs_to_create = Vec::<String>::new();
+            let mut total_bytes = 0i64;
+
             for root_path in paths {
+                if cancel_flag.load(Ordering::Relaxed) {
+                    break;
+                }
                 let Some(root_name) = root_path.file_name().and_then(|s| s.to_str()) else {
                     continue;
                 };
                 if root_path.is_dir() {
                     let remote_root = join_path(&dst_dir, root_name);
-                    let _ = backend.mkdir(&dst_remote, &remote_root).await;
+                    dirs_to_create.push(remote_root.clone());
                     for entry in walkdir::WalkDir::new(&root_path).into_iter().flatten() {
                         let p = entry.path();
                         let Ok(rel) = p.strip_prefix(&root_path) else {
@@ -1601,53 +1990,61 @@ impl DesktopAppState {
                             .join("/");
                         let target = join_path(&remote_root, &rel_str);
                         if p.is_dir() {
-                            let _ = backend.mkdir(&dst_remote, &target).await;
+                            dirs_to_create.push(target);
                         } else {
-                            match backend
-                                .upload_local_tracked(&p.to_string_lossy(), &dst_remote, &target)
-                                .await
-                            {
-                                Ok(()) => uploaded += 1,
-                                Err(err) => {
-                                    if first_err.is_none() {
-                                        first_err = Some(err.to_string());
-                                    }
-                                }
-                            }
+                            let sz = p.metadata().map(|m| m.len() as i64).unwrap_or(0);
+                            total_bytes += sz;
+                            items.push(DesktopBatchItem {
+                                index: items.len(),
+                                display_name: format!("{}/{}", root_name, rel_str),
+                                source_local_path: p.to_string_lossy().into_owned(),
+                                remote_path: target,
+                                local_dest_path: String::new(),
+                                size_bytes: sz,
+                                status: TransferBatchItemStatus::Pending,
+                                error: String::new(),
+                            });
                         }
                     }
                 } else {
                     let target = join_path(&dst_dir, root_name);
-                    match backend
-                        .upload_local_tracked(&root_path.to_string_lossy(), &dst_remote, &target)
-                        .await
-                    {
-                        Ok(()) => uploaded += 1,
-                        Err(err) => {
-                            if first_err.is_none() {
-                                first_err = Some(err.to_string());
-                            }
-                        }
-                    }
+                    let sz = root_path.metadata().map(|m| m.len() as i64).unwrap_or(0);
+                    total_bytes += sz;
+                    items.push(DesktopBatchItem {
+                        index: items.len(),
+                        display_name: root_name.to_string(),
+                        source_local_path: root_path.to_string_lossy().into_owned(),
+                        remote_path: target,
+                        local_dest_path: String::new(),
+                        size_bytes: sz,
+                        status: TransferBatchItemStatus::Pending,
+                        error: String::new(),
+                    });
                 }
             }
-            if let Ok(jobs) = backend.list_transfers().await {
-                Self::emit_from(&tx, &notify, AppMessage::TransfersLoaded(jobs));
+
+            if cancel_flag.load(Ordering::Relaxed) {
+                let mut b = initial;
+                b.status = TransferBatchStatus::Cancelled;
+                b.status_detail = "Cancelled".to_string();
+                Self::emit_from(&tx, &notify, AppMessage::BatchUpdated(b));
+                return;
             }
-            if let Some(err) = first_err {
-                Self::emit_from(
-                    &tx,
-                    &notify,
-                    AppMessage::Error(format!("Uploaded {} file(s): {}", uploaded, err)),
-                );
-            } else {
-                Self::emit_from(
-                    &tx,
-                    &notify,
-                    AppMessage::Status(format!("Uploaded {} file(s) to {}", uploaded, dst_remote)),
-                );
+
+            for dir in dirs_to_create {
+                let _ = backend.mkdir(&dst_remote, &dir).await;
             }
-            Self::emit_from(&tx, &notify, AppMessage::RefreshDirectory);
+
+            let mut prepared = initial;
+            prepared.total_files = items.len();
+            prepared.total_bytes = total_bytes;
+            prepared.items = items;
+            prepared.status = TransferBatchStatus::Running;
+            prepared.status_detail = format!("Uploading 0/{} file(s)…", prepared.total_files);
+            Self::emit_from(&tx, &notify, AppMessage::BatchUpdated(prepared.clone()));
+
+            Self::execute_desktop_batch(backend, tx, notify, prepared, pause_flag, cancel_flag)
+                .await;
         });
     }
 
@@ -1760,6 +2157,161 @@ impl DesktopAppState {
         });
     }
 
+    pub fn download_remote_entries_to_dir(&mut self, entries: Vec<FileEntry>, dest_root: PathBuf) {
+        if entries.is_empty() {
+            return;
+        }
+        let src_remote = self.current_remote.clone();
+        let src_dir = self.current_path.clone();
+        let title = if entries.len() == 1 {
+            entries[0].name.clone()
+        } else {
+            format!("{} selected items", entries.len())
+        };
+        let batch_id = self.alloc_batch_id();
+        let pause_flag = Arc::new(AtomicBool::new(false));
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        self.batch_controls.insert(
+            batch_id.clone(),
+            (Arc::clone(&pause_flag), Arc::clone(&cancel_flag)),
+        );
+
+        let initial = DesktopTransferBatch {
+            id: batch_id.clone(),
+            title: title.clone(),
+            direction: TransferBatchDirection::Download,
+            src_remote: src_remote.clone(),
+            src_dir: src_dir.clone(),
+            dst_remote: "local".to_string(),
+            dst_dir: dest_root.to_string_lossy().into_owned(),
+            status: TransferBatchStatus::Preparing,
+            status_detail: format!("Scanning \"{}\" for download…", title),
+            last_error: String::new(),
+            created_at_ms: crate::media_cache::now_millis(),
+            total_files: 0,
+            completed_files: 0,
+            failed_files: 0,
+            total_bytes: 0,
+            completed_bytes: 0,
+            active_file_name: String::new(),
+            active_file_transferred: 0,
+            active_file_total: 0,
+            speed_bytes_per_sec: 0.0,
+            items: Vec::new(),
+        };
+        self.upsert_batch(initial.clone());
+        self.status_message = Some(format!("Preparing download for \"{}\"…", title));
+
+        let backend = Arc::clone(&self.backend);
+        let tx = self.tx.clone();
+        let notify = self.on_notify.clone();
+
+        self.rt.spawn(async move {
+            let mut items = Vec::<DesktopBatchItem>::new();
+            let mut dirs_to_create = Vec::<PathBuf>::new();
+            let mut total_bytes = 0i64;
+
+            for root in entries {
+                if cancel_flag.load(Ordering::Relaxed) {
+                    break;
+                }
+                if root.is_dir {
+                    let root_dest = dest_root.join(&root.name);
+                    dirs_to_create.push(root_dest.clone());
+                    let mut stack = vec![(root.path.clone(), root_dest)];
+                    while let Some((dir_remote_path, dir_local_path)) = stack.pop() {
+                        if cancel_flag.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        match backend.list(&src_remote, &dir_remote_path).await {
+                            Ok(children) => {
+                                let mut sorted = children
+                                    .into_iter()
+                                    .filter(|c| !is_hidden_media_cache_folder(c))
+                                    .collect::<Vec<_>>();
+                                sorted.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+                                for child in sorted {
+                                    let child_local = dir_local_path.join(&child.name);
+                                    if child.is_dir {
+                                        dirs_to_create.push(child_local.clone());
+                                        stack.push((child.path, child_local));
+                                    } else {
+                                        total_bytes += child.size.max(0);
+                                        items.push(DesktopBatchItem {
+                                            index: items.len(),
+                                            display_name: child_local
+                                                .strip_prefix(&dest_root)
+                                                .unwrap_or(&child_local)
+                                                .to_string_lossy()
+                                                .into_owned(),
+                                            source_local_path: String::new(),
+                                            remote_path: child.path,
+                                            local_dest_path: child_local.to_string_lossy().into_owned(),
+                                            size_bytes: child.size.max(0),
+                                            status: TransferBatchItemStatus::Pending,
+                                            error: String::new(),
+                                        });
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                let mut b = initial.clone();
+                                b.status = TransferBatchStatus::Failed;
+                                b.last_error = err.to_string();
+                                b.status_detail = format!("Failed scanning folder: {}", err);
+                                Self::emit_from(&tx, &notify, AppMessage::BatchUpdated(b));
+                                return;
+                            }
+                        }
+                    }
+                } else {
+                    let local_dest = dest_root.join(&root.name);
+                    total_bytes += root.size.max(0);
+                    items.push(DesktopBatchItem {
+                        index: items.len(),
+                        display_name: root.name.clone(),
+                        source_local_path: String::new(),
+                        remote_path: root.path,
+                        local_dest_path: local_dest.to_string_lossy().into_owned(),
+                        size_bytes: root.size.max(0),
+                        status: TransferBatchItemStatus::Pending,
+                        error: String::new(),
+                    });
+                }
+            }
+
+            if cancel_flag.load(Ordering::Relaxed) {
+                let mut b = initial;
+                b.status = TransferBatchStatus::Cancelled;
+                b.status_detail = "Cancelled".to_string();
+                Self::emit_from(&tx, &notify, AppMessage::BatchUpdated(b));
+                return;
+            }
+
+            for d in dirs_to_create {
+                let _ = tokio::fs::create_dir_all(&d).await;
+            }
+
+            let mut prepared = initial;
+            prepared.total_files = items.len();
+            prepared.total_bytes = total_bytes;
+            prepared.items = items;
+            prepared.status = TransferBatchStatus::Running;
+            prepared.status_detail = format!("Downloading 0/{} file(s)…", prepared.total_files);
+            Self::emit_from(&tx, &notify, AppMessage::BatchUpdated(prepared.clone()));
+
+            Self::execute_desktop_batch(
+                backend,
+                tx,
+                notify,
+                prepared,
+                pause_flag,
+                cancel_flag,
+            )
+            .await;
+        });
+    }
+
     pub fn set_use_builtin_image_viewer(&mut self, enabled: bool) {
         self.use_builtin_image_viewer = enabled;
         self.persist_settings();
@@ -1777,12 +2329,10 @@ impl DesktopAppState {
         &self,
         folder_path: &str,
         entry: &FileEntry,
+        prefer_cached: bool,
         force_original: bool,
     ) -> Option<String> {
-        if force_original
-            || !self.media_cache_config.enabled
-            || !self.media_cache_config.prefer_cached_when_opening
-        {
+        if force_original || !prefer_cached {
             return None;
         }
         let rec = self.current_folder_cache_manifest.entries.get(&entry.name)?;
@@ -1810,12 +2360,14 @@ impl DesktopAppState {
         if force_original {
             forced.insert(entry.path.clone());
         }
+        let prefer_cached = !force_original && self.media_cache_config.prefer_cached_when_opening;
         self.viewer_focus_index.store(start_idx, Ordering::Relaxed);
         self.image_viewer = Some(ImageViewerState {
             remote: self.current_remote.clone(),
             folder_path: self.current_path.clone(),
             entries: images,
             current_index: start_idx,
+            prefer_cached,
             force_original_paths: forced,
             zoom: 1.0,
             pan: [0.0, 0.0],
@@ -1848,6 +2400,20 @@ impl DesktopAppState {
 
     pub fn update_viewer_strip_focus(&self, focus_idx: usize) {
         self.viewer_focus_index.store(focus_idx, Ordering::Relaxed);
+    }
+
+    pub fn toggle_image_viewer_prefer_cached(&mut self) {
+        if let Some(viewer) = &mut self.image_viewer {
+            viewer.prefer_cached = !viewer.prefer_cached;
+            if viewer.prefer_cached {
+                if let Some(cur) = viewer.entries.get(viewer.current_index) {
+                    viewer.force_original_paths.remove(&cur.path);
+                }
+            }
+            viewer.zoom = 1.0;
+            viewer.pan = [0.0, 0.0];
+        }
+        self.request_viewer_images_around();
     }
 
     pub fn toggle_image_viewer_original(&mut self, entry_path: &str) {
@@ -1888,8 +2454,12 @@ impl DesktopAppState {
         for idx in indices {
             let entry = viewer.entries[idx].clone();
             let force_orig = viewer.force_original_paths.contains(&entry.path);
-            let cached_path =
-                self.viewer_cached_media_path_for(&viewer.folder_path, &entry, force_orig);
+            let cached_path = self.viewer_cached_media_path_for(
+                &viewer.folder_path,
+                &entry,
+                viewer.prefer_cached,
+                force_orig,
+            );
             let key = self.viewer_image_key(&viewer.remote, &entry, cached_path.as_deref());
             if self.viewer_images.contains_key(&key) || !self.in_flight_viewer_images.insert(key.clone()) {
                 continue;
@@ -2231,7 +2801,10 @@ impl DesktopAppState {
             self.persist_settings();
         }
         match open_target(&pending.target, app_clean.as_deref()) {
-            Ok(()) => {
+            Ok(child_opt) => {
+                if pending.is_stream {
+                    self.active_stream_child = child_opt;
+                }
                 self.status_message = Some(format!("Opened {}", pending.display_name));
             }
             Err(err) => {
@@ -2241,6 +2814,15 @@ impl DesktopAppState {
     }
 
     pub fn stop_active_stream(&mut self) {
+        self.stop_active_stream_internal(true);
+    }
+
+    pub fn stop_active_stream_silent(&mut self) {
+        self.stop_active_stream_internal(false);
+    }
+
+    fn stop_active_stream_internal(&mut self, update_status: bool) {
+        self.active_stream_child = None;
         let Some(active) = self.active_stream.take() else {
             return;
         };
@@ -2248,7 +2830,20 @@ impl DesktopAppState {
         self.rt.spawn(async move {
             let _ = backend.revoke_stream(&active.token).await;
         });
-        self.status_message = Some("Stream stopped".to_string());
+        if update_status {
+            self.status_message = Some("Stream stopped".to_string());
+        }
+    }
+
+    pub fn poll_stream_child(&mut self) {
+        let exited = match &mut self.active_stream_child {
+            Some(child) => matches!(child.try_wait(), Ok(Some(_)) | Err(_)),
+            None => false,
+        };
+        if exited {
+            self.active_stream_child = None;
+            self.stop_active_stream_silent();
+        }
     }
 
     // --- Remotes & Vault ---

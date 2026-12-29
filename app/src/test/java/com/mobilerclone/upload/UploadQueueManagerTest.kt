@@ -346,4 +346,107 @@ class UploadQueueManagerTest {
             workDir.deleteRecursively()
         }
     }
+
+    @Test
+    fun bulkFolderDownloadDiscoverRecursivelyAndResumesAfterInterruption() = runBlocking {
+        val workDir = Files.createTempDirectory("download_queue_work").toFile()
+        val destDir = Files.createTempDirectory("download_queue_dest").toFile()
+        try {
+            val delegate = FakeRcloneBackend()
+            delegate.files["drive"] = linkedMapOf(
+                "Trips" to null,
+                "Trips/Day1" to null,
+                "Trips/Day1/photo1.jpg" to ByteArray(64) { 1 },
+                "Trips/Day1/.img" to null,
+                "Trips/Day1/.img/photo1.jpg.webp" to ByteArray(16) { 2 },
+                "Trips/notes.txt" to "hello world".toByteArray(),
+                "summary.md" to "summary".toByteArray()
+            )
+            val failPaths = ConcurrentHashMap<String, String>()
+            failPaths["drive:Trips/notes.txt"] = "connection reset by peer"
+            val downloadCounts = ConcurrentHashMap<String, AtomicInteger>()
+
+            val backend = object : RcloneBackend by delegate {
+                override suspend fun downloadLocalTrackedWithId(
+                    remote: String,
+                    path: String,
+                    destLocalPath: String,
+                    transferId: String,
+                    hiddenFromList: Boolean
+                ): Long {
+                    val key = "$remote:${path.trim('/')}"
+                    val injected = failPaths[key]
+                    if (injected != null) {
+                        throw IllegalStateException(injected)
+                    }
+                    val bytes = delegate.files[remote]?.get(path.trim('/'))
+                        ?: error("Missing remote file $key")
+                    File(destLocalPath).apply {
+                        parentFile?.mkdirs()
+                        writeBytes(bytes)
+                    }
+                    downloadCounts.computeIfAbsent(key) { AtomicInteger(0) }.incrementAndGet()
+                    return bytes.size.toLong()
+                }
+            }
+
+            val bridge = object : UploadSourceBridge {
+                override fun discoverSafTree(treeUriString: String) =
+                    UploadSourceBridge.DiscoveredTree("", emptyList(), emptyList())
+                override fun discoverSafFiles(uriStrings: List<String>) = emptyList<UploadSourceBridge.DiscoveredFile>()
+                override fun copyUriToFile(uriString: String, destFile: File) = 0L
+                override fun localStorageFile(relPath: String): File? = null
+            }
+
+            val manager = UploadQueueManager(
+                backend = backend,
+                sourceBridge = bridge,
+                storageRootDir = workDir,
+                dispatcher = Dispatchers.IO,
+                minStagingHeadroomBytes = 0L,
+                retryDelaysMs = listOf(10L)
+            )
+            manager.onEngineReady()
+
+            val entries = listOf(
+                com.mobilerclone.rclone.FileEntry("Trips", "Trips", 0, "inode/directory", 0, true),
+                com.mobilerclone.rclone.FileEntry("summary.md", "summary.md", 7, "text/markdown", 0, false)
+            )
+            val batchId = manager.enqueueRemoteDownload(
+                srcRemote = "drive",
+                srcDir = "",
+                entries = entries,
+                destLocalDirPath = destDir.absolutePath,
+                destTreeUri = ""
+            )
+
+            waitUntil {
+                manager.batches.value.firstOrNull { it.id == batchId }?.status == UploadBatchStatus.INTERRUPTED
+            }
+            val interrupted = manager.batches.value.first { it.id == batchId }
+            assertEquals(TransferBatchDirection.DOWNLOAD, interrupted.direction)
+            assertEquals(3, interrupted.totalFiles) // .img entries must be excluded
+            assertEquals(1, interrupted.failedFiles)
+
+            // Recover and resume from checkpoint
+            failPaths.remove("drive:Trips/notes.txt")
+            manager.resumeBatch(batchId)
+
+            waitUntil {
+                manager.batches.value.firstOrNull { it.id == batchId }?.status == UploadBatchStatus.COMPLETED
+            }
+            val completed = manager.batches.value.first { it.id == batchId }
+            assertEquals(3, completed.completedFiles)
+            assertTrue(File(destDir, "Trips/Day1/photo1.jpg").exists())
+            assertTrue(File(destDir, "Trips/notes.txt").readText() == "hello world")
+            assertTrue(File(destDir, "summary.md").readText() == "summary")
+            assertFalse(File(destDir, "Trips/Day1/.img/photo1.jpg.webp").exists())
+            assertEquals(1, downloadCounts["drive:Trips/Day1/photo1.jpg"]?.get())
+            assertEquals(1, downloadCounts["drive:summary.md"]?.get())
+            manager.shutdown()
+        } finally {
+            workDir.deleteRecursively()
+            destDir.deleteRecursively()
+        }
+    }
 }

@@ -492,6 +492,49 @@ impl FolderMediaCacheManager {
             .clone()
     }
 
+    pub async fn load_existing_manifest_fast(
+        &self,
+        remote: &str,
+        folder_path: &str,
+        folder_entries: &[FileEntry],
+    ) -> MediaCacheManifest {
+        let clean = folder_path.trim().trim_matches('/').to_string();
+        if is_inside_media_cache_path(&clean) {
+            return MediaCacheManifest::default();
+        }
+        let key = Self::folder_key(remote, &clean);
+        if let Ok(map) = self.manifests.lock() {
+            if let Some(cached) = map.get(&key) {
+                return cached.clone();
+            }
+        }
+        if !folder_entries.iter().any(is_hidden_media_cache_folder) {
+            return MediaCacheManifest::default();
+        }
+        let lock = self.folder_lock(&key);
+        let _guard = lock.lock().await;
+        if let Ok(map) = self.manifests.lock() {
+            if let Some(cached) = map.get(&key) {
+                return cached.clone();
+            }
+        }
+        let cache_dir = media_cache_dir_path(&clean);
+        let manifest_path = join_path(&cache_dir, MEDIA_CACHE_MANIFEST_NAME);
+        let parsed = self
+            .backend
+            .read_text(remote, &manifest_path, 4 * 1024 * 1024)
+            .await
+            .ok()
+            .and_then(|raw| serde_json::from_str::<MediaCacheManifest>(&raw).ok())
+            .unwrap_or_default();
+        if !parsed.entries.is_empty() {
+            if let Ok(mut map) = self.manifests.lock() {
+                map.insert(key, parsed.clone());
+            }
+        }
+        parsed
+    }
+
     pub async fn sync_folder<FM, FP>(
         &self,
         remote: &str,
@@ -1376,7 +1419,7 @@ fn build_status(
     }
 }
 
-fn now_millis() -> i64 {
+pub fn now_millis() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
 

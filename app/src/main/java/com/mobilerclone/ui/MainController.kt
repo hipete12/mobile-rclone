@@ -18,6 +18,7 @@ import com.mobilerclone.rclone.RemoteInfo
 import com.mobilerclone.rclone.SecuritySummary
 import com.mobilerclone.rclone.StreamRegistration
 import com.mobilerclone.rclone.TransferJob
+import com.mobilerclone.ui.theme.AppThemeMode
 import com.mobilerclone.upload.UploadBatch
 import com.mobilerclone.upload.UploadQueueEvent
 import com.mobilerclone.upload.UploadQueueManager
@@ -42,6 +43,12 @@ enum class AppTab { EXPLORER, REMOTES, TRANSFERS }
 enum class SortOrder { NAME_ASC, NAME_DESC, SIZE_DESC, MODIFIED_DESC }
 
 enum class ExplorerViewMode { LIST, GRID }
+
+sealed class ProgressDetailTarget {
+    data class Batch(val batchId: String) : ProgressDetailTarget()
+    data class Job(val jobId: String) : ProgressDetailTarget()
+    data object MediaCache : ProgressDetailTarget()
+}
 
 data class GridViewConfig(
     val columns: Int = DEFAULT_COLUMNS,
@@ -80,6 +87,7 @@ data class ImageViewerState(
     val folderPath: String,
     val entries: List<FileEntry>,
     val currentIndex: Int,
+    val preferCached: Boolean = true,
     val forceOriginalPaths: Set<String> = emptySet()
 ) {
     val currentEntry: FileEntry? get() = entries.getOrNull(currentIndex)
@@ -88,6 +96,7 @@ data class ImageViewerState(
 data class MainUiState(
     val isInitializing: Boolean = true,
     val activeTab: AppTab = AppTab.EXPLORER,
+    val themeMode: AppThemeMode = AppThemeMode.SYSTEM,
     val security: SecuritySummary = SecuritySummary(),
     val templates: List<BackendTemplate> = emptyList(),
     val remotes: List<RemoteInfo> = emptyList(),
@@ -119,6 +128,7 @@ data class MainUiState(
     val uploadBatches: List<UploadBatch> = emptyList(),
     val transfers: List<TransferJob> = emptyList(),
     val activeStream: StreamRegistration? = null,
+    val progressDetailTarget: ProgressDetailTarget? = null,
 
     // Feedback
     val statusMessage: String? = null,
@@ -178,11 +188,14 @@ class MainController(
     private val onMediaCacheConfigChanged: (MediaCacheConfig) -> Unit = {},
     private val uploadQueueManager: UploadQueueManager? = null,
     initialUseBuiltinImageViewer: Boolean = true,
-    private val onUseBuiltinImageViewerChanged: (Boolean) -> Unit = {}
+    private val onUseBuiltinImageViewerChanged: (Boolean) -> Unit = {},
+    initialThemeMode: AppThemeMode = AppThemeMode.SYSTEM,
+    private val onThemeModeChanged: (AppThemeMode) -> Unit = {}
 ) {
     private val scope = CoroutineScope(SupervisorJob() + dispatcher)
     private val _state = MutableStateFlow(
         MainUiState(
+            themeMode = initialThemeMode,
             gridConfig = initialGridConfig.normalized(),
             useBuiltinImageViewer = initialUseBuiltinImageViewer,
             mediaCacheConfig = initialMediaCacheConfig.normalized(),
@@ -416,7 +429,11 @@ class MainController(
             _state.update {
                 it.copy(
                     folderCacheStatus = null,
-                    currentFolderCacheManifest = MediaCacheManifest()
+                    currentFolderCacheManifest = if (RcloneConfigHelper.isInsideMediaCachePath(path)) {
+                        MediaCacheManifest()
+                    } else {
+                        it.currentFolderCacheManifest
+                    }
                 )
             }
             return
@@ -445,7 +462,10 @@ class MainController(
                     currentRemote = remote,
                     currentPath = path,
                     selectedPaths = emptySet(),
-                    searchQuery = ""
+                    searchQuery = "",
+                    viewMode = ExplorerViewMode.LIST,
+                    isGridFullScreen = false,
+                    imageViewer = null
                 )
             }
             loadDirectoryInternal(remote, path)
@@ -455,7 +475,15 @@ class MainController(
     fun navigateToPath(path: String) {
         val remote = _state.value.currentRemote
         scope.launch {
-            _state.update { it.copy(currentPath = path, selectedPaths = emptySet()) }
+            _state.update {
+                it.copy(
+                    currentPath = path,
+                    selectedPaths = emptySet(),
+                    viewMode = ExplorerViewMode.LIST,
+                    isGridFullScreen = false,
+                    imageViewer = null
+                )
+            }
             loadDirectoryInternal(remote, path)
         }
     }
@@ -487,11 +515,14 @@ class MainController(
         }
         runCatching { backend.list(remote, path) }
             .onSuccess { items ->
+                val fastManifest = mediaCacheManager?.loadExistingManifestFast(remote, path, items)
+                    ?: MediaCacheManifest()
                 _state.update {
                     it.copy(
                         currentRemote = remote,
                         currentPath = path,
                         entries = items,
+                        currentFolderCacheManifest = fastManifest,
                         isLoadingFiles = false
                     )
                 }
@@ -820,6 +851,85 @@ class MainController(
         }
     }
 
+    fun setThemeMode(mode: AppThemeMode) {
+        _state.update { it.copy(themeMode = mode) }
+        onThemeModeChanged(mode)
+    }
+
+    fun cycleThemeMode() {
+        val next = when (_state.value.themeMode) {
+            AppThemeMode.SYSTEM -> AppThemeMode.DARK
+            AppThemeMode.DARK -> AppThemeMode.LIGHT
+            AppThemeMode.LIGHT -> AppThemeMode.SYSTEM
+        }
+        setThemeMode(next)
+    }
+
+    fun openProgressDetail(target: ProgressDetailTarget) {
+        _state.update { it.copy(progressDetailTarget = target) }
+    }
+
+    fun closeProgressDetail() {
+        _state.update { it.copy(progressDetailTarget = null) }
+    }
+
+    fun downloadRemoteEntries(
+        entries: List<FileEntry>,
+        destLocalDirPath: String = "",
+        destTreeUri: String = ""
+    ) {
+        if (entries.isEmpty()) return
+        val s = _state.value
+        val queue = uploadQueueManager
+        if (queue != null && (destLocalDirPath.isNotBlank() || destTreeUri.isNotBlank())) {
+            queue.enqueueRemoteDownload(
+                srcRemote = s.currentRemote,
+                srcDir = s.currentPath,
+                entries = entries,
+                destLocalDirPath = destLocalDirPath,
+                destTreeUri = destTreeUri
+            )
+            _state.update {
+                it.copy(
+                    selectedPaths = emptySet(),
+                    statusMessage = "Preparing download of ${entries.size} item(s) from ${s.currentRemote}…",
+                    errorMessage = null
+                )
+            }
+            _events.tryEmit(UiEvent.TransfersStarted(1))
+            return
+        }
+        // Fallback: copy to default local root via transfer jobs
+        scope.launch {
+            var started = 0
+            var firstError: String? = null
+            for (entry in entries) {
+                runCatching {
+                    backend.startTransfer(
+                        operation = "download",
+                        srcRemote = s.currentRemote,
+                        srcPath = entry.path,
+                        dstRemote = "local",
+                        dstPath = entry.name,
+                        isDir = entry.isDir
+                    )
+                    started++
+                }.onFailure { err -> if (firstError == null) firstError = err.message }
+            }
+            _state.update {
+                it.copy(
+                    selectedPaths = emptySet(),
+                    statusMessage = if (started > 0) "Downloading $started item(s)…" else it.statusMessage,
+                    errorMessage = firstError
+                )
+            }
+            if (started > 0) {
+                _events.tryEmit(UiEvent.TransfersStarted(started))
+                refreshTransfersInternal()
+            }
+        }
+    }
+
     fun setUseBuiltinImageViewer(enabled: Boolean) {
         _state.update { it.copy(useBuiltinImageViewer = enabled) }
         onUseBuiltinImageViewerChanged(enabled)
@@ -838,6 +948,7 @@ class MainController(
                     folderPath = snap.currentPath,
                     entries = images,
                     currentIndex = idx,
+                    preferCached = !forceOriginal && snap.mediaCacheConfig.preferCachedWhenOpening,
                     forceOriginalPaths = forced
                 )
             )
@@ -849,6 +960,27 @@ class MainController(
             val v = s.imageViewer ?: return@update s
             val clamped = index.coerceIn(0, (v.entries.size - 1).coerceAtLeast(0))
             if (clamped == v.currentIndex) s else s.copy(imageViewer = v.copy(currentIndex = clamped))
+        }
+    }
+
+    fun toggleImageViewerPreferCached() {
+        _state.update { s ->
+            val v = s.imageViewer ?: return@update s
+            val next = !v.preferCached
+            val entryPath = v.currentEntry?.path
+            val nextForced = if (entryPath == null) {
+                emptySet()
+            } else if (next) {
+                v.forceOriginalPaths - entryPath
+            } else {
+                v.forceOriginalPaths
+            }
+            s.copy(
+                imageViewer = v.copy(
+                    preferCached = next,
+                    forceOriginalPaths = nextForced
+                )
+            )
         }
     }
 
@@ -944,7 +1076,11 @@ class MainController(
         when (strategy) {
             OpenStrategy.IN_APP_TEXT_EDITOR -> openTextEditor(targetEntry)
             OpenStrategy.HTTP_STREAM -> {
+                val prevStream = _state.value.activeStream
                 scope.launch {
+                    if (prevStream != null) {
+                        runCatching { backend.revokeStream(prevStream.token) }
+                    }
                     runCatching { backend.registerStream(remote, targetEntry.path) }
                         .onSuccess { reg ->
                             _state.update { it.copy(activeStream = reg, statusMessage = "Streaming ${reg.fileName}") }
@@ -962,11 +1098,16 @@ class MainController(
         }
     }
 
-    fun stopActiveStream() {
+    fun stopActiveStream(silent: Boolean = false) {
         val active = _state.value.activeStream ?: return
         scope.launch {
             runCatching { backend.revokeStream(active.token) }
-            _state.update { it.copy(activeStream = null, statusMessage = "Stream stopped") }
+            _state.update {
+                it.copy(
+                    activeStream = null,
+                    statusMessage = if (silent) it.statusMessage else "Stream stopped"
+                )
+            }
         }
     }
 
