@@ -10,10 +10,10 @@
 use super::tour_gallery::{self, Gallery};
 use super::{icons, DesktopApp};
 use crate::models::{
-    AppTab, ClipboardEntry, ClipboardMode, ClipboardState, DesktopBatchItem, DesktopTransferBatch,
+    AppTab, BackgroundCacheStatus, CachedMediaEntry, ClipboardEntry, ClipboardMode, ClipboardState, DesktopBatchItem, DesktopTransferBatch,
     ExplorerViewMode, FileEntry, FolderCacheStatus, GridViewConfig, ProgressDetailTarget,
     RemoteInfo, StreamRegistration, ThemeMode, TransferBatchDirection as Dir,
-    TransferBatchItemStatus as ItemStatus, TransferBatchStatus as Status, TransferJob,
+    TransferBatchItemStatus as ItemStatus, TransferBatchStatus as Status, TransferJob, VideoCompressionAlgorithm,
 };
 use crate::state::PendingOpenWith;
 use egui::{ColorImage, Context, Event, Modifiers, PointerButton, Pos2};
@@ -39,6 +39,8 @@ struct Step {
     /// Clicks the first text on screen that contains one of these, trying them in order.
     click: &'static [&'static str],
     button: PointerButton,
+    /// Drags the clicked text over this one instead of releasing the button.
+    drag_to: &'static [&'static str],
     /// Frames to wait before the capture, for layout and loading to settle.
     frames: u32,
     ready: fn(&DesktopApp) -> bool,
@@ -52,6 +54,7 @@ impl Step {
             setup,
             click: &[],
             button: PointerButton::Primary,
+            drag_to: &[],
             frames: 6,
             ready: settled,
             gallery: None,
@@ -64,6 +67,11 @@ impl Step {
     const fn right_click(mut self, targets: &'static [&'static str]) -> Self {
         self.click = targets;
         self.button = PointerButton::Secondary;
+        self
+    }
+    const fn drag(mut self, from: &'static [&'static str], to: &'static [&'static str]) -> Self {
+        self.click = from;
+        self.drag_to = to;
         self
     }
     const fn gallery(mut self, page: Gallery) -> Self {
@@ -287,6 +295,66 @@ const STATE_STEPS: &[Step] = &[
         app.state.status_message = Some("Saved 年度报告 2026 最终版.pdf (2.3 MB) to /home/user/Downloads".into());
         true
     }),
+    Step::new("60_view_options_menu.png", |_| true).click(&[icons::ADJUST]),
+    Step::new("61_grid_no_names.png", |app| {
+        let config = GridViewConfig { columns: 7, spacing_px: 0, show_labels: false };
+        app.state.enter_grid_view(config, false);
+        true
+    })
+    .click(&[icons::MORE]),
+    Step::new("62_folder_cached.png", |app| {
+        inject_cached_folder(app);
+        app.state.current_path = "Documents".into();
+        true
+    }),
+    Step::new("63_folder_error.png", |app| {
+        app.state.entries.clear();
+        app.state.error_message = Some("Failed to list minio-homelab: AccessDenied: The access key you provided does not have permission to read this bucket".into());
+        true
+    }),
+    Step::new("64_long_storage_name.png", |app| {
+        app.state.remotes = many_remotes();
+        app.state.current_remote = "nextcloud-family-shared-storage-with-a-very-long-name".into();
+        app.state.current_path = "Shared/Quarterly_infrastructure_cost_review_with_vendor_annotations_and_signatures/2026".into();
+        true
+    }),
+    Step::new("65_folder_menu.png", |app| {
+        set_clipboard(app, ClipboardMode::Copy);
+        app.state.entries.truncate(3);
+        app.state.search_query = "nothing here".into();
+        true
+    })
+    .right_click(&["No matching files"]),
+    Step::new("66_dragging.png", |_| true).drag(&["alps_sunrise"], &["Documents"]),
+    Step::new("67_crumb_menu.png", |app| {
+        app.state.current_path = "Projects 2026 – Client Deliverables and Final Approved Exports (archive)/中文资料库/Harbour survey/Raw exports/Selected pictures for the annual report/Second round with comments".into();
+        true
+    })
+    .click(&[icons::ELLIPSIS]),
+    Step::new("68_media_cache_active.png", |app| {
+        inject_cached_folder(app);
+        app.state.background_cache_status = BackgroundCacheStatus {
+            is_running: true,
+            active_remote: "local".into(),
+            active_path: "Camera Roll/2026".into(),
+            queued_folders: 4,
+            completed_folders: 11,
+            ..Default::default()
+        };
+        app.explorer_dialogs.open_media_cache(&app.state.media_cache_config);
+        app.explorer_dialogs.draft_media_cache.video_algorithm =
+            VideoCompressionAlgorithm::ThumbnailOnly;
+        true
+    }),
+    Step::new("69_upload_picker_selected.png", |app| {
+        app.state.load_local_picker_dir("");
+        app.explorer_dialogs.show_local_upload_picker = true;
+        for entry in app.state.entries.iter().take(3) {
+            app.state.local_picker_selected.insert(entry.path.clone(), entry.clone());
+        }
+        true
+    })
+    .ready(|app| !app.state.local_picker_loading),
     // Transfers
     Step::new("40_transfers_active.png", |app| {
         app.state.active_tab = AppTab::Transfers;
@@ -391,6 +459,28 @@ fn set_clipboard(app: &mut DesktopApp, mode: ClipboardMode) {
         })
         .collect();
     app.state.clipboard = Some(ClipboardState { mode, items });
+}
+
+/// The open folder with a finished media cache.
+fn inject_cached_folder(app: &mut DesktopApp) {
+    app.state.media_cache_config.enabled = true;
+    app.state.folder_cache_status = Some(FolderCacheStatus {
+        cached_item_count: 6,
+        total_original_bytes: 48 * MB,
+        total_cached_bytes: 3 * MB,
+        ..Default::default()
+    });
+    for entry in app.state.visible_entries() {
+        if crate::helpers::is_image_entry(&entry) {
+            let record = CachedMediaEntry {
+                source_name: entry.name.clone(),
+                cached_file_name: format!("{}.webp", entry.name),
+                ..Default::default()
+            };
+            let manifest = &mut app.state.current_folder_cache_manifest;
+            manifest.entries.insert(entry.name.clone(), record);
+        }
+    }
 }
 
 fn many_remotes() -> Vec<RemoteInfo> {
@@ -563,6 +653,7 @@ fn inject_transfers(app: &mut DesktopApp) {
 
 /// What the state steps overwrite, restored before each of them.
 struct Baseline {
+    remote: String,
     path: String,
     entries: Vec<FileEntry>,
     remotes: Vec<RemoteInfo>,
@@ -577,7 +668,9 @@ fn reset(app: &mut DesktopApp, baseline: &Baseline) {
     s.exit_grid_view();
     s.active_tab = AppTab::Explorer;
     s.view_mode = ExplorerViewMode::List;
+    s.current_remote = baseline.remote.clone();
     s.current_path = baseline.path.clone();
+    s.dragging_entries = None;
     s.entries = baseline.entries.clone();
     s.remotes = baseline.remotes.clone();
     s.is_loading_files = false;
@@ -592,6 +685,8 @@ fn reset(app: &mut DesktopApp, baseline: &Baseline) {
     s.exported_text_modal = None;
     s.active_stream = None;
     s.folder_cache_status = None;
+    s.background_cache_status = Default::default();
+    s.current_folder_cache_manifest = Default::default();
     s.media_cache_config.enabled = false;
     s.status_message = None;
     s.error_message = None;
@@ -735,6 +830,8 @@ fn drive(app: &mut DesktopApp, tour: &mut TourRunner, ctx: &Context) {
         }
         tour.started = true;
         tour.frame = 0;
+        // The real pointer may rest over the window: no hover or tooltip from it.
+        tour.input.push(vec![Event::PointerGone]);
     }
 
     let Some((step, is_state)) = tour.current() else {
@@ -782,6 +879,7 @@ fn drive(app: &mut DesktopApp, tour: &mut TourRunner, ctx: &Context) {
                     app.state.set_theme_mode(theme);
                 }
                 tour.baseline = Some(Baseline {
+                    remote: app.state.current_remote.clone(),
                     path: app.state.current_path.clone(),
                     entries: app.state.entries.clone(),
                     remotes: app.state.remotes.clone(),
@@ -800,7 +898,15 @@ fn drive(app: &mut DesktopApp, tour: &mut TourRunner, ctx: &Context) {
 
     if tour.frame == 4 && !step.click.is_empty() {
         match find_text(ctx, step.click) {
-            Some(pos) => tour.queue_click(pos, step.button),
+            Some(pos) => {
+                tour.queue_click(pos, step.button);
+                if let Some(target) = find_text(ctx, step.drag_to) {
+                    // Released by the click that ends the step, over the sidebar.
+                    tour.input.pop();
+                    tour.input.push(vec![Event::PointerMoved(pos + (target - pos) * 0.5)]);
+                    tour.input.push(vec![Event::PointerMoved(target)]);
+                }
+            }
             None => eprintln!("tour: nothing to click for {}", step.file),
         }
         return;
