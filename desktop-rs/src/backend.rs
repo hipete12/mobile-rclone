@@ -367,6 +367,19 @@ pub fn resolve_library_candidates(explicit_path: Option<&Path>) -> Vec<PathBuf> 
     paths
 }
 
+/// Calls that last as long as a file transfer don't use Tokio's shared threads. There is a limited
+/// number of those, and many transfers would leave none for browsing or for cancelling.
+async fn on_own_thread<T: Send + 'static>(run: impl FnOnce() -> T + Send + 'static) -> BackendResult<T> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name("file-transfer".to_string())
+        .spawn(move || {
+            let _ = tx.send(run());
+        })
+        .map_err(|e| BackendError::Ffi(format!("too many files at once for this computer: {}", e)))?;
+    rx.await.map_err(|_| BackendError::Ffi("the transfer stopped unexpectedly".to_string()))
+}
+
 #[derive(Clone)]
 pub struct FfiRcloneBackend {
     bridge: Arc<NativeBridge>,
@@ -383,9 +396,14 @@ impl FfiRcloneBackend {
         let bridge = Arc::clone(&self.bridge);
         let method_owned = method.to_string();
         let payload_str = serde_json::to_string(&payload)?;
-        let raw = tokio::task::spawn_blocking(move || bridge.dispatch_raw(&method_owned, &payload_str))
-            .await
-            .map_err(|e| BackendError::Ffi(format!("blocking task join error: {}", e)))??;
+        let run = move || bridge.dispatch_raw(&method_owned, &payload_str);
+        let raw = if matches!(method, "download_local" | "upload_local") {
+            on_own_thread(run).await?
+        } else {
+            tokio::task::spawn_blocking(run)
+                .await
+                .map_err(|e| BackendError::Ffi(format!("blocking task join error: {}", e)))?
+        }?;
         let env: RpcEnvelope = serde_json::from_str(&raw)?;
         if !env.ok {
             return Err(BackendError::Remote(

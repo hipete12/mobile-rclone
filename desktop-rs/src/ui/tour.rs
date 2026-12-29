@@ -381,7 +381,13 @@ const STATE_STEPS: &[Step] = &[
         app.state.active_tab = AppTab::Settings;
         true
     }),
+    Step::new("80b_settings_many_files.png", |app| {
+        app.state.active_tab = AppTab::Settings;
+        app.state.set_parallel_files(64, 250);
+        true
+    }),
     Step::new("81_settings_chosen_places.png", |app| {
+        app.state.set_parallel_files(4, 4);
         app.state.remotes = many_remotes().into_iter().take(5).collect();
         app.state.active_tab = AppTab::Settings;
         app.state.current_remote = "gdrive-personal".into();

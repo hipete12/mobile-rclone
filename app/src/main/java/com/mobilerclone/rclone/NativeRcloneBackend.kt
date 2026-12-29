@@ -1,5 +1,7 @@
 package com.mobilerclone.rclone
 
+import com.mobilerclone.cache.MediaCacheConfig
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
@@ -32,8 +34,18 @@ class NativeRcloneBackend : RcloneBackend {
         encodeDefaults = true
     }
 
-    private suspend inline fun <reified T> call(method: String, payload: JsonObject = JsonObject(emptyMap())): T =
-        withContext(Dispatchers.IO) {
+    /**
+     * For calls that last as long as a file transfer. They get threads in addition to the shared
+     * ones of [Dispatchers.IO], so that many transfers leave some for browsing and cancelling.
+     */
+    private val transferThreads = Dispatchers.IO.limitedParallelism(MediaCacheConfig.MAX_PARALLEL_JOBS + 16)
+
+    private suspend inline fun <reified T> call(
+        method: String,
+        payload: JsonObject = JsonObject(emptyMap()),
+        dispatcher: CoroutineDispatcher = Dispatchers.IO
+    ): T =
+        withContext(dispatcher) {
             RcloneNative.ensureLoaded()
             val raw = RcloneNative.callJson(method, json.encodeToString(payload))
             val env = json.decodeFromString<RpcEnvelope>(raw)
@@ -44,8 +56,12 @@ class NativeRcloneBackend : RcloneBackend {
             json.decodeFromJsonElement(data)
         }
 
-    private suspend fun callRaw(method: String, payload: JsonObject = JsonObject(emptyMap())): JsonElement =
-        withContext(Dispatchers.IO) {
+    private suspend fun callRaw(
+        method: String,
+        payload: JsonObject = JsonObject(emptyMap()),
+        dispatcher: CoroutineDispatcher = Dispatchers.IO
+    ): JsonElement =
+        withContext(dispatcher) {
             RcloneNative.ensureLoaded()
             val raw = RcloneNative.callJson(method, json.encodeToString(payload))
             val env = json.decodeFromString<RpcEnvelope>(raw)
@@ -305,7 +321,8 @@ class NativeRcloneBackend : RcloneBackend {
                 if (trackTransfer) put("track_transfer", true)
                 if (transferId.isNotBlank()) put("transfer_id", transferId)
                 if (hiddenFromList) put("hidden_from_list", true)
-            }
+            },
+            transferThreads
         )
         return el.jsonObject["bytes"]?.jsonPrimitive?.long ?: 0L
     }
@@ -347,7 +364,8 @@ class NativeRcloneBackend : RcloneBackend {
             put("only_if_different", true)
             if (transferId.isNotBlank()) put("transfer_id", transferId)
             if (hiddenFromList) put("hidden_from_list", true)
-        }
+            },
+            transferThreads
     ).uploaded
 
     private suspend fun uploadLocalInternal(
@@ -367,7 +385,8 @@ class NativeRcloneBackend : RcloneBackend {
                 if (trackTransfer) put("track_transfer", true)
                 if (transferId.isNotBlank()) put("transfer_id", transferId)
                 if (hiddenFromList) put("hidden_from_list", true)
-            }
+            },
+            transferThreads
         )
     }
 

@@ -1192,33 +1192,138 @@ pub fn slider_row<Num: egui::emath::Numeric>(
             );
             ui.add_sized(vec2(value_w, CONTROL_H_SM), drag);
         });
-        ui.spacing_mut().slider_width = w;
-        ui.visuals_mut().selection.bg_fill = p.accent_primary_btn;
-        ui.visuals_mut().widgets.inactive.bg_fill = p.progress_track;
-        ui.visuals_mut().widgets.hovered.bg_fill = p.progress_track;
-        let v = &mut ui.visuals_mut().widgets;
-        for state in [&mut v.inactive, &mut v.hovered, &mut v.active] {
-            state.fg_stroke = Stroke::NONE;
-        }
-        ui.spacing_mut().interact_size.y = 24.0;
-        let mut response = ui.add(egui::Slider::new(value, range.clone()).show_value(false));
-        // The stock handle looks like the rail: cover it with an accent one.
-        let (lo, hi) = (range.start().to_f64(), range.end().to_f64());
-        if hi > lo {
-            let t = ((value.to_f64() - lo) / (hi - lo)).clamp(0.0, 1.0) as f32;
-            let r = response.rect.height() / 2.5;
-            let rail = response.rect.x_range().shrink(r);
-            let center = pos2(egui::lerp(rail.min..=rail.max, t), response.rect.center().y);
-            let r = if response.hovered() || response.dragged() { r } else { r - 1.0 };
-            ui.painter().circle_filled(center, r + 0.5, p.accent_primary_btn);
-            ui.painter().circle_filled(center, r - 4.5, p.on_accent);
-        }
+        let mut response = slider_rail(ui, value, range);
         if value.to_f64() != before {
             response.mark_changed();
         }
         response
     })
     .inner
+}
+
+/// The rail with its handle, over the full width.
+fn slider_rail<Num: egui::emath::Numeric>(
+    ui: &mut Ui,
+    value: &mut Num,
+    range: std::ops::RangeInclusive<Num>,
+) -> Response {
+    let p = ThemePalette::of(ui);
+    ui.spacing_mut().slider_width = ui.available_width();
+    ui.visuals_mut().selection.bg_fill = p.accent_primary_btn;
+    ui.visuals_mut().widgets.inactive.bg_fill = p.progress_track;
+    ui.visuals_mut().widgets.hovered.bg_fill = p.progress_track;
+    let v = &mut ui.visuals_mut().widgets;
+    for state in [&mut v.inactive, &mut v.hovered, &mut v.active] {
+        state.fg_stroke = Stroke::NONE;
+    }
+    ui.spacing_mut().interact_size.y = 24.0;
+    let response = ui.add(egui::Slider::new(value, range.clone()).show_value(false));
+    // The stock handle looks like the rail: cover it with an accent one.
+    let (lo, hi) = (range.start().to_f64(), range.end().to_f64());
+    if hi > lo {
+        let t = ((value.to_f64() - lo) / (hi - lo)).clamp(0.0, 1.0) as f32;
+        let r = response.rect.height() / 2.5;
+        let rail = response.rect.x_range().shrink(r);
+        let center = pos2(egui::lerp(rail.min..=rail.max, t), response.rect.center().y);
+        let r = if response.hovered() || response.dragged() { r } else { r - 1.0 };
+        ui.painter().circle_filled(center, r + 0.5, p.accent_primary_btn);
+        ui.painter().circle_filled(center, r - 4.5, p.on_accent);
+    }
+    response
+}
+
+/// Slider for a count, with a box that also takes numbers beyond the end of the slider, up to
+/// `max`. `value` only changes once the handle is let go or a valid number is entered. `many` is
+/// the warning for numbers beyond the slider.
+pub fn number_row(
+    ui: &mut Ui,
+    label: &str,
+    value: &mut usize,
+    slider: std::ops::RangeInclusive<usize>,
+    max: usize,
+    many: &str,
+) {
+    let p = ThemePalette::of(ui);
+    let id = ui.id().with(label);
+    let (typed_id, dragged_id) = (id.with("typed"), id.with("dragged"));
+    let (min, slider_max) = (*slider.start(), *slider.end());
+    let parse = |text: &str| text.trim().parse::<usize>().ok().filter(|n| (min..=max).contains(n));
+    let w = ui.available_width();
+    ui.vertical(|ui| {
+        ui.set_width(w);
+        ui.spacing_mut().item_spacing.y = 2.0;
+        let dragged: Option<usize> = ui.data(|d| d.get_temp(dragged_id));
+        let typed: Option<String> = ui.data(|d| d.get_temp(typed_id));
+        let mut text = typed.unwrap_or_else(|| dragged.unwrap_or(*value).to_string());
+        let mut shown = parse(&text);
+
+        let box_w = 64.0;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().interact_size.y = CONTROL_H_SM;
+            let label_size = vec2((w - box_w - SPACE_SM).max(40.0), CONTROL_H_SM);
+            ui.allocate_ui_with_layout(label_size, Layout::left_to_right(Align::Center), |ui| {
+                ui.set_width(label_size.x);
+                elided_label(ui, label, regular(FONT_BODY), p.text_primary);
+            });
+            if shown.is_none() {
+                ui.visuals_mut().selection.stroke.color = Tone::Danger.color(&p);
+            }
+            let edit = egui::TextEdit::singleline(&mut text)
+                .id(id.with("box"))
+                .font(regular(FONT_BODY))
+                .horizontal_align(Align::Center)
+                .vertical_align(Align::Center)
+                .margin(Margin::symmetric(6, 2))
+                .min_size(vec2(0.0, CONTROL_H_SM))
+                .desired_width(box_w - 12.0)
+                .show(ui);
+            let response = edit.response;
+            if response.gained_focus() {
+                // Typing replaces the number.
+                let mut state = edit.state;
+                let all = egui::text::CCursorRange::two(
+                    egui::text::CCursor::new(0),
+                    egui::text::CCursor::new(text.chars().count()),
+                );
+                state.cursor.set_char_range(Some(all));
+                state.store(ui.ctx(), response.id);
+            }
+            shown = parse(&text);
+            if response.has_focus() {
+                ui.data_mut(|d| d.insert_temp(typed_id, text.clone()));
+            } else if response.lost_focus() {
+                ui.data_mut(|d| d.remove::<String>(typed_id));
+                let cancelled = ui.input(|i| i.key_pressed(egui::Key::Escape));
+                if let Some(n) = shown.filter(|_| !cancelled) {
+                    *value = n;
+                }
+                shown = Some(*value);
+            }
+        });
+
+        let mut position = dragged.or(shown).unwrap_or(*value).clamp(min, slider_max);
+        let before = position;
+        let rail = slider_rail(ui, &mut position, slider);
+        if position != before {
+            ui.data_mut(|d| d.insert_temp(dragged_id, position));
+            shown = Some(position);
+        }
+        if !rail.is_pointer_button_down_on() {
+            if let Some(n) = ui.data_mut(|d| d.remove_temp::<usize>(dragged_id)) {
+                *value = n;
+            }
+        }
+
+        match shown {
+            None => {
+                note(ui, Tone::Danger, &format!("Enter a whole number from {min} to {max}."));
+            }
+            Some(n) if n > slider_max => {
+                note(ui, Tone::Warn, many);
+            }
+            Some(_) => {}
+        }
+    });
 }
 
 // ---------------------------------------------------------------------------------------------

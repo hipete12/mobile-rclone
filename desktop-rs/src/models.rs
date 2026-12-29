@@ -628,7 +628,9 @@ impl MediaCacheConfig {
     pub const DEFAULT_VIDEO_MAX_WIDTH: u32 = 720;
     pub const DEFAULT_MAX_VIDEO_SOURCE_MB: u32 = 100;
     pub const DEFAULT_PARALLEL_JOBS: usize = 3;
-    pub const MAX_PARALLEL_JOBS: usize = 8;
+    /// Where the slider ends. More can be typed, up to the maximum.
+    pub const SLIDER_PARALLEL_JOBS: usize = 32;
+    pub const MAX_PARALLEL_JOBS: usize = 256;
 
     pub fn normalized(&self) -> Self {
         Self {
@@ -1069,8 +1071,10 @@ impl ImageViewerState {
     }
 }
 
-/// Limits for the number of files transferred at once.
-pub const MAX_PARALLEL_FILES: usize = 16;
+/// Limits for the number of files transferred at once. The slider ends earlier than the maximum,
+/// which is the one of the engine and can be typed.
+pub const SLIDER_PARALLEL_FILES: usize = 64;
+pub const MAX_PARALLEL_FILES: usize = 1000;
 pub const DEFAULT_PARALLEL_FILES: usize = 4;
 
 fn default_parallel_files() -> usize {

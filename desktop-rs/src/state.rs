@@ -2031,6 +2031,7 @@ impl DesktopAppState {
 
         loop {
             // The limit is read every time, so a new setting applies to running batches too.
+            let started = next;
             while !stopping()
                 && next < batch.items.len()
                 && in_flight.len() < limit.load(Ordering::Relaxed).max(1)
@@ -2043,8 +2044,6 @@ impl DesktopAppState {
                 batch.items[idx].status = TransferBatchItemStatus::Running;
                 batch.items[idx].error.clear();
                 in_flight.insert(idx, (0, batch.items[idx].size_bytes, 0.0));
-                Self::show_active_files(&mut batch, &in_flight, pres_verb);
-                Self::emit_from(&tx, &notify, AppMessage::BatchUpdated(batch.clone()));
 
                 let item = batch.items[idx].clone();
                 let backend = Arc::clone(&backend);
@@ -2094,6 +2093,10 @@ impl DesktopAppState {
             }
             if running.is_empty() {
                 break;
+            }
+            if next > started {
+                Self::show_active_files(&mut batch, &in_flight, pres_verb);
+                Self::emit_from(&tx, &notify, AppMessage::BatchUpdated(batch.clone()));
             }
 
             tokio::select! {

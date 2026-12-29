@@ -116,7 +116,9 @@ data class MediaCacheConfig(
         const val DEFAULT_VIDEO_MAX_WIDTH = 720
         const val DEFAULT_MAX_VIDEO_SOURCE_MB = 100
         const val DEFAULT_PARALLEL_JOBS = 3
-        const val MAX_PARALLEL_JOBS = 8
+        /** Where the slider ends. More can be typed, up to the maximum. */
+        const val SLIDER_PARALLEL_JOBS = 32
+        const val MAX_PARALLEL_JOBS = 256
 
         /**
          * Produces a collision-free, filesystem-safe filename prefix preserving the full

@@ -6,7 +6,7 @@ import (
 )
 
 // MaxParallelFiles is the largest accepted number of files transferred at once per direction.
-const MaxParallelFiles = 64
+const MaxParallelFiles = 1000
 
 // fileLimiter caps how many files move at once in one direction, across all jobs. Waiting jobs
 // start in the order they arrived. A limit of 0 means no cap.
