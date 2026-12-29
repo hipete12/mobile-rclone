@@ -588,7 +588,7 @@ private fun ZoomableImagePage(
                 icon = Icons.Outlined.BrokenImage,
                 title = "Cannot show this picture",
                 message = entry.name,
-                modifier = Modifier.padding(top = 64.dp, bottom = 96.dp),
+                modifier = Modifier.padding(top = 40.dp, bottom = 88.dp),
                 actionLabel = "Open with…",
                 actionIcon = Icons.AutoMirrored.Outlined.OpenInNew,
                 onAction = onOpenWith
