@@ -338,8 +338,8 @@ impl SortOrder {
 
     pub fn label(&self) -> &'static str {
         match self {
-            SortOrder::NameAsc => "Name (A → Z)",
-            SortOrder::NameDesc => "Name (Z → A)",
+            SortOrder::NameAsc => "Name (A to Z)",
+            SortOrder::NameDesc => "Name (Z to A)",
             SortOrder::SizeDesc => "Largest first",
             SortOrder::ModifiedDesc => "Newest first",
         }

@@ -1,14 +1,23 @@
 pub mod dialogs;
 pub mod editor;
 pub mod explorer;
+pub mod icons;
 pub mod image_viewer;
 pub mod progress_detail;
 pub mod remotes;
+mod tour;
+mod tour_gallery;
 pub mod transfers;
+pub mod widgets;
 
-use crate::models::{AppTab, ExplorerViewMode, GridViewConfig, ThemeMode};
+pub use tour::ScreenshotTourConfig;
+
+use crate::models::{AppTab, ExplorerViewMode, ThemeMode};
 use crate::state::DesktopAppState;
-use crate::theme::ThemePalette;
+use crate::theme::{
+    regular, semibold, RichTextWeight, ThemePalette, FONT_BADGE, FONT_DIALOG_TITLE, FONT_ICON,
+    FONT_SMALL, GUTTER, SIDEBAR_W, SPACE_LG, SPACE_SM,
+};
 use crate::ui::dialogs::ExplorerDialogState;
 use crate::ui::editor::render_text_editor;
 use crate::ui::explorer::render_explorer_screen;
@@ -16,56 +25,15 @@ use crate::ui::image_viewer::render_image_viewer;
 use crate::ui::progress_detail::render_progress_detail_modal;
 use crate::ui::remotes::{render_remotes_screen, RemotesDialogState};
 use crate::ui::transfers::render_transfers_screen;
-use egui::{Color32, ColorImage, RichText, TextureHandle, TextureOptions, Vec2};
+use crate::ui::widgets::Tone;
+use egui::{
+    pos2, ColorImage, Rect, RichText, Sense, TextureHandle, TextureOptions, Vec2,
+};
 use std::collections::HashMap;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-#[derive(Debug, Clone)]
-pub struct ScreenshotTourConfig {
-    pub output_dir: PathBuf,
-    pub target_folder: String,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TourPhase {
-    WaitInit,
-    StepList,
-    StepGridOptions,
-    StepMasonryGrid,
-    StepFullscreenGrid,
-    StepMediaCacheDialog,
-    StepRemotes,
-    StepAddRemote,
-    StepCryptWizard,
-    StepEditor,
-    StepTransfers,
-    StepImageViewer,
-    StepLightMode,
-    Done,
-}
-
-struct TourRunner {
-    cfg: ScreenshotTourConfig,
-    phase: TourPhase,
-    frames_in_phase: u32,
-    screenshot_requested: bool,
-    pending_filename: Option<&'static str>,
-}
-
-impl TourRunner {
-    fn new(cfg: ScreenshotTourConfig) -> Self {
-        let _ = std::fs::create_dir_all(&cfg.output_dir);
-        Self {
-            cfg,
-            phase: TourPhase::WaitInit,
-            frames_in_phase: 0,
-            screenshot_requested: false,
-            pending_filename: None,
-        }
-    }
-}
+const SIDEBAR_MARGIN: f32 = 12.0;
 
 pub struct DesktopApp {
     pub state: DesktopAppState,
@@ -77,7 +45,7 @@ pub struct DesktopApp {
     applied_theme_mode: Option<ThemeMode>,
     last_fullscreen_sent: bool,
     last_transfer_poll: Instant,
-    tour: Option<TourRunner>,
+    tour: Option<tour::TourRunner>,
 }
 
 impl DesktopApp {
@@ -87,6 +55,9 @@ impl DesktopApp {
         tour_cfg: Option<ScreenshotTourConfig>,
     ) -> Self {
         let initial_theme = state.theme_mode;
+        // Must run before the first frame: without the OS fallback fonts every CJK file name
+        // (and any symbol missing from egui's Latin fonts) renders as an empty `□` box.
+        crate::fonts::install_multilingual_fonts(&cc.egui_ctx);
         crate::theme::apply_theme(&cc.egui_ctx, initial_theme);
         let brand_icon = image::load_from_memory(include_bytes!("../../assets/icon.png"))
             .ok()
@@ -114,7 +85,7 @@ impl DesktopApp {
             applied_theme_mode: Some(initial_theme),
             last_fullscreen_sent: false,
             last_transfer_poll: Instant::now(),
-            tour: tour_cfg.map(TourRunner::new),
+            tour: tour_cfg.map(tour::TourRunner::new),
         }
     }
 
@@ -228,245 +199,214 @@ impl DesktopApp {
         }
     }
 
-    fn advance_screenshot_tour(&mut self, ctx: &egui::Context) {
-        // First check if a screenshot event arrived this frame.
-        let mut captured_img: Option<Arc<ColorImage>> = None;
-        ctx.input(|i| {
-            for ev in &i.events {
-                if let egui::Event::Screenshot { image, .. } = ev {
-                    captured_img = Some(Arc::clone(image));
-                }
-            }
-        });
-
-        let Some(tour) = &mut self.tour else {
-            return;
-        };
-
-        if let Some(img) = captured_img {
-            if let Some(fname) = tour.pending_filename.take() {
-                let out_path = tour.cfg.output_dir.join(fname);
-                let raw: Vec<u8> = img.pixels.iter().flat_map(|p| p.to_array()).collect();
-                if let Some(rgba) =
-                    image::RgbaImage::from_raw(img.size[0] as u32, img.size[1] as u32, raw)
-                {
-                    let _ = rgba.save(&out_path);
-                }
-                tour.screenshot_requested = false;
-                tour.frames_in_phase = 0;
-                tour.phase = next_tour_phase(tour.phase);
-                if tour.phase == TourPhase::Done {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                    return;
-                }
-            }
-        }
-
-        tour.frames_in_phase += 1;
-        ctx.request_repaint_after(Duration::from_millis(60));
-
-        if tour.screenshot_requested {
-            return;
-        }
-
-        match tour.phase {
-            TourPhase::WaitInit => {
-                if !self.state.is_initializing && !self.state.is_loading_files && tour.frames_in_phase >= 6 {
-                    if !tour.cfg.target_folder.is_empty() && self.state.current_path != tour.cfg.target_folder {
-                        self.state.navigate_to(&tour.cfg.target_folder);
-                        tour.frames_in_phase = 0;
-                        return;
+    fn render_loading(&self, ctx: &egui::Context, palette: &ThemePalette) {
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(palette.bg_base))
+            .show(ctx, |ui| {
+                ui.add_space((ui.available_height() * 0.5 - 90.0).max(0.0));
+                ui.vertical_centered(|ui| {
+                    if let Some(icon) = &self.brand_icon {
+                        ui.add(egui::Image::new(icon).fit_to_exact_size(Vec2::splat(64.0)));
+                        ui.add_space(SPACE_LG);
                     }
-                    tour.phase = TourPhase::StepList;
-                    tour.frames_in_phase = 0;
-                }
-            }
-            TourPhase::StepList => {
-                if tour.frames_in_phase == 1 {
-                    self.state.active_tab = AppTab::Explorer;
-                    self.state.exit_grid_view();
-                    self.explorer_dialogs.show_grid_config = false;
-                    self.explorer_dialogs.show_media_cache = false;
-                }
-                if tour.frames_in_phase >= 8 {
-                    tour.pending_filename = Some("01_explorer_list.png");
-                    tour.screenshot_requested = true;
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));
-                }
-            }
-            TourPhase::StepGridOptions => {
-                if tour.frames_in_phase == 1 {
-                    self.explorer_dialogs
-                        .open_grid_config(&GridViewConfig { columns: 3, spacing_px: 10, show_labels: true }, false, true);
-                }
-                if tour.frames_in_phase >= 6 {
-                    tour.pending_filename = Some("02_grid_options_dialog.png");
-                    tour.screenshot_requested = true;
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));
-                }
-            }
-            TourPhase::StepMasonryGrid => {
-                if tour.frames_in_phase == 1 {
-                    self.explorer_dialogs.show_grid_config = false;
-                    self.state.enter_grid_view(
-                        GridViewConfig {
-                            columns: 3,
-                            spacing_px: 10,
-                            show_labels: true,
-                        },
-                        false,
+                    ui.label(
+                        RichText::new("Unlocking your vault…")
+                            .semibold()
+                            .size(FONT_DIALOG_TITLE),
                     );
+                    ui.add_space(SPACE_SM);
+                    ui.add(egui::Spinner::new().size(22.0).color(palette.accent_primary));
+                });
+            });
+    }
+
+    fn render_sidebar(&mut self, ctx: &egui::Context, palette: &ThemePalette) {
+        egui::SidePanel::left("desktop_nav_rail")
+            .resizable(false)
+            .exact_width(SIDEBAR_W)
+            // The surface tone separates it in dark mode; white on near-white needs the hairline.
+            .show_separator_line(!palette.is_dark)
+            .frame(
+                egui::Frame::new()
+                    .fill(palette.bg_surface)
+                    .inner_margin(egui::Margin::symmetric(SIDEBAR_MARGIN as i8, 0)),
+            )
+            .show(ctx, |ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+
+                // Vault status and appearance, pinned to the bottom
+                egui::TopBottomPanel::bottom("nav_footer")
+                    .show_separator_line(false)
+                    .frame(egui::Frame::new().inner_margin(egui::Margin {
+                        left: 0,
+                        right: 0,
+                        top: 8,
+                        bottom: 12,
+                    }))
+                    .show_inside(ui, |ui| self.render_sidebar_footer(ui, palette));
+
+                // Brand, on the same line as the page title
+                let (brand, _) =
+                    ui.allocate_exact_size(Vec2::new(ui.available_width(), 68.0), Sense::hover());
+                let cy = brand.top() + 38.0;
+                if let Some(icon) = &self.brand_icon {
+                    let rect = Rect::from_center_size(
+                        pos2(brand.left() + 20.0, cy),
+                        Vec2::splat(28.0),
+                    );
+                    egui::Image::new(icon).paint_at(ui, rect);
                 }
-                // Wait until thumbnails finish decoding so the masonry grid shows real uncropped images!
-                if tour.frames_in_phase >= 20 && self.state.in_flight_thumbs.is_empty() {
-                    tour.pending_filename = Some("03_masonry_grid.png");
-                    tour.screenshot_requested = true;
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));
-                }
-            }
-            TourPhase::StepFullscreenGrid => {
-                if tour.frames_in_phase == 1 {
-                    self.state.set_grid_full_screen(true);
-                }
-                if tour.frames_in_phase >= 10 {
-                    tour.pending_filename = Some("04_fullscreen_grid.png");
-                    tour.screenshot_requested = true;
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));
-                }
-            }
-            TourPhase::StepMediaCacheDialog => {
-                if tour.frames_in_phase == 1 {
-                    self.state.set_grid_full_screen(false);
-                    self.explorer_dialogs
-                        .open_media_cache(&self.state.media_cache_config);
-                }
-                if tour.frames_in_phase >= 8 {
-                    tour.pending_filename = Some("05_media_cache_dialog.png");
-                    tour.screenshot_requested = true;
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));
-                }
-            }
-            TourPhase::StepRemotes => {
-                if tour.frames_in_phase == 1 {
-                    self.explorer_dialogs.show_media_cache = false;
-                    self.state.select_tab(AppTab::Remotes);
-                }
-                if tour.frames_in_phase >= 8 {
-                    tour.pending_filename = Some("06_remotes_vault.png");
-                    tour.screenshot_requested = true;
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));
-                }
-            }
-            TourPhase::StepAddRemote => {
-                if tour.frames_in_phase == 1 {
-                    self.remotes_dialogs.open_add_remote(&mut self.state);
-                }
-                if tour.frames_in_phase >= 14 && self.state.active_schema.is_some() {
-                    tour.pending_filename = Some("07_add_remote_schema.png");
-                    tour.screenshot_requested = true;
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));
-                }
-            }
-            TourPhase::StepCryptWizard => {
-                if tour.frames_in_phase == 1 {
-                    self.remotes_dialogs.show_add_edit = false;
-                    self.remotes_dialogs.open_crypt_wizard(&mut self.state);
-                    self.state.generate_crypt_secret(256, false);
-                }
-                if tour.frames_in_phase >= 10 {
-                    tour.pending_filename = Some("08_crypt_wizard.png");
-                    tour.screenshot_requested = true;
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));
-                }
-            }
-            TourPhase::StepEditor => {
-                if tour.frames_in_phase == 1 {
-                    self.remotes_dialogs.show_crypt_wizard = false;
-                    self.state.select_tab(AppTab::Explorer);
-                    self.state.create_new_text_file("field_notes.md");
-                    if let Some(doc) = &mut self.state.editor_doc {
-                        doc.content = "# mobile-rclone Desktop\n\n- Embedded Go rclone engine over FFI\n- Post-Quantum ML-KEM-1024 + X25519 encrypted vault\n- Uncropped Masonry Grid Viewer & Fullscreen Mode\n- Per-folder .img image & video compression cache\n- Multilingual Unicode: 中文测试 · 繁體中文 · 日本語「写真・動画」 · 한국어 · Привет · Ελληνικά\n".to_string();
-                    }
-                }
-                if tour.frames_in_phase >= 8 {
-                    tour.pending_filename = Some("09_text_editor.png");
-                    tour.screenshot_requested = true;
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));
-                }
-            }
-            TourPhase::StepTransfers => {
-                if tour.frames_in_phase == 1 {
-                    self.state.close_editor();
-                    self.state.select_tab(AppTab::Transfers);
-                }
-                if tour.frames_in_phase >= 8 {
-                    tour.pending_filename = Some("10_transfers.png");
-                    tour.screenshot_requested = true;
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));
-                }
-            }
-            TourPhase::StepImageViewer => {
-                if tour.frames_in_phase == 1 {
-                    self.state.select_tab(AppTab::Explorer);
-                    let first_img = self
+                widgets::paint_text(
+                    ui,
+                    Rect::from_min_max(
+                        pos2(brand.left() + 44.0, cy - 12.0),
+                        pos2(brand.right(), cy + 12.0),
+                    ),
+                    "mobile-rclone",
+                    semibold(15.0),
+                    palette.text_primary,
+                    egui::Align::Min,
+                );
+
+                let running = self
+                    .state
+                    .transfers
+                    .iter()
+                    .filter(|t| t.status == "running")
+                    .count()
+                    + self
                         .state
-                        .visible_entries()
-                        .into_iter()
-                        .find(|e| !e.is_dir && crate::helpers::is_image_entry(e));
-                    if let Some(img_entry) = first_img {
-                        self.state.open_image_viewer(img_entry, false);
-                    } else {
-                        tour.phase = TourPhase::StepLightMode;
-                        tour.frames_in_phase = 0;
-                        return;
+                        .batches
+                        .iter()
+                        .filter(|b| b.status.is_active())
+                        .count();
+                let tabs = [
+                    (AppTab::Explorer, icons::FOLDER, "Files", None),
+                    (
+                        AppTab::Remotes,
+                        icons::CLOUD,
+                        "Remotes",
+                        Some(self.state.remotes.len()),
+                    ),
+                    (
+                        AppTab::Transfers,
+                        icons::TRANSFER,
+                        "Transfers",
+                        (running > 0).then_some(running),
+                    ),
+                ];
+                for (tab, icon, label, count) in tabs {
+                    let active = self.state.active_tab == tab;
+                    if widgets::nav_item(ui, icon, label, count, active, 36.0).clicked() {
+                        self.state.select_tab(tab);
                     }
                 }
-                if tour.frames_in_phase >= 14
-                    && self.state.in_flight_viewer_images.is_empty()
-                {
-                    tour.pending_filename = Some("11_image_viewer.png");
-                    tour.screenshot_requested = true;
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));
-                }
-            }
-            TourPhase::StepLightMode => {
-                if tour.frames_in_phase == 1 {
-                    self.state.close_image_viewer();
-                    self.state.select_tab(AppTab::Explorer);
-                    self.state.set_theme_mode(ThemeMode::Light);
-                }
-                if tour.frames_in_phase >= 8 {
-                    tour.pending_filename = Some("12_light_mode.png");
-                    tour.screenshot_requested = true;
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));
-                }
-            }
-            TourPhase::Done => {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-            }
+
+                ui.add_space(SPACE_LG);
+                ui.horizontal(|ui| {
+                    ui.add_space(10.0);
+                    ui.label(
+                        RichText::new("Storage")
+                            .medium()
+                            .size(FONT_BADGE)
+                            .color(palette.text_muted),
+                    );
+                });
+
+                let remotes_snap = self.state.remotes.clone();
+                // The scroll bar runs in the sidebar's right margin, next to the rows, not over them.
+                // A detached child, so that the extra width doesn't widen the panel itself.
+                let row_w = ui.available_width();
+                let mut list_rect = ui.available_rect_before_wrap();
+                list_rect.max.x += SIDEBAR_MARGIN - 2.0;
+                let mut list_ui = ui.new_child(egui::UiBuilder::new().max_rect(list_rect));
+                egui::ScrollArea::vertical()
+                    .id_salt("nav_remotes")
+                    .auto_shrink([false, false])
+                    .show(&mut list_ui, |ui| {
+                        ui.set_max_width(row_w);
+                        for r in &remotes_snap {
+                            let active = self.state.active_tab == AppTab::Explorer
+                                && self.state.current_remote == r.name;
+                            let icon = icons::icon_for_remote(r);
+                            if widgets::nav_item(ui, icon, &r.name, None, active, 32.0).clicked() {
+                                self.state.open_remote(&r.name, "");
+                            }
+                        }
+                    });
+            });
+    }
+
+    fn render_sidebar_footer(&mut self, ui: &mut egui::Ui, palette: &ThemePalette) {
+        ui.spacing_mut().item_spacing.y = 2.0;
+        let (rect, response) =
+            ui.allocate_exact_size(Vec2::new(ui.available_width(), 32.0), Sense::hover());
+        let cy = rect.center().y;
+        widgets::paint_icon(
+            ui,
+            pos2(rect.left() + 18.0, cy),
+            icons::SHIELD,
+            FONT_ICON,
+            palette.accent_teal,
+        );
+        widgets::paint_text(
+            ui,
+            Rect::from_min_max(pos2(rect.left() + 36.0, rect.top()), rect.right_bottom()),
+            "Encrypted vault is on",
+            regular(FONT_SMALL),
+            palette.accent_teal,
+            egui::Align::Min,
+        );
+        response.on_hover_text(
+            "Remote settings and passwords are kept in a post-quantum encrypted vault on this device",
+        );
+
+        let (icon, label) = match self.state.theme_mode {
+            ThemeMode::Dark => (icons::THEME_LIGHT, "Light mode"),
+            ThemeMode::Light => (icons::THEME_DARK, "Dark mode"),
+        };
+        if widgets::nav_item(ui, icon, label, None, false, 32.0)
+            .on_hover_text("Switch between dark and light appearance")
+            .clicked()
+        {
+            self.state.toggle_theme_mode();
         }
     }
-}
 
-fn next_tour_phase(p: TourPhase) -> TourPhase {
-    match p {
-        TourPhase::WaitInit => TourPhase::StepList,
-        TourPhase::StepList => TourPhase::StepGridOptions,
-        TourPhase::StepGridOptions => TourPhase::StepMasonryGrid,
-        TourPhase::StepMasonryGrid => TourPhase::StepFullscreenGrid,
-        TourPhase::StepFullscreenGrid => TourPhase::StepMediaCacheDialog,
-        TourPhase::StepMediaCacheDialog => TourPhase::StepRemotes,
-        TourPhase::StepRemotes => TourPhase::StepAddRemote,
-        TourPhase::StepAddRemote => TourPhase::StepCryptWizard,
-        TourPhase::StepCryptWizard => TourPhase::StepEditor,
-        TourPhase::StepEditor => TourPhase::StepTransfers,
-        TourPhase::StepTransfers => TourPhase::StepImageViewer,
-        TourPhase::StepImageViewer => TourPhase::StepLightMode,
-        TourPhase::StepLightMode | TourPhase::Done => TourPhase::Done,
+    fn render_toast(&mut self, ctx: &egui::Context, palette: &ThemePalette) {
+        let (tone, text) = match (&self.state.error_message, &self.state.status_message) {
+            (Some(err), _) => (Tone::Danger, err.clone()),
+            (None, Some(msg)) => (Tone::Info, msg.clone()),
+            (None, None) => return,
+        };
+        egui::TopBottomPanel::bottom("toast_bar")
+            .show_separator_line(false)
+            .frame(egui::Frame::new().fill(palette.bg_base).inner_margin(egui::Margin {
+                left: GUTTER as i8,
+                right: GUTTER as i8,
+                top: 8,
+                bottom: 12,
+            }))
+            .show(ctx, |ui| {
+                let dismissed = widgets::banner(ui, "toast", tone, tone.icon(), &text, None, |ui| {
+                    widgets::icon_button_small(ui, icons::CLOSE, "Dismiss").clicked()
+                })
+                .inner;
+                if dismissed {
+                    self.state.status_message = None;
+                    self.state.error_message = None;
+                }
+            });
     }
 }
 
 impl eframe::App for DesktopApp {
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        if let Some(tour) = &mut self.tour {
+            raw_input.events.extend(tour.next_input());
+        }
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if self.applied_theme_mode != Some(self.state.theme_mode) {
             crate::theme::apply_theme(ctx, self.state.theme_mode);
@@ -505,32 +445,20 @@ impl eframe::App for DesktopApp {
         }
 
         if self.state.is_initializing {
-            egui::CentralPanel::default().show(ctx, |ui| {
-                ui.centered_and_justified(|ui| {
-                    ui.vertical_centered(|ui| {
-                        ui.spinner();
-                        ui.add_space(10.0);
-                        ui.label(
-                            RichText::new("Unlocking Post-Quantum rclone Vault…")
-                                .size(15.0)
-                                .strong(),
-                        );
-                    });
-                });
-            });
-            self.advance_screenshot_tour(ctx);
+            self.render_loading(ctx, &palette);
+            tour::advance(self, ctx);
             return;
         }
 
         if self.state.image_viewer.is_some() {
             render_image_viewer(ctx, &mut self.state, &self.textures, &self.viewer_textures);
-            self.advance_screenshot_tour(ctx);
+            tour::advance(self, ctx);
             return;
         }
 
         if self.state.editor_doc.is_some() {
             render_text_editor(ctx, &mut self.state);
-            self.advance_screenshot_tour(ctx);
+            tour::advance(self, ctx);
             return;
         }
 
@@ -538,178 +466,14 @@ impl eframe::App for DesktopApp {
             && self.state.view_mode == ExplorerViewMode::Grid
             && self.state.is_grid_full_screen;
 
-        // Compact Left Navigation Rail (hidden in Fullscreen Grid Mode)
+        // Left navigation (hidden in fullscreen grid mode)
         if !is_immersive {
-            egui::SidePanel::left("desktop_nav_rail")
-                .resizable(false)
-                .exact_width(176.0)
-                .frame(
-                    egui::Frame::new()
-                        .fill(palette.bg_surface)
-                        .inner_margin(egui::Margin::symmetric(10, 10)),
-                )
-                .show(ctx, |ui| {
-                    ui.horizontal(|ui| {
-                        if let Some(icon) = &self.brand_icon {
-                            ui.add(egui::Image::new(icon).fit_to_exact_size(Vec2::splat(24.0)));
-                        }
-                        ui.label(
-                            RichText::new("mobile-rclone")
-                                .strong()
-                                .size(crate::theme::FONT_HEADER),
-                        );
-                    });
-                    ui.label(
-                        RichText::new("Desktop • PQ Vault")
-                            .size(crate::theme::FONT_HEADER_SUB)
-                            .color(palette.accent_teal),
-                    );
-                    ui.add_space(10.0);
-
-                    let running_tx = self
-                        .state
-                        .transfers
-                        .iter()
-                        .filter(|t| t.status == "running")
-                        .count()
-                        + self
-                            .state
-                            .batches
-                            .iter()
-                            .filter(|b| b.status.is_active())
-                            .count();
-
-                    let nav_btn = |ui: &mut egui::Ui, active: bool, label: String| {
-                        let fill = if active {
-                            palette.accent_primary_btn
-                        } else {
-                            Color32::TRANSPARENT
-                        };
-                        let text = if active {
-                            RichText::new(label)
-                                .size(crate::theme::FONT_ROW_TITLE - 0.5)
-                                .strong()
-                                .color(Color32::WHITE)
-                        } else {
-                            RichText::new(label).size(crate::theme::FONT_ROW_TITLE - 0.5)
-                        };
-                        ui.add_sized(
-                            Vec2::new(ui.available_width(), 30.0),
-                            egui::Button::new(text).fill(fill),
-                        )
-                    };
-
-                    if nav_btn(
-                        ui,
-                        self.state.active_tab == AppTab::Explorer,
-                        "📁  Files".to_string(),
-                    )
-                    .clicked()
-                    {
-                        self.state.select_tab(AppTab::Explorer);
-                    }
-                    if nav_btn(
-                        ui,
-                        self.state.active_tab == AppTab::Remotes,
-                        format!("☁  Remotes ({})", self.state.remotes.len()),
-                    )
-                    .clicked()
-                    {
-                        self.state.select_tab(AppTab::Remotes);
-                    }
-                    let tx_label = if running_tx > 0 {
-                        format!("»  Transfers ({})", running_tx)
-                    } else {
-                        "»  Transfers".to_string()
-                    };
-                    if nav_btn(ui, self.state.active_tab == AppTab::Transfers, tx_label).clicked() {
-                        self.state.select_tab(AppTab::Transfers);
-                    }
-
-                    ui.add_space(12.0);
-                    ui.separator();
-                    ui.label(RichText::new("REMOTES").small().color(palette.text_muted));
-                    ui.add_space(4.0);
-
-                    let remotes_snap = self.state.remotes.clone();
-                    egui::ScrollArea::vertical()
-                        .max_height((ui.available_height() - 44.0).max(80.0))
-                        .show(ui, |ui| {
-                            for r in &remotes_snap {
-                                let active = self.state.active_tab == AppTab::Explorer
-                                    && self.state.current_remote == r.name;
-                                let icon = if r.is_default_local {
-                                    "💻"
-                                } else if r.is_crypt {
-                                    "🔒"
-                                } else {
-                                    "☁"
-                                };
-                                if ui
-                                    .selectable_label(active, format!("{} {}", icon, r.name))
-                                    .clicked()
-                                {
-                                    self.state.open_remote(&r.name, "");
-                                }
-                            }
-                        });
-
-                    ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
-                        let theme_label = match self.state.theme_mode {
-                            ThemeMode::Dark => "☀ Light Mode",
-                            ThemeMode::Light => "🌙 Dark Mode",
-                        };
-                        if ui
-                            .add_sized(
-                                Vec2::new(ui.available_width(), 28.0),
-                                egui::Button::new(RichText::new(theme_label).small()),
-                            )
-                            .on_hover_text("Switch between Dark and Light appearance")
-                            .clicked()
-                        {
-                            self.state.toggle_theme_mode();
-                        }
-                    });
-                });
+            self.render_sidebar(ctx, &palette);
         }
 
-        // Bottom toast / status bar (only when there is a status/error message and not fullscreen)
-        if !is_immersive
-            && (self.state.error_message.is_some() || self.state.status_message.is_some())
-        {
-            egui::TopBottomPanel::bottom("toast_bar")
-                .frame(
-                    egui::Frame::new()
-                        .fill(if self.state.error_message.is_some() {
-                            palette.danger_banner_bg
-                        } else {
-                            palette.teal_banner_bg
-                        })
-                        .inner_margin(egui::Margin::symmetric(12, 6)),
-                )
-                .show(ctx, |ui| {
-                    ui.horizontal(|ui| {
-                        if let Some(err) = &self.state.error_message {
-                            ui.label(
-                                RichText::new(format!("⚠ {}", err))
-                                    .small()
-                                    .color(palette.accent_danger),
-                            );
-                        } else if let Some(msg) = &self.state.status_message {
-                            ui.label(
-                                RichText::new(msg)
-                                    .small()
-                                    .color(palette.accent_teal),
-                            );
-                        }
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.small_button("Dismiss").clicked() {
-                                self.state.status_message = None;
-                                self.state.error_message = None;
-                            }
-                        });
-                    });
-                });
+        // Status / error message at the bottom of the content area
+        if !is_immersive {
+            self.render_toast(ctx, &palette);
         }
 
         // Central view
@@ -733,7 +497,7 @@ impl eframe::App for DesktopApp {
             });
 
         render_progress_detail_modal(ctx, &mut self.state);
-        self.advance_screenshot_tour(ctx);
+        tour::advance(self, ctx);
     }
 }
 

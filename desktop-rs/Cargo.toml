@@ -1,6 +1,6 @@
 [package]
 name = "mobile-rclone-desktop"
-version = "0.2.6"
+version = "0.2.7"
 edition = "2021"
 description = "Cross-platform Rust desktop client for mobile-rclone with Post-Quantum vault encryption, uncropped masonry Grid Viewer, and per-folder .img media caching"
 license = "MIT"
@@ -17,6 +17,7 @@ path = "src/main.rs"
 eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
 egui = "0.31"
 ab_glyph = "0.2"
+egui-phosphor = "0.9"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }

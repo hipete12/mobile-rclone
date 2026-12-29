@@ -1,21 +1,36 @@
 use crate::helpers::{
-    assign_masonry_columns, breadcrumbs, format_bytes, is_audio_entry, is_image_entry,
-    is_text_entry, is_video_entry, join_path, media_cache_dir_path, parent_path,
+    assign_masonry_columns, breadcrumbs, file_extension_lower, format_bytes, format_speed,
+    is_image_entry, is_video_entry, join_path, media_cache_dir_path, parent_path,
 };
-use crate::models::{ClipboardMode, ExplorerViewMode, FileEntry, OpenStrategy, SortOrder};
+use crate::models::{
+    ClipboardMode, ExplorerViewMode, FileEntry, OpenStrategy, ProgressDetailTarget, SortOrder,
+    TransferBatchDirection, TransferBatchStatus,
+};
 use crate::state::DesktopAppState;
 use crate::theme::{
-    ThemePalette, ACCENT_DANGER, ACCENT_PRIMARY, ACCENT_TEAL, BORDER_SUBTLE, TEXT_MUTED,
+    medium, regular, with_alpha, ThemePalette, CONTROL_H, CONTROL_H_SM, FONT_BADGE,
+    FONT_BODY, FONT_BUTTON, FONT_ICON_ROW, FONT_ROW_META, FONT_ROW_TITLE, GUTTER, RADIUS_CARD,
+    RADIUS_CONTROL, ROW_H, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS,
 };
 use crate::ui::dialogs::{
     render_grid_config_modal, render_local_upload_picker_modal, render_media_cache_modal,
     render_open_with_modal, render_simple_explorer_modals, ExplorerDialogState,
 };
-use egui::{
-    Align, Align2, Color32, CornerRadius, FontId, Layout, PointerButton, RichText, Sense, Stroke,
-    TextureHandle, Vec2,
+use crate::ui::icons::{self, FileKind};
+use crate::ui::widgets::{
+    banner, checkbox, elided_galley, empty_state, icon_button, icon_button_small,
+    menu_separator, menu_style, paint_icon, paint_row_bg, paint_text, search_input, section_title,
+    segmented, select, split_row, use_media_style, Btn, BtnKind, MenuItem, Tone,
 };
+use egui::{
+    pos2, vec2, Align, Color32, CornerRadius, Frame, Id, Layout, Margin, PointerButton, Rect,
+    Response, Sense, Stroke, StrokeKind, TextureHandle, UiBuilder, Vec2,
+};
+use std::cell::RefCell;
 use std::collections::HashMap;
+
+/// From this content width on, secondary controls show their labels; below it only their icons.
+const ROOMY_W: f32 = 800.0;
 
 pub fn render_explorer_screen(
     ctx: &egui::Context,
@@ -24,128 +39,178 @@ pub fn render_explorer_screen(
     dialogs: &mut ExplorerDialogState,
     textures: &HashMap<String, (TextureHandle, f32)>,
 ) {
-    let palette = ThemePalette::for_mode(state.theme_mode);
     let visible = state.visible_entries();
-
-    // 0. File-Explorer Keyboard Shortcuts (Ctrl+C, Ctrl+X, Ctrl+V, Ctrl+Z, Ctrl+A, Enter, Backspace, F2, Delete, F5, Arrows)
     handle_explorer_shortcuts(ctx, state, dialogs, &visible);
 
-    let in_selection = !state.selected_paths.is_empty();
     let is_grid = state.view_mode == ExplorerViewMode::Grid;
     let is_fullscreen = is_grid && state.is_grid_full_screen;
-
-    // Track drop target hovered during active Drag-and-Drop move
     let mut pending_drop_folder: Option<(String, String)> = None; // (folder_path, display_label)
 
-    // 1. Compact Header Bar (stays visible even when items are selected, just like File Explorer!)
-    if !is_fullscreen {
-        render_compact_top_bar(ui, state, dialogs, is_grid, &mut pending_drop_folder);
-    }
-
-    // 2. Slim Subfolder Breadcrumb (also acts as drop targets!) + Compact Status Banners
-    if !is_fullscreen {
-        if !state.current_path.is_empty() {
-            render_slim_breadcrumbs(ui, state, &mut pending_drop_folder);
+    // Each region below is one child of `ui` in every state. That keeps the ids of the list
+    // stable: a right click selects the row, and if the bar that then appears shifted the row's
+    // id, its context menu would close at once.
+    ui.spacing_mut().item_spacing.y = 0.0;
+    ui.scope(|ui| {
+        if !is_fullscreen {
+            render_header(ui, state, dialogs, is_grid, &mut pending_drop_folder);
+            render_explorer_banners(ctx, ui, state, dialogs);
         }
-        render_explorer_banners(ctx, ui, state, dialogs);
-    }
+    });
 
-    // 2b. Contextual Selection Action Bar pinned to bottom (ZERO layout shift on single-click / double-click!)
-    if in_selection && !is_fullscreen {
+    let has_bar = !state.selected_paths.is_empty() || state.clipboard.is_some();
+    if has_bar && !is_fullscreen {
         egui::TopBottomPanel::bottom("explorer_selection_bottom_bar")
-            .frame(egui::Frame::NONE)
+            .show_separator_line(false)
+            .frame(Frame::new().inner_margin(Margin {
+                left: GUTTER as i8,
+                right: GUTTER as i8,
+                top: 8,
+                bottom: 12,
+            }))
             .show_inside(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 6.0;
+                render_clipboard_bar(ui, state);
                 render_selection_bar(ui, state, dialogs);
             });
-    }
-
-    // 4. Loading indicator
-    if state.is_loading_files {
-        ui.horizontal(|ui| {
-            ui.spinner();
-            ui.label(
-                RichText::new("Loading folder…")
-                    .small()
-                    .color(palette.text_muted),
-            );
-        });
-    }
-
-    // 5. Main Content Area (List View or Uncropped Masonry Grid View)
-    if !state.is_loading_files && visible.is_empty() {
-        let empty_resp = ui.allocate_response(ui.available_size(), Sense::click());
-        let msg = if state.search_query.trim().is_empty() {
-            "Folder is empty — right-click or press Ctrl+V to paste"
-        } else {
-            "No matching files"
-        };
-        ui.painter().text(
-            empty_resp.rect.center(),
-            Align2::CENTER_CENTER,
-            msg,
-            FontId::proportional(13.5),
-            palette.text_muted,
-        );
-        if empty_resp.clicked() {
-            state.clear_selection();
-        }
-        empty_resp.context_menu(|ui| {
-            render_background_context_menu(ui, state, dialogs);
-        });
-    } else if is_grid {
-        render_masonry_grid(
-            ctx,
-            ui,
-            state,
-            dialogs,
-            textures,
-            &visible,
-            is_fullscreen,
-            &mut pending_drop_folder,
-        );
     } else {
-        render_list_view(ui, state, dialogs, textures, &visible, &mut pending_drop_folder);
+        ui.skip_ahead_auto_ids(1);
     }
 
-    // 6. Drag-and-Drop floating pill & drop completion on pointer release
+    ui.scope(|ui| {
+        if visible.is_empty() {
+            render_nothing_to_list(ui, state, dialogs);
+        } else if is_grid {
+            render_masonry_grid(
+                ui,
+                state,
+                dialogs,
+                textures,
+                &visible,
+                is_fullscreen,
+                &mut pending_drop_folder,
+            );
+        } else {
+            render_list_view(ui, state, dialogs, textures, &visible, &mut pending_drop_folder);
+        }
+    });
+
     handle_drag_and_drop_finish(ctx, state, pending_drop_folder);
 
-    // 7. Minimal translucent floating controls pill when in Fullscreen Grid Mode
-    if is_fullscreen && !in_selection {
-        egui::Area::new(egui::Id::new("fullscreen_grid_pill"))
-            .anchor(egui::Align2::RIGHT_TOP, Vec2::new(-14.0, 14.0))
-            .order(egui::Order::Foreground)
-            .show(ctx, |ui| {
-                egui::Frame::new()
-                    .fill(Color32::from_rgba_unmultiplied(12, 16, 26, 200))
-                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                    .corner_radius(CornerRadius::same(20))
-                    .inner_margin(egui::Margin::symmetric(8, 4))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            if !state.current_path.is_empty() && ui.button("< Up").clicked() {
-                                state.navigate_up();
-                            }
-                            if ui.button("⚙ Grid").clicked() {
-                                dialogs.open_grid_config(&state.grid_config, true, false);
-                            }
-                            if ui
-                                .button(RichText::new("× Exit Fullscreen").color(ACCENT_PRIMARY))
-                                .clicked()
-                            {
-                                state.set_grid_full_screen(false);
-                            }
-                        });
-                    });
-            });
+    if is_fullscreen {
+        render_fullscreen_toolbar(ctx, state, dialogs);
     }
 
-    // 8. Modals
     render_grid_config_modal(ctx, state, dialogs);
     render_media_cache_modal(ctx, state, dialogs);
     render_open_with_modal(ctx, state, dialogs);
     render_local_upload_picker_modal(ctx, state, dialogs);
     render_simple_explorer_modals(ctx, state, dialogs);
+}
+
+/// Shown instead of the list: loading, no search result, failed or empty folder.
+fn render_nothing_to_list(
+    ui: &mut egui::Ui,
+    state: &mut DesktopAppState,
+    dialogs: &mut ExplorerDialogState,
+) {
+    if state.is_loading_files {
+        let p = ThemePalette::of(ui);
+        let rect = ui.available_rect_before_wrap();
+        let center = rect.center_top() + vec2(0.0, rect.height() * 0.42);
+        ui.put(
+            Rect::from_center_size(center, Vec2::splat(28.0)),
+            egui::Spinner::new().size(28.0).color(p.accent_primary),
+        );
+        paint_text(
+            ui,
+            Rect::from_center_size(center + vec2(0.0, 36.0), vec2(rect.width(), 24.0)),
+            "Loading folder…",
+            regular(FONT_BODY),
+            p.text_muted,
+            Align::Center,
+        );
+        return;
+    }
+
+    // Behind the text: a click clears the selection, a right click opens the folder menu.
+    let area = ui.available_rect_before_wrap();
+    let back = ui.interact(area, Id::new("explorer_empty_area"), Sense::click());
+    if back.clicked() {
+        state.clear_selection();
+    }
+    back.context_menu(|ui| render_background_context_menu(ui, state, dialogs));
+
+    if !state.search_query.trim().is_empty() {
+        let text = format!("No name in this folder contains “{}”.", state.search_query.trim());
+        empty_state(ui, icons::SEARCH, "No matching files", &text, |ui| {
+            if Btn::tonal("Clear filter").show(ui).clicked() {
+                state.search_query.clear();
+            }
+        });
+    } else if state.error_message.is_some() {
+        empty_state(
+            ui,
+            icons::WARNING,
+            "Nothing to show",
+            "Something went wrong. The message below has the details.",
+            |ui| {
+                if Btn::tonal("Refresh").icon(icons::REFRESH).show(ui).clicked() {
+                    state.refresh_current_directory();
+                }
+            },
+        );
+    } else {
+        empty_state(
+            ui,
+            icons::FOLDER_OPEN,
+            "This folder is empty",
+            "Upload files, or paste what you copied elsewhere with Ctrl+V.",
+            |ui| {
+                if Btn::tonal("Upload files…").icon(icons::UPLOAD).show(ui).clicked() {
+                    pick_and_upload_files(state);
+                }
+            },
+        );
+    }
+}
+
+fn render_fullscreen_toolbar(
+    ctx: &egui::Context,
+    state: &mut DesktopAppState,
+    dialogs: &mut ExplorerDialogState,
+) {
+    egui::Area::new(Id::new("fullscreen_grid_pill"))
+        .anchor(egui::Align2::RIGHT_TOP, vec2(-GUTTER, GUTTER))
+        .order(egui::Order::Middle)
+        .show(ctx, |ui| {
+            use_media_style(ui);
+            let p = ThemePalette::of(ui);
+            Frame::new()
+                .fill(p.media_scrim)
+                .corner_radius(RADIUS_CARD)
+                .inner_margin(Margin::same(4))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 2.0;
+                        if !state.current_path.is_empty()
+                            && icon_button(ui, icons::BACK, "Parent folder (Backspace)").clicked()
+                        {
+                            state.navigate_up();
+                        }
+                        if icon_button(ui, icons::ADJUST, "Grid layout").clicked() {
+                            dialogs.open_grid_config(&state.grid_config, true, false);
+                        }
+                        if Btn::ghost("Exit full screen")
+                            .icon(icons::FULLSCREEN_EXIT)
+                            .tooltip("Esc or F11")
+                            .show(ui)
+                            .clicked()
+                        {
+                            state.set_grid_full_screen(false);
+                        }
+                    });
+                });
+        });
 }
 
 fn handle_explorer_shortcuts(
@@ -159,6 +224,7 @@ fn handle_explorer_shortcuts(
         || dialogs.any_open()
         || state.pending_open_with.is_some()
         || state.editor_doc.is_some()
+        || state.exported_text_modal.is_some()
     {
         return;
     }
@@ -308,34 +374,33 @@ fn handle_drag_and_drop_finish(
     if primary_down {
         if let Some(pos) = pointer_pos {
             let label = if dragged.len() == 1 {
-                format!("Move \"{}\"", truncate_label(&dragged[0].name, 26))
+                format!("Move “{}”", dragged[0].name)
             } else {
                 format!("Move {} items", dragged.len())
             };
-            let full_text = if let Some((_, ref dst_name)) = pending_drop_folder {
-                format!("{}  ->  {}", label, dst_name)
-            } else {
-                label
-            };
-            egui::Area::new(egui::Id::new("explorer_drag_ghost"))
+            egui::Area::new(Id::new("explorer_drag_ghost"))
                 .fixed_pos(pos + Vec2::new(14.0, 14.0))
                 .order(egui::Order::Tooltip)
                 .interactable(false)
                 .show(ctx, |ui| {
-                    egui::Frame::new()
-                        .fill(Color32::from_rgba_unmultiplied(18, 28, 44, 235))
-                        .stroke(Stroke::new(
-                            1.5_f32,
-                            if pending_drop_folder.is_some() {
-                                ACCENT_TEAL
-                            } else {
-                                ACCENT_PRIMARY
-                            },
-                        ))
-                        .corner_radius(CornerRadius::same(8))
-                        .inner_margin(egui::Margin::symmetric(10, 5))
+                    let p = ThemePalette::of(ui);
+                    Frame::popup(ui.style())
+                        .corner_radius(RADIUS_CONTROL)
+                        .inner_margin(Margin::symmetric(12, 8))
                         .show(ui, |ui| {
-                            ui.label(RichText::new(full_text).small().strong().color(Color32::WHITE));
+                            ui.spacing_mut().interact_size.y = 18.0;
+                            ui.horizontal(|ui| {
+                                let mut part = |text: &str, color, max_w| {
+                                    let font = medium(FONT_BUTTON);
+                                    let g = elided_galley(ui.painter(), text, font, color, max_w);
+                                    ui.add(egui::Label::new(g).extend());
+                                };
+                                part(&label, p.text_primary, 240.0);
+                                if let Some((_, target)) = &pending_drop_folder {
+                                    part(icons::FORWARD, p.text_muted, 40.0);
+                                    part(target, p.accent_primary, 200.0);
+                                }
+                            });
                         });
                 });
         }
@@ -348,342 +413,433 @@ fn handle_drag_and_drop_finish(
     }
 }
 
+/// Actions on the selected entries, pinned to the bottom so that selecting never moves the list.
 fn render_selection_bar(
     ui: &mut egui::Ui,
     state: &mut DesktopAppState,
     dialogs: &mut ExplorerDialogState,
 ) {
-    let palette = ThemePalette::for_mode(state.theme_mode);
+    if state.selected_paths.is_empty() {
+        return;
+    }
     let selected = state.selected_entries();
-    egui::Frame::new()
-        .fill(palette.bg_surface)
-        .stroke(Stroke::new(1.0_f32, palette.border_subtle))
-        .inner_margin(egui::Margin::symmetric(10, 4))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                if ui.small_button("×").on_hover_text("Clear selection (Esc)").clicked() {
-                    state.clear_selection();
-                }
-                ui.label(
-                    RichText::new(format!("{} selected", state.selected_paths.len()))
-                        .small()
-                        .strong(),
-                );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui
-                        .small_button(RichText::new("Delete").color(palette.accent_danger))
-                        .on_hover_text("Delete selected (Del)")
-                        .clicked()
-                    {
-                        if !selected.is_empty() {
-                            dialogs.delete_targets = Some(selected.clone());
-                        }
-                    }
-                    if selected.len() == 1
-                        && ui
-                            .small_button("Rename")
-                            .on_hover_text("Rename selected (F2)")
-                            .clicked()
-                    {
-                        dialogs.rename_value = selected[0].name.clone();
-                        dialogs.rename_target = Some(selected[0].clone());
-                    }
-                    if !selected.is_empty()
-                        && ui
-                            .small_button(
-                                RichText::new("Download…")
-                                    .color(palette.accent_teal)
-                                    .strong(),
-                            )
-                            .on_hover_text("Download selected files & folders recursively")
-                            .clicked()
-                    {
-                        if let Some(dest_dir) = rfd::FileDialog::new().pick_folder() {
-                            state.download_remote_entries_to_dir(selected.clone(), dest_dir);
-                        }
-                    }
-                    if ui
-                        .small_button("Cut")
-                        .on_hover_text("Cut selected (Ctrl+X)")
-                        .clicked()
-                    {
-                        state.copy_selection_to_clipboard(ClipboardMode::Cut, None);
-                    }
-                    if ui
-                        .small_button("Copy")
-                        .on_hover_text("Copy selected (Ctrl+C)")
-                        .clicked()
-                    {
-                        state.copy_selection_to_clipboard(ClipboardMode::Copy, None);
-                    }
-                    if selected.len() == 1
-                        && ui
-                            .small_button(
-                                RichText::new("Open")
-                                    .color(palette.accent_primary)
-                                    .strong(),
-                            )
-                            .on_hover_text("Open selected (Enter / Double-click)")
-                            .clicked()
-                    {
-                        state.open_file(selected[0].clone(), None, false, false);
-                    }
-                    if ui
-                        .small_button("Select All")
-                        .on_hover_text("Select all (Ctrl+A)")
-                        .clicked()
-                    {
-                        state.select_all_visible();
-                    }
-                });
-            });
-        });
+    let single = selected.len() == 1;
+    let roomy = ui.available_width() >= ROOMY_W;
+    let title = format!("{} selected", state.selected_paths.len());
+    let action = |ui: &mut egui::Ui, icon, label: &str, tip: &str| {
+        if roomy {
+            Btn::ghost(label.to_owned()).icon(icon).tooltip(tip.to_owned())
+        } else {
+            Btn::icon_only(BtnKind::Ghost, icon, tip.to_owned())
+        }
+        .small()
+        .show(ui)
+        .clicked()
+    };
+    banner(ui, "selection", Tone::Info, icons::CHECK, &title, None, |ui| {
+        ui.spacing_mut().item_spacing.x = SPACE_XS;
+        if single && action(ui, icons::OPEN, "Open", "Open (Enter)") {
+            state.open_file(selected[0].clone(), None, false, false);
+        }
+        if !selected.is_empty()
+            && action(ui, icons::DOWNLOAD, "Download…", "Download files and whole folders")
+        {
+            if let Some(dest_dir) = rfd::FileDialog::new().pick_folder() {
+                state.download_remote_entries_to_dir(selected.clone(), dest_dir);
+            }
+        }
+        if action(ui, icons::COPY, "Copy", "Copy (Ctrl+C)") {
+            state.copy_selection_to_clipboard(ClipboardMode::Copy, None);
+        }
+        if action(ui, icons::CUT, "Cut", "Cut (Ctrl+X)") {
+            state.copy_selection_to_clipboard(ClipboardMode::Cut, None);
+        }
+        if single && action(ui, icons::EDIT, "Rename", "Rename (F2)") {
+            dialogs.rename_value = selected[0].name.clone();
+            dialogs.rename_target = Some(selected[0].clone());
+        }
+        let danger = ThemePalette::of(ui).accent_danger;
+        let delete = if roomy {
+            Btn::new(BtnKind::Ghost, "Delete").icon(icons::DELETE).tooltip("Delete (Del)")
+        } else {
+            Btn::icon_only(BtnKind::Ghost, icons::DELETE, "Delete (Del)")
+        };
+        if delete.icon_color(danger).small().show(ui).clicked() && !selected.is_empty() {
+            dialogs.delete_targets = Some(selected.clone());
+        }
+        if action(ui, icons::SELECT_ALL, "Select all", "Select all (Ctrl+A)") {
+            state.select_all_visible();
+        }
+        if icon_button_small(ui, icons::CLOSE, "Clear selection (Esc)").clicked() {
+            state.clear_selection();
+        }
+    });
 }
 
-fn render_compact_top_bar(
+/// What Copy or Cut put aside, kept while browsing to the destination.
+fn render_clipboard_bar(ui: &mut egui::Ui, state: &mut DesktopAppState) {
+    let Some(cb) = state.clipboard.clone() else {
+        return;
+    };
+    let verb = if cb.mode == ClipboardMode::Copy { "copy" } else { "move" };
+    let title = format!("{} ready to {}", count(cb.items.len(), "item"), verb);
+    banner(ui, "clipboard", Tone::Neutral, icons::PASTE, &title, None, |ui| {
+        ui.spacing_mut().item_spacing.x = SPACE_XS;
+        if Btn::tonal("Paste here")
+            .icon(icons::PASTE)
+            .tooltip("Paste into this folder (Ctrl+V)")
+            .small()
+            .show(ui)
+            .clicked()
+        {
+            state.paste_clipboard_here();
+        }
+        if icon_button_small(ui, icons::CLOSE, "Clear clipboard").clicked() {
+            state.clear_clipboard();
+        }
+    });
+}
+
+/// "1 item", "3 items".
+fn count(n: usize, noun: &str) -> String {
+    format!("{n} {noun}{}", if n == 1 { "" } else { "s" })
+}
+
+fn pick_and_upload_files(state: &mut DesktopAppState) {
+    if let Some(files) = rfd::FileDialog::new().pick_files() {
+        state.upload_host_paths(files);
+    }
+}
+
+/// Path and "Add" on the first line, filter and view controls on the second.
+fn render_header(
     ui: &mut egui::Ui,
     state: &mut DesktopAppState,
     dialogs: &mut ExplorerDialogState,
     is_grid: bool,
     pending_drop_folder: &mut Option<(String, String)>,
 ) {
-    let palette = ThemePalette::for_mode(state.theme_mode);
-    egui::Frame::new()
-        .fill(palette.bg_surface)
-        .inner_margin(egui::Margin::symmetric(10, 6))
+    Frame::new()
+        .inner_margin(Margin {
+            left: GUTTER as i8,
+            right: GUTTER as i8,
+            // Puts the first line level with the app name in the sidebar.
+            top: 22,
+            bottom: 10,
+        })
         .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                if !state.current_path.is_empty() {
-                    let up_resp = ui.button("<").on_hover_text("Parent folder (Backspace)");
-                    if up_resp.clicked() {
-                        state.navigate_up();
-                    }
-                    if let Some(dragged) = &state.dragging_entries {
-                        let up_path = parent_path(&state.current_path);
-                        if up_resp.hovered() && can_drop_onto_folder(dragged, &up_path) {
-                            ui.painter().rect_stroke(
-                                up_resp.rect,
-                                CornerRadius::same(4),
-                                Stroke::new(2.0_f32, palette.accent_teal),
-                                egui::StrokeKind::Outside,
-                            );
-                            *pending_drop_folder = Some((
-                                up_path,
-                                "Parent Folder".to_string(),
-                            ));
-                        }
-                    }
-                }
-
-                // Compact clickable remote dropdown right inside the 44px bar
-                let current_remote = state.current_remote.clone();
-                let remotes_snap = state.remotes.clone();
-                egui::ComboBox::from_id_salt("explorer_remote_combo")
-                    .selected_text(RichText::new(&current_remote).strong())
-                    .width(135.0)
-                    .show_ui(ui, |ui| {
-                        for r in &remotes_snap {
-                            let badge = if r.is_default_local {
-                                "💻 "
-                            } else if r.is_crypt {
-                                "🔒 "
-                            } else {
-                                "☁ "
-                            };
-                            if ui
-                                .selectable_label(
-                                    r.name == current_remote,
-                                    format!("{}{}", badge, r.name),
-                                )
-                                .clicked()
-                            {
-                                state.open_remote(&r.name, "");
-                            }
-                        }
-                    });
-
-                // Compact inline search filter
-                ui.add(
-                    egui::TextEdit::singleline(&mut state.search_query)
-                        .hint_text("Filter folder…")
-                        .desired_width(150.0),
-                );
-                if !state.search_query.is_empty() && ui.small_button("×").clicked() {
-                    state.search_query.clear();
-                }
-
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    // + Create / Upload menu
-                    ui.menu_button(
-                        RichText::new("+ Add").color(palette.accent_primary).strong(),
-                        |ui| {
-                            if ui.button("📝 New Note / Text File").clicked() {
-                                dialogs.new_file_name = "note.md".to_string();
-                                dialogs.show_new_file = true;
-                                ui.close_menu();
-                            }
-                            if ui.button("📁 New Folder").clicked() {
-                                dialogs.new_folder_name.clear();
-                                dialogs.show_new_folder = true;
-                                ui.close_menu();
-                            }
-                            ui.separator();
-                            if ui.button("✓ Upload from Device (Select All)").clicked() {
-                                state.local_picker_selected.clear();
-                                state.load_local_picker_dir("");
-                                dialogs.show_local_upload_picker = true;
-                                ui.close_menu();
-                            }
-                            if ui.button("+ Upload Files (System Picker)").clicked() {
-                                ui.close_menu();
-                                if let Some(files) = rfd::FileDialog::new().pick_files() {
-                                    state.upload_host_paths(files);
-                                }
-                            }
-                            if ui.button("📁 Upload Folders… (Recursive)").clicked() {
-                                ui.close_menu();
-                                if let Some(folders) = rfd::FileDialog::new().pick_folders() {
-                                    state.upload_host_paths(folders);
-                                }
-                            }
-                        },
-                    );
-
-                    // Sort + Refresh menu
-                    ui.menu_button("Sort", |ui| {
-                        if ui.button("Refresh Folder (F5)").clicked() {
-                            state.refresh_current_directory();
-                            ui.close_menu();
-                        }
-                        if ui
-                            .checkbox(
-                                &mut state.use_builtin_image_viewer,
-                                "Use Built-in Image Viewer",
-                            )
-                            .changed()
-                        {
-                            state.persist_settings();
-                            ui.close_menu();
-                        }
-                        if !state.undo_stack.is_empty()
-                            && ui.button("Undo Last Action (Ctrl+Z)").clicked()
-                        {
-                            state.undo_last_action();
-                            ui.close_menu();
-                        }
-                        ui.separator();
-                        for order in SortOrder::ALL {
-                            if ui
-                                .selectable_label(state.sort_order == order, order.label())
-                                .clicked()
-                            {
-                                state.sort_order = order;
-                                ui.close_menu();
-                            }
-                        }
-                    });
-
-                    // .img Media Cache Settings button
-                    let cache_label = if state.media_cache_config.enabled {
-                        RichText::new("• .img Cache").color(palette.accent_teal).strong()
-                    } else {
-                        RichText::new(".img Cache").color(palette.text_muted)
-                    };
-                    if ui
-                        .button(cache_label)
-                        .on_hover_text("Configure per-folder .img image & video compression cache")
-                        .clicked()
-                    {
-                        dialogs.open_media_cache(&state.media_cache_config);
-                    }
-
-                    // Grid / List / Fullscreen controls
-                    if is_grid {
-                        if ui
-                            .button("⛶")
-                            .on_hover_text("Fullscreen grid (F11)")
-                            .clicked()
-                        {
-                            state.set_grid_full_screen(true);
-                        }
-                        if ui
-                            .button("⚙ Grid")
-                            .on_hover_text("Adjust columns, margins, and labels")
-                            .clicked()
-                        {
-                            dialogs.open_grid_config(
-                                &state.grid_config,
-                                state.is_grid_full_screen,
-                                false,
-                            );
-                        }
-                        if ui
-                            .button("☰ List")
-                            .on_hover_text("Switch back to list view")
-                            .clicked()
-                        {
-                            state.exit_grid_view();
-                        }
-                    } else if ui
-                        .button("Grid")
-                        .on_hover_text("Open uncropped masonry grid viewer")
-                        .clicked()
-                    {
-                        state.enter_grid_view(state.grid_config.clone(), false);
-                    }
-                });
-            });
+            ui.spacing_mut().item_spacing = vec2(SPACE_SM, 10.0);
+            // Both halves of a row act on the state; they run one after the other.
+            let state = RefCell::new(state);
+            split_row(
+                ui,
+                "path",
+                CONTROL_H,
+                0.0,
+                |ui| render_path(ui, *state.borrow_mut(), pending_drop_folder),
+                |ui| render_add_menu(ui, *state.borrow_mut(), dialogs),
+            );
+            let roomy = ui.available_width() >= ROOMY_W;
+            split_row(
+                ui,
+                "tools",
+                CONTROL_H,
+                0.0,
+                |ui| {
+                    let w = ui.available_width().min(320.0);
+                    search_input(ui, &mut state.borrow_mut().search_query, "Filter this folder", w);
+                },
+                |ui| render_view_controls(ui, *state.borrow_mut(), dialogs, is_grid, roomy),
+            );
         });
 }
 
-fn render_slim_breadcrumbs(
+fn mark_drop_target(ui: &egui::Ui, rect: Rect) {
+    let color = ThemePalette::of(ui).accent_primary;
+    let stroke = Stroke::new(2.0_f32, color);
+    ui.painter().rect_stroke(rect, RADIUS_CONTROL, stroke, StrokeKind::Inside);
+}
+
+/// Up button, storage select and folder crumbs. Folders in the middle of a long path move into a
+/// "…" menu. The crumbs are drop targets too.
+fn render_path(
     ui: &mut egui::Ui,
     state: &mut DesktopAppState,
     pending_drop_folder: &mut Option<(String, String)>,
 ) {
-    let palette = ThemePalette::for_mode(state.theme_mode);
-    let crumbs = breadcrumbs(&state.current_remote, &state.current_path);
-    let mut nav_target: Option<String> = None;
+    let p = ThemePalette::of(ui);
+    let full_w = ui.available_width();
     let dragging = state.dragging_entries.clone();
-    egui::Frame::new()
-        .fill(palette.bg_surface_alt)
-        .inner_margin(egui::Margin::symmetric(10, 3))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                for (idx, (label, path)) in crumbs.iter().enumerate() {
-                    if idx > 0 {
-                        ui.label(RichText::new("/").small().color(palette.text_muted));
-                    }
-                    let is_last = idx + 1 == crumbs.len();
-                    let text = if is_last {
-                        RichText::new(label)
-                            .small()
-                            .strong()
-                            .color(palette.accent_primary)
-                    } else {
-                        RichText::new(label).small().color(palette.text_muted)
-                    };
-                    let resp = ui.selectable_label(false, text);
-                    if resp.clicked() {
+    let mut nav_target: Option<String> = None;
+    let mut drop_target = |ui: &egui::Ui, resp: &Response, path: &str, label: &str| {
+        let droppable = dragging.as_ref().is_some_and(|d| can_drop_onto_folder(d, path));
+        if droppable && resp.contains_pointer() {
+            mark_drop_target(ui, resp.rect);
+            *pending_drop_folder = Some((path.to_owned(), label.to_owned()));
+        }
+    };
+
+    let in_folder = !state.current_path.is_empty();
+    if in_folder {
+        let up = Btn::icon_only(BtnKind::Tonal, icons::BACK, "Parent folder (Backspace)").show(ui);
+        if up.clicked() {
+            state.navigate_up();
+        }
+        drop_target(ui, &up, &parent_path(&state.current_path), "Parent folder");
+    }
+
+    let current = state.current_remote.clone();
+    let remotes = state.remotes.clone();
+    let icon = remotes
+        .iter()
+        .find(|r| r.name == current)
+        .map_or(icons::CLOUD, icons::icon_for_remote);
+    let select_w = if full_w >= 560.0 { 184.0 } else { 156.0 };
+    select(ui, "explorer_remote", &format!("{icon}  {current}"), select_w, |ui| {
+        for r in &remotes {
+            let item = MenuItem::choice(r.name == current, r.name.as_str());
+            if item.icon(icons::icon_for_remote(r)).show(ui).clicked() {
+                state.open_remote(&r.name, "");
+            }
+        }
+    });
+
+    if in_folder {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        let tip = format!("Top folder of {current}");
+        let root = Btn::icon_only(BtnKind::Ghost, icons::FOLDER, tip).show(ui);
+        if root.clicked() {
+            nav_target = Some(String::new());
+        }
+        drop_target(ui, &root, "", &current);
+
+        let crumbs = breadcrumbs(&state.current_remote, &state.current_path).split_off(1);
+        let sep_w = 14.0;
+        let pad = 6.0;
+        let spinner_w = if state.is_loading_files { 28.0 } else { 0.0 };
+        let avail = ui.available_width() - spinner_w;
+        let widths: Vec<f32> = crumbs
+            .iter()
+            .map(|(label, _)| {
+                let font = regular(FONT_BODY);
+                let g = elided_galley(ui.painter(), label, font, p.text_muted, 180.0);
+                g.size().x.ceil() + pad * 2.0 + sep_w
+            })
+            .collect();
+        let more_w = CONTROL_H_SM + sep_w;
+        let last = crumbs.len() - 1;
+        let mut hidden = 0;
+        let needed = |hidden: usize| {
+            widths[hidden..].iter().sum::<f32>() + if hidden > 0 { more_w } else { 0.0 }
+        };
+        while hidden < last && needed(hidden) > avail {
+            hidden += 1;
+        }
+
+        let separator = |ui: &mut egui::Ui| {
+            let (r, _) = ui.allocate_exact_size(vec2(sep_w, CONTROL_H), Sense::hover());
+            paint_icon(ui, r.center(), icons::CARET_RIGHT, 12.0, p.text_faint);
+        };
+        let end = ui.min_rect().right() + avail;
+        if hidden > 0 {
+            separator(ui);
+            let more = Btn::icon_only(BtnKind::Ghost, icons::ELLIPSIS, "Folders in between").small();
+            more.menu(ui, |ui| {
+                for (label, path) in &crumbs[..hidden] {
+                    if MenuItem::new(icons::FOLDER, label.as_str()).show(ui).clicked() {
                         nav_target = Some(path.clone());
-                    }
-                    if let Some(ref dragged) = dragging {
-                        if !is_last && resp.hovered() && can_drop_onto_folder(dragged, path) {
-                            ui.painter().rect_stroke(
-                                resp.rect.expand(2.0),
-                                CornerRadius::same(4),
-                                Stroke::new(1.5_f32, palette.accent_teal),
-                                egui::StrokeKind::Outside,
-                            );
-                            *pending_drop_folder = Some((path.clone(), label.clone()));
-                        }
+                        ui.close_menu();
                     }
                 }
             });
-        });
+        }
+        for (i, (label, path)) in crumbs.iter().enumerate().skip(hidden) {
+            separator(ui);
+            let is_last = i == last;
+            let (font, color, max_w) = if is_last {
+                let rest = end - ui.min_rect().right() - pad * 2.0;
+                (medium(FONT_BODY), p.text_primary, rest)
+            } else {
+                (regular(FONT_BODY), p.text_muted, 180.0)
+            };
+            let galley = elided_galley(ui.painter(), label, font, color, max_w);
+            let size = vec2(galley.size().x.ceil() + pad * 2.0, CONTROL_H_SM);
+            let (rect, mut resp) = ui.allocate_exact_size(size, Sense::click());
+            resp.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::WidgetType::Link, true, label.as_str())
+            });
+            if resp.hovered() {
+                ui.painter().rect_filled(rect, RADIUS_CONTROL, p.hover);
+            }
+            let elided = galley.elided;
+            let pos = pos2(rect.left() + pad, rect.center().y - galley.size().y * 0.5);
+            ui.painter().galley(pos, galley, color);
+            if elided {
+                resp = resp.on_hover_text(label);
+            }
+            if resp.clicked() {
+                nav_target = Some(path.clone());
+            }
+            if !is_last {
+                drop_target(ui, &resp, path, label);
+            }
+        }
+    }
+    if state.is_loading_files && !state.entries.is_empty() {
+        ui.add_space(SPACE_MD);
+        ui.add(egui::Spinner::new().size(16.0).color(p.text_muted));
+    }
     if let Some(target) = nav_target {
         state.navigate_to(&target);
     }
+}
+
+fn render_add_menu(
+    ui: &mut egui::Ui,
+    state: &mut DesktopAppState,
+    dialogs: &mut ExplorerDialogState,
+) {
+    Btn::primary("Add").icon(icons::ADD).menu(ui, |ui| {
+        if MenuItem::new(icons::UPLOAD, "Upload files…").show(ui).clicked() {
+            ui.close_menu();
+            pick_and_upload_files(state);
+        }
+        if MenuItem::new(icons::FOLDER_OPEN, "Upload folders…").show(ui).clicked() {
+            ui.close_menu();
+            if let Some(folders) = rfd::FileDialog::new().pick_folders() {
+                state.upload_host_paths(folders);
+            }
+        }
+        if MenuItem::new(icons::DEVICE, "Upload from this device…").show(ui).clicked() {
+            state.local_picker_selected.clear();
+            state.load_local_picker_dir("");
+            dialogs.show_local_upload_picker = true;
+            ui.close_menu();
+        }
+        menu_separator(ui);
+        render_new_items(ui, dialogs);
+    });
+}
+
+fn render_new_items(ui: &mut egui::Ui, dialogs: &mut ExplorerDialogState) {
+    if MenuItem::new(icons::FOLDER_NEW, "New folder").show(ui).clicked() {
+        dialogs.new_folder_name.clear();
+        dialogs.show_new_folder = true;
+        ui.close_menu();
+    }
+    if MenuItem::new(icons::NOTE_NEW, "New note or text file").show(ui).clicked() {
+        dialogs.new_file_name = "note.md".to_string();
+        dialogs.show_new_file = true;
+        ui.close_menu();
+    }
+}
+
+fn render_view_controls(
+    ui: &mut egui::Ui,
+    state: &mut DesktopAppState,
+    dialogs: &mut ExplorerDialogState,
+    is_grid: bool,
+    roomy: bool,
+) {
+    let mut grid = is_grid;
+    if segmented(ui, &mut grid, &[(false, "List"), (true, "Grid")]) {
+        if grid {
+            state.enter_grid_view(state.grid_config.clone(), false);
+        } else {
+            state.exit_grid_view();
+        }
+    }
+    if is_grid
+        && Btn::icon_only(BtnKind::Tonal, icons::FULLSCREEN, "Full screen (F11)").show(ui).clicked()
+    {
+        state.set_grid_full_screen(true);
+    }
+
+    let sort = if roomy {
+        Btn::tonal("Sort").icon(icons::SORT)
+    } else {
+        Btn::icon_only(BtnKind::Tonal, icons::SORT, "Sort")
+    };
+    sort.menu(ui, |ui| {
+        for order in SortOrder::ALL {
+            if MenuItem::choice(state.sort_order == order, order.label()).show(ui).clicked() {
+                state.sort_order = order;
+                ui.close_menu();
+            }
+        }
+    });
+
+    let caching = state.media_cache_config.enabled;
+    let tip = if caching {
+        "Media cache is on. Small copies of pictures and videos load faster."
+    } else {
+        "Media cache is off. Turn it on to keep small copies of pictures and videos."
+    };
+    let cache = if roomy {
+        Btn::tonal("Media cache").icon(icons::CACHE).tooltip(tip)
+    } else {
+        Btn::icon_only(BtnKind::Tonal, icons::CACHE, tip)
+    };
+    if cache.active(caching).show(ui).clicked() {
+        dialogs.open_media_cache(&state.media_cache_config);
+    }
+
+    Btn::icon_only(BtnKind::Tonal, icons::ADJUST, "View options").menu(ui, |ui| {
+        if is_grid {
+            if MenuItem::new(icons::VIEW_GRID, "Grid layout…").show(ui).clicked() {
+                dialogs.open_grid_config(&state.grid_config, state.is_grid_full_screen, false);
+                ui.close_menu();
+            }
+            menu_separator(ui);
+        }
+        let builtin = state.use_builtin_image_viewer;
+        if MenuItem::new(icons::FILE_IMAGE, "Use built-in image viewer")
+            .selected(builtin)
+            .show(ui)
+            .clicked()
+        {
+            state.use_builtin_image_viewer = !builtin;
+            state.persist_settings();
+            ui.close_menu();
+        }
+        menu_separator(ui);
+        render_undo_and_refresh(ui, state);
+    });
+}
+
+fn render_undo_and_refresh(ui: &mut egui::Ui, state: &mut DesktopAppState) {
+    if !state.undo_stack.is_empty()
+        && MenuItem::new(icons::UNDO, "Undo last action").shortcut("Ctrl+Z").show(ui).clicked()
+    {
+        state.undo_last_action();
+        ui.close_menu();
+    }
+    if MenuItem::new(icons::REFRESH, "Refresh").shortcut("F5").show(ui).clicked() {
+        state.refresh_current_directory();
+        ui.close_menu();
+    }
+}
+
+fn folder_label(remote: &str, path: &str) -> String {
+    format!("{remote}:/{path}")
+}
+
+/// Transfers, streaming and media cache in progress, one line each.
+/// [`banner`] that also reacts to a click beside its buttons. The click area is registered before
+/// the buttons, so that it lies beneath them and doesn't take their clicks.
+fn clickable_banner<R>(
+    ui: &mut egui::Ui,
+    salt: &'static str,
+    tone: Tone,
+    icon: &str,
+    title: &str,
+    actions: impl FnOnce(&mut egui::Ui) -> R,
+) -> (R, bool) {
+    let scope = ui.scope_builder(
+        egui::UiBuilder::new().id_salt(("banner", salt)).sense(Sense::click()),
+        |ui| banner(ui, salt, tone, icon, title, None, actions).inner,
+    );
+    (scope.inner, scope.response.clicked())
 }
 
 fn render_explorer_banners(
@@ -692,288 +848,154 @@ fn render_explorer_banners(
     state: &mut DesktopAppState,
     dialogs: &mut ExplorerDialogState,
 ) {
-    let palette = ThemePalette::for_mode(state.theme_mode);
-
-    // Active or paused/failed bulk transfer batch banner (click or press Details to inspect)
-    if let Some(batch) = state
+    let batch = state
         .batches
         .iter()
-        .find(|b| b.status.is_active() || matches!(b.status, crate::models::TransferBatchStatus::Paused | crate::models::TransferBatchStatus::Failed))
-        .cloned()
-    {
-        let bg = if batch.status == crate::models::TransferBatchStatus::Failed {
-            palette.danger_banner_bg
-        } else {
-            palette.bg_card
-        };
-        let mut clicked_detail = false;
-        let resp = egui::Frame::new()
-            .fill(bg)
-            .stroke(Stroke::new(1.0_f32, palette.border_subtle))
-            .inner_margin(egui::Margin::symmetric(10, 5))
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    let frac = batch.overall_progress();
-                    let dir = if batch.direction == crate::models::TransferBatchDirection::Download {
-                        "Downloading"
-                    } else {
-                        "Uploading"
-                    };
-                    let speed = crate::helpers::format_speed(batch.speed_bytes_per_sec);
-                    let speed_part = if speed.is_empty() {
-                        String::new()
-                    } else {
-                        format!(" • {}", speed)
-                    };
-                    ui.label(
-                        RichText::new(format!(
-                            "⇄ {} \"{}\" ({}/{} files • {:.0}%{})",
-                            dir,
-                            batch.title,
-                            batch.completed_files,
-                            batch.total_files,
-                            frac * 100.0,
-                            speed_part
-                        ))
-                        .small()
-                        .strong()
-                        .color(palette.accent_primary),
-                    );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.small_button("Details ›").clicked() {
-                            clicked_detail = true;
-                        }
-                        if batch.status.is_active() && ui.small_button("Pause").clicked() {
-                            state.pause_batch(&batch.id);
-                        } else if matches!(
-                            batch.status,
-                            crate::models::TransferBatchStatus::Paused
-                                | crate::models::TransferBatchStatus::Failed
-                        ) && ui.small_button("Resume").clicked()
-                        {
-                            state.resume_batch(&batch.id);
-                        }
-                    });
-                });
-            })
-            .response;
-        if clicked_detail || resp.interact(Sense::click()).clicked() {
-            state.open_progress_detail(crate::models::ProgressDetailTarget::Batch(batch.id));
-        }
-    }
-
-    // Active HTTP stream banner
-    if let Some(stream) = state.active_stream.clone() {
-        egui::Frame::new()
-            .fill(palette.teal_banner_bg)
-            .stroke(Stroke::new(1.0_f32, palette.teal_banner_stroke))
-            .inner_margin(egui::Margin::symmetric(10, 4))
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(format!("🎬 Streaming: {}", stream.file_name))
-                            .small()
-                            .color(palette.accent_primary),
-                    );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.small_button("Stop").clicked() {
-                            state.stop_active_stream();
-                        }
-                        if ui.small_button("Copy URL").clicked() {
-                            ctx.copy_text(stream.url.clone());
-                            state.status_message = Some("Copied stream URL".to_string());
-                        }
-                    });
-                });
-            });
-    }
-
-    // Persistent cross-remote clipboard banner
-    if let Some(cb) = state.clipboard.clone() {
-        egui::Frame::new()
-            .fill(palette.amber_banner_bg)
-            .stroke(Stroke::new(1.0_f32, palette.amber_banner_stroke))
-            .inner_margin(egui::Margin::symmetric(10, 4))
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    let verb = if cb.mode == ClipboardMode::Copy {
-                        "copy"
-                    } else {
-                        "move"
-                    };
-                    ui.label(
-                        RichText::new(format!(
-                            "• {} item(s) ready to {} (Ctrl+V)",
-                            cb.items.len(),
-                            verb
-                        ))
-                        .small()
-                        .color(palette.accent_amber),
-                    );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.small_button("×").clicked() {
-                            state.clear_clipboard();
-                        }
-                        if ui
-                            .small_button(RichText::new("Paste Here").color(palette.accent_primary))
-                            .clicked()
-                        {
-                            state.paste_clipboard_here();
-                        }
-                    });
-                });
-            });
-    }
-
-    // Live .img cache status / progress banner (open folder prioritized, background crawl when idle)
-    let open_syncing = state
+        .find(|b| {
+            b.status.is_active()
+                || matches!(b.status, TransferBatchStatus::Paused | TransferBatchStatus::Failed)
+        })
+        .cloned();
+    let stream = state.active_stream.clone();
+    let cache_on = state.media_cache_config.enabled;
+    let folder_cache = state
         .folder_cache_status
-        .as_ref()
-        .is_some_and(|s| s.is_syncing);
-    if let Some(status) = state.folder_cache_status.clone() {
-        if state.media_cache_config.enabled
-            && (status.is_syncing || status.cached_item_count > 0 || status.read_only_skipped)
-        {
-            let bg = if status.read_only_skipped {
-                palette.danger_banner_bg
-            } else {
-                palette.bg_card
-            };
-            let mut open_detail = false;
-            let resp = egui::Frame::new()
-                .fill(bg)
-                .inner_margin(egui::Margin::symmetric(10, 4))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        if status.is_syncing {
-                            ui.spinner();
-                            let file_part = if status.current_file_name.is_empty() {
-                                String::new()
-                            } else {
-                                format!(" • {}", status.current_file_name)
-                            };
-                            ui.label(
-                                RichText::new(format!(
-                                    "Caching .img ({}/{}){}",
-                                    status.processed_count, status.total_to_process, file_part
-                                ))
-                                .small(),
-                            );
-                        } else if status.read_only_skipped {
-                            ui.label(
-                                RichText::new(".img cache skipped (read-only remote)")
-                                    .small()
-                                    .color(palette.accent_danger),
-                            );
-                        } else {
-                            let bg_suffix = if state.background_cache_status.is_running {
-                                let target = if state.background_cache_status.active_path.is_empty() {
-                                    format!("{}:/", state.background_cache_status.active_remote)
-                                } else {
-                                    format!(
-                                        "{}:/{}",
-                                        state.background_cache_status.active_remote,
-                                        state.background_cache_status.active_path
-                                    )
-                                };
-                                format!(
-                                    " • BG caching {} ({} queued)",
-                                    target, state.background_cache_status.queued_folders
-                                )
-                            } else {
-                                String::new()
-                            };
-                            ui.label(
-                                RichText::new(format!(
-                                    "• .img cached {} item(s) • {} in .img/ (saves ~{}/view){}",
-                                    status.cached_item_count,
-                                    format_bytes(status.total_cached_bytes),
-                                    format_bytes(status.saved_bytes()),
-                                    bg_suffix
-                                ))
-                                .small()
-                                .color(palette.accent_teal),
-                            );
-                        }
+        .clone()
+        .filter(|s| cache_on && (s.is_syncing || s.cached_item_count > 0 || s.read_only_skipped));
+    let background = state.background_cache_status.clone();
+    let folder_syncing = state.folder_cache_status.as_ref().is_some_and(|s| s.is_syncing);
+    let show_background =
+        cache_on && background.is_running && !folder_syncing && folder_cache.is_none();
+    if batch.is_none() && stream.is_none() && folder_cache.is_none() && !show_background {
+        return;
+    }
 
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if status.is_syncing {
-                                if ui.small_button("Details ›").clicked() {
-                                    open_detail = true;
-                                }
-                                if ui.small_button("Stop").clicked() {
-                                    state.cancel_current_folder_cache_sync();
-                                }
-                            } else {
-                                if ui.small_button("Options").clicked() {
-                                    dialogs.open_media_cache(&state.media_cache_config);
-                                }
-                                if ui.small_button("Details ›").clicked() {
-                                    open_detail = true;
-                                }
-                            }
-                        });
-                    });
-                })
-                .response;
-            if open_detail || resp.interact(Sense::click()).clicked() {
-                state.open_progress_detail(crate::models::ProgressDetailTarget::MediaCache);
+    let margin = Margin { left: GUTTER as i8, right: GUTTER as i8, top: 0, bottom: 8 };
+    Frame::new().inner_margin(margin).show(ui, |ui| {
+        ui.spacing_mut().item_spacing.y = 6.0;
+
+        if let Some(batch) = batch {
+            let upload = batch.direction == TransferBatchDirection::Upload;
+            let verb = match (batch.status, upload) {
+                (TransferBatchStatus::Failed, true) => "Upload failed at",
+                (TransferBatchStatus::Failed, false) => "Download failed at",
+                (TransferBatchStatus::Paused, true) => "Upload paused at",
+                (TransferBatchStatus::Paused, false) => "Download paused at",
+                (_, true) => "Uploading",
+                (_, false) => "Downloading",
+            };
+            let speed = format_speed(batch.speed_bytes_per_sec);
+            let speed = if speed.is_empty() { speed } else { format!(", {speed}") };
+            // Numbers first: a long folder name must not push them out.
+            let title = format!(
+                "{verb} {} of {} files ({:.0}%{speed}) – {}",
+                batch.completed_files,
+                batch.total_files,
+                batch.overall_progress() * 100.0,
+                batch.title,
+            );
+            let (tone, icon) = match batch.status {
+                TransferBatchStatus::Failed => (Tone::Danger, icons::ERROR),
+                TransferBatchStatus::Paused => (Tone::Neutral, icons::PAUSE),
+                _ if upload => (Tone::Neutral, icons::UPLOAD),
+                _ => (Tone::Neutral, icons::DOWNLOAD),
+            };
+            let (details, clicked) = clickable_banner(ui, "batch", tone, icon, &title, |ui| {
+                ui.spacing_mut().item_spacing.x = SPACE_XS;
+                if batch.status.is_active() {
+                    if Btn::ghost("Pause").small().show(ui).clicked() {
+                        state.pause_batch(&batch.id);
+                    }
+                } else if Btn::ghost("Resume").small().show(ui).clicked() {
+                    state.resume_batch(&batch.id);
+                }
+                Btn::ghost("Details").small().show(ui).clicked()
+            });
+            if details || clicked {
+                state.open_progress_detail(ProgressDetailTarget::Batch(batch.id));
             }
         }
-    }
-    if !open_syncing
-        && state.media_cache_config.enabled
-        && state.background_cache_status.is_running
-        && state
-            .folder_cache_status
-            .as_ref()
-            .is_none_or(|s| !s.is_syncing && s.cached_item_count == 0 && !s.read_only_skipped)
-    {
-        let bg_target = if state.background_cache_status.active_path.is_empty() {
-            format!("{}:/", state.background_cache_status.active_remote)
-        } else {
-            format!(
-                "{}:/{}",
-                state.background_cache_status.active_remote,
-                state.background_cache_status.active_path
-            )
-        };
-        let bg_file_part = if state.background_cache_status.active_file_name.is_empty() {
-            String::new()
-        } else {
-            format!(" • {}", state.background_cache_status.active_file_name)
-        };
-        let bg_queued = state.background_cache_status.queued_folders;
-        let mut open_detail = false;
-        let resp = egui::Frame::new()
-            .fill(palette.bg_card)
-            .inner_margin(egui::Margin::symmetric(10, 4))
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label(
-                        RichText::new(format!(
-                            "Background .img: {}{} ({} queued)",
-                            bg_target, bg_file_part, bg_queued
-                        ))
-                        .small()
-                        .color(palette.text_muted),
-                    );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.small_button("Details ›").clicked() {
-                            open_detail = true;
-                        }
-                        if ui.small_button("Stop").clicked() {
-                            state.cancel_current_folder_cache_sync();
-                        }
-                    });
-                });
-            })
-            .response;
-        if open_detail || resp.interact(Sense::click()).clicked() {
-            state.open_progress_detail(crate::models::ProgressDetailTarget::MediaCache);
+
+        if let Some(stream) = stream {
+            let title = format!("Streaming {}", stream.file_name);
+            banner(ui, "stream", Tone::Neutral, icons::STREAM, &title, None, |ui| {
+                ui.spacing_mut().item_spacing.x = SPACE_XS;
+                if Btn::ghost("Copy URL").small().show(ui).clicked() {
+                    ctx.copy_text(stream.url.clone());
+                    state.status_message = Some("Copied stream URL".to_string());
+                }
+                if Btn::ghost("Stop").small().show(ui).clicked() {
+                    state.stop_active_stream();
+                }
+            });
         }
-    }
+
+        // The open folder comes first; the background queue shows while that is idle.
+        let mut open_detail = false;
+        if let Some(status) = folder_cache {
+            let (tone, icon, title) = if status.is_syncing {
+                let mut title = format!(
+                    "Caching {} of {} pictures and videos",
+                    status.processed_count, status.total_to_process
+                );
+                if !status.current_file_name.is_empty() {
+                    title = format!("{title} – {}", status.current_file_name);
+                }
+                (Tone::Neutral, icons::CACHE, title)
+            } else if status.read_only_skipped {
+                let title = "Media cache skipped: this storage is read-only".to_string();
+                (Tone::Warn, icons::WARNING, title)
+            } else {
+                let mut title = format!(
+                    "{} cached in .img ({}), saves about {} per view",
+                    count(status.cached_item_count, "file"),
+                    format_bytes(status.total_cached_bytes),
+                    format_bytes(status.saved_bytes()),
+                );
+                if background.is_running {
+                    let folder = folder_label(&background.active_remote, &background.active_path);
+                    title = format!(
+                        "{title}. Now caching {folder}, {} queued",
+                        background.queued_folders
+                    );
+                }
+                (Tone::Neutral, icons::CACHE, title)
+            };
+            let (details, clicked) = clickable_banner(ui, "cache", tone, icon, &title, |ui| {
+                ui.spacing_mut().item_spacing.x = SPACE_XS;
+                if status.is_syncing {
+                    if Btn::ghost("Stop").small().show(ui).clicked() {
+                        state.cancel_current_folder_cache_sync();
+                    }
+                } else if Btn::ghost("Options").small().show(ui).clicked() {
+                    dialogs.open_media_cache(&state.media_cache_config);
+                }
+                Btn::ghost("Details").small().show(ui).clicked()
+            });
+            open_detail |= details || clicked;
+        }
+        if show_background {
+            let mut title = format!(
+                "Caching {} in the background, {} queued",
+                folder_label(&background.active_remote, &background.active_path),
+                background.queued_folders
+            );
+            if !background.active_file_name.is_empty() {
+                title = format!("{title} – {}", background.active_file_name);
+            }
+            let (details, clicked) = clickable_banner(ui, "background", Tone::Neutral, icons::CACHE, &title, |ui| {
+                ui.spacing_mut().item_spacing.x = SPACE_XS;
+                if Btn::ghost("Stop").small().show(ui).clicked() {
+                    state.cancel_current_folder_cache_sync();
+                }
+                Btn::ghost("Details").small().show(ui).clicked()
+            });
+            open_detail |= details || clicked;
+        }
+        if open_detail {
+            state.open_progress_detail(ProgressDetailTarget::MediaCache);
+        }
+    });
 }
 
 fn handle_entry_pointer_interaction(
@@ -1011,6 +1033,218 @@ fn handle_entry_pointer_interaction(
     }
 }
 
+/// Horizontal extents of the list columns within the page gutter. Type and then Modified drop out
+/// when the window gets narrow.
+struct ListColumns {
+    icon_x: f32,
+    name: egui::Rangef,
+    size: egui::Rangef,
+    modified: Option<egui::Rangef>,
+    kind: Option<egui::Rangef>,
+}
+
+/// Side of the box that holds a row's icon or thumbnail.
+const ROW_THUMB: f32 = 28.0;
+
+impl ListColumns {
+    fn new(content: egui::Rangef) -> Self {
+        let w = content.span();
+        let mut right = content.max - CONTROL_H_SM - SPACE_SM;
+        let mut column = |width: f32, gap: f32| {
+            let range = egui::Rangef::new(right - width, right);
+            right -= width + gap;
+            range
+        };
+        let kind = (w >= 760.0).then(|| column(136.0, SPACE_LG));
+        let modified = (w >= 580.0).then(|| column(132.0, 24.0));
+        let size = column(72.0, SPACE_LG);
+        let icon_x = content.min + 18.0 + SPACE_MD;
+        Self {
+            icon_x,
+            name: egui::Rangef::new(icon_x + ROW_THUMB + SPACE_MD, right),
+            size,
+            modified,
+            kind,
+        }
+    }
+}
+
+fn format_modified(millis: i64) -> Option<String> {
+    if millis <= 0 {
+        return None;
+    }
+    let time = chrono::DateTime::from_timestamp_millis(millis)?.with_timezone(&chrono::Local);
+    Some(time.format("%-d %b %Y, %H:%M").to_string())
+}
+
+/// What a file is in everyday words; the MIME type is in the tooltip.
+fn type_label(entry: &FileEntry) -> String {
+    let ext = file_extension_lower(&entry.name);
+    let known = match ext.as_str() {
+        _ if entry.is_dir => "Folder",
+        "jpg" | "jpeg" => "JPEG image",
+        "webp" => "WebP image",
+        "heic" | "heif" => "HEIC image",
+        "tif" | "tiff" => "TIFF image",
+        "mov" => "QuickTime video",
+        "webm" => "WebM video",
+        "ogg" | "opus" => "Ogg audio",
+        "md" | "markdown" => "Markdown",
+        "txt" => "Plain text",
+        "log" => "Log file",
+        "doc" | "docx" => "Word document",
+        "xls" | "xlsx" => "Excel spreadsheet",
+        "ods" => "Spreadsheet",
+        "ppt" | "pptx" => "PowerPoint slides",
+        "odp" => "Presentation",
+        "odt" => "Text document",
+        "epub" => "E-book",
+        "gz" | "tgz" => "Gzip archive",
+        "pqrclone" => "Encrypted backup",
+        "py" => "Python code",
+        "rs" => "Rust code",
+        "js" | "jsx" => "JavaScript code",
+        "tsx" => "TypeScript code",
+        "sh" => "Shell script",
+        _ => "",
+    };
+    if !known.is_empty() {
+        return known.to_owned();
+    }
+    let noun = match FileKind::of(entry) {
+        FileKind::Image => "image",
+        FileKind::Video => "video",
+        FileKind::Audio => "audio",
+        FileKind::Archive => "archive",
+        FileKind::Document => "document",
+        _ => "file",
+    };
+    if ext.is_empty() || ext.chars().count() > 6 {
+        let mut chars = noun.chars();
+        let first = chars.next().map(|c| c.to_ascii_uppercase());
+        return first.into_iter().chain(chars).collect();
+    }
+    format!("{} {noun}", ext.to_uppercase())
+}
+
+/// Lines with everything the columns show or leave out.
+fn entry_details(entry: &FileEntry) -> String {
+    let mut lines = Vec::new();
+    if entry.is_dir {
+        lines.push("Folder".to_owned());
+    } else {
+        lines.push(format!("{} ({})", type_label(entry), entry.mime_type));
+        lines.push(format_bytes(entry.size));
+    }
+    if let Some(modified) = format_modified(entry.mod_time_millis) {
+        lines.push(format!("Modified {modified}"));
+    }
+    lines.join("\n")
+}
+
+/// Texture coordinates of the centred square of a picture with this aspect ratio.
+fn square_uv(aspect: f32) -> Rect {
+    let half = if aspect > 1.0 {
+        vec2(0.5 / aspect, 0.5)
+    } else {
+        vec2(0.5, 0.5 * aspect)
+    };
+    Rect::from_center_size(pos2(0.5, 0.5), half * 2.0)
+}
+
+const FULL_UV: Rect = Rect {
+    min: pos2(0.0, 0.0),
+    max: pos2(1.0, 1.0),
+};
+
+fn paint_picture(
+    ui: &egui::Ui,
+    rect: Rect,
+    radius: CornerRadius,
+    texture: &TextureHandle,
+    uv: Rect,
+    alpha: f32,
+) {
+    let tint = with_alpha(Color32::WHITE, alpha);
+    let shape = egui::epaint::RectShape::filled(rect, radius, tint).with_texture(texture.id(), uv);
+    ui.painter().add(shape);
+}
+
+/// The square thumbnail of an entry, or the icon of its type centred in the same box.
+fn paint_entry_icon(
+    ui: &egui::Ui,
+    rect: Rect,
+    entry: &FileEntry,
+    texture: Option<&(TextureHandle, f32)>,
+    icon_size: f32,
+    alpha: f32,
+) {
+    let p = ThemePalette::of(ui);
+    if let Some((tex, aspect)) = texture {
+        paint_picture(ui, rect, CornerRadius::same(6), tex, square_uv(*aspect), alpha);
+        if is_video_entry(entry) {
+            ui.painter().circle_filled(rect.center(), 9.0, p.media_scrim);
+            paint_icon(ui, rect.center(), icons::PLAY, 10.0, p.on_media);
+        }
+    } else {
+        let (icon, color) = icons::icon_for_entry(entry, &p);
+        paint_icon(ui, rect.center(), icon, icon_size, with_alpha(color, alpha));
+    }
+}
+
+/// Opacity of entries that were cut and wait to be pasted.
+fn cut_alpha(state: &DesktopAppState, entry: &FileEntry) -> f32 {
+    if state.is_path_cut(&entry.path) {
+        0.5
+    } else {
+        1.0
+    }
+}
+
+/// Whether the dragged entries hover over this folder; remembers it as the drop target.
+fn is_drop_target(
+    ui: &egui::Ui,
+    rect: Rect,
+    entry: &FileEntry,
+    state: &DesktopAppState,
+    pending_drop_folder: &mut Option<(String, String)>,
+) -> bool {
+    let hit = entry.is_dir
+        && state.dragging_entries.as_ref().is_some_and(|dragged| {
+            let pointer = ui.input(|i| i.pointer.interact_pos());
+            pointer.is_some_and(|p| rect.intersect(ui.clip_rect()).contains(p))
+                && can_drop_onto_folder(dragged, &entry.path)
+        });
+    if hit {
+        *pending_drop_folder = Some((entry.path.clone(), entry.name.clone()));
+    }
+    hit
+}
+
+fn render_list_header(ui: &mut egui::Ui) {
+    let p = ThemePalette::of(ui);
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::hover());
+    let content = rect.shrink2(vec2(GUTTER, 0.0));
+    let cols = ListColumns::new(content.x_range());
+    let label = |x: egui::Rangef, text: &str, align| {
+        let r = Rect::from_x_y_ranges(x, rect.y_range());
+        paint_text(ui, r, text, medium(FONT_BADGE), p.text_muted, align);
+    };
+    label(egui::Rangef::new(cols.icon_x, cols.name.max), "Name", Align::Min);
+    label(cols.size, "Size", Align::Max);
+    if let Some(x) = cols.modified {
+        label(x, "Modified", Align::Min);
+    }
+    if let Some(x) = cols.kind {
+        label(x, "Type", Align::Min);
+    }
+    ui.painter().hline(
+        content.x_range(),
+        rect.bottom() - 0.5,
+        Stroke::new(1.0_f32, p.border_subtle),
+    );
+}
+
 fn render_list_view(
     ui: &mut egui::Ui,
     state: &mut DesktopAppState,
@@ -1019,238 +1253,65 @@ fn render_list_view(
     visible: &[FileEntry],
     pending_drop_folder: &mut Option<(String, String)>,
 ) {
-    let palette = ThemePalette::for_mode(state.theme_mode);
-    let pointer_pos = ui.input(|i| i.pointer.interact_pos());
     let remote = state.current_remote.clone();
     let current_path = state.current_path.clone();
 
+    render_list_header(ui);
     egui::ScrollArea::vertical()
         .id_salt("explorer_list_scroll")
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            ui.add_space(4.0);
+            ui.spacing_mut().item_spacing.y = 0.0;
+            ui.add_space(SPACE_XS);
             for entry in visible {
-                ui.push_id(&entry.path, |ui| {
-                    let is_selected = state.selected_paths.contains(&entry.path);
-                    let is_cut = state.is_path_cut(&entry.path);
-                    let cached_rec = state.current_folder_cache_manifest.entries.get(&entry.name);
-                    let cached_thumb_path = cached_rec
-                        .map(|r| r.preferred_thumbnail_file_name())
-                        .filter(|s| !s.is_empty())
-                        .map(|thumb| join_path(&media_cache_dir_path(&current_path), thumb));
-                    let has_cached = cached_rec.is_some_and(|r| !r.cached_file_name.is_empty());
+                let cached_rec = state.current_folder_cache_manifest.entries.get(&entry.name);
+                let cached_thumb_path = cached_rec
+                    .map(|r| r.preferred_thumbnail_file_name())
+                    .filter(|s| !s.is_empty())
+                    .map(|thumb| join_path(&media_cache_dir_path(&current_path), thumb));
+                let has_cached = cached_rec.is_some_and(|r| !r.cached_file_name.is_empty());
 
-                    let list_thumb_key = if is_image_entry(entry)
-                        || (is_video_entry(entry) && cached_thumb_path.is_some())
-                    {
-                        let (k, ready_or_busy) = state.prepare_thumbnail_key(
-                            &remote,
-                            entry,
-                            64,
-                            cached_thumb_path.as_deref(),
-                        );
-                        if !ready_or_busy && state.in_flight_thumbs.len() < 4 {
-                            Some(state.request_thumbnail(
-                                &remote,
-                                entry,
-                                64,
-                                cached_thumb_path.as_deref(),
-                            ))
-                        } else {
-                            Some(k)
-                        }
+                let thumb_key = if is_image_entry(entry)
+                    || (is_video_entry(entry) && cached_thumb_path.is_some())
+                {
+                    let thumb = cached_thumb_path.as_deref();
+                    let (key, ready_or_busy) =
+                        state.prepare_thumbnail_key(&remote, entry, 64, thumb);
+                    if !ready_or_busy && state.in_flight_thumbs.len() < MAX_THUMBS_IN_FLIGHT {
+                        Some(state.request_thumbnail(&remote, entry, 64, thumb))
                     } else {
-                        None
-                    };
+                        Some(key)
+                    }
+                } else {
+                    None
+                };
 
-                    let row_h = 34.0;
-                    let avail_w = ui.available_width();
-                    let checkbox_w = 26.0;
-                    let menu_w = 46.0;
-                    let body_w = (avail_w - checkbox_w - menu_w - 20.0).max(120.0);
-
-                    ui.horizontal(|ui| {
-                        ui.add_space(6.0);
-                        let mut checked = is_selected;
-                        if ui.checkbox(&mut checked, "").changed() {
-                            state.toggle_selection(entry);
-                        }
-
-                        // Full-row interactive hit target (single-click select, double-click open/navigate,
-                        // right-click context menu, drag-and-drop move — ZERO dead zones!)
-                        let (body_rect, body_resp) = ui.allocate_exact_size(
-                            Vec2::new(body_w, row_h),
-                            Sense::click_and_drag(),
-                        );
-
-                        let is_drop_target = entry.is_dir
-                            && state.dragging_entries.as_ref().is_some_and(|dragged| {
-                                pointer_pos.is_some_and(|p| body_rect.contains(p))
-                                    && can_drop_onto_folder(dragged, &entry.path)
-                            });
-                        if is_drop_target {
-                            *pending_drop_folder =
-                                Some((entry.path.clone(), entry.name.clone()));
-                        }
-
-                        let painter = ui.painter_at(body_rect);
-                        let row_bg = if is_drop_target {
-                            palette.teal_banner_bg
-                        } else if is_selected {
-                            palette.selection_bg
-                        } else if body_resp.hovered() {
-                            if palette.is_dark {
-                                Color32::from_rgba_unmultiplied(148, 163, 184, 20)
-                            } else {
-                                Color32::from_rgba_unmultiplied(15, 23, 42, 12)
-                            }
-                        } else {
-                            Color32::TRANSPARENT
-                        };
-                        if row_bg != Color32::TRANSPARENT {
-                            painter.rect_filled(body_rect, CornerRadius::same(6), row_bg);
-                        }
-                        if is_drop_target {
-                            painter.rect_stroke(
-                                body_rect,
-                                CornerRadius::same(6),
-                                Stroke::new(1.5_f32, palette.accent_teal),
-                                egui::StrokeKind::Inside,
-                            );
-                        }
-
-                        let dim = |c: Color32| {
-                            if is_cut {
-                                Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), 130)
-                            } else {
-                                c
-                            }
-                        };
-
-                        let cy = body_rect.center().y;
-                        let thumb_tex = list_thumb_key.as_ref().and_then(|k| textures.get(k));
-                        if let Some((tex, tex_ar)) = thumb_tex {
-                            let thumb_rect = egui::Rect::from_min_size(
-                                egui::pos2(body_rect.left() + 6.0, cy - 12.0),
-                                Vec2::splat(24.0),
-                            );
-                            let uv = if *tex_ar > 1.0 {
-                                let h = 0.5 / *tex_ar;
-                                egui::Rect::from_min_max(
-                                    egui::pos2(0.5 - h, 0.0),
-                                    egui::pos2(0.5 + h, 1.0),
-                                )
-                            } else {
-                                let h = 0.5 * *tex_ar;
-                                egui::Rect::from_min_max(
-                                    egui::pos2(0.0, 0.5 - h),
-                                    egui::pos2(1.0, 0.5 + h),
-                                )
-                            };
-                            painter.image(
-                                tex.id(),
-                                thumb_rect,
-                                uv,
-                                if is_cut {
-                                    Color32::from_rgba_unmultiplied(255, 255, 255, 130)
-                                } else {
-                                    Color32::WHITE
-                                },
-                            );
-                        } else {
-                            let (icon, tint) = icon_badge_for(entry);
-                            painter.text(
-                                egui::pos2(body_rect.left() + 8.0, cy),
-                                Align2::LEFT_CENTER,
-                                icon,
-                                FontId::proportional(15.0),
-                                dim(tint),
-                            );
-                        }
-
-                        let name_color = dim(if entry.is_dir {
-                            palette.accent_primary
-                        } else {
-                            palette.text_primary
-                        });
-                        let meta = if entry.is_dir {
-                            "Folder".to_string()
-                        } else {
-                            format!("{} • {}", format_bytes(entry.size), entry.mime_type)
-                        };
-                        let meta_max_w = (body_rect.width() * 0.42).max(90.0);
-                        let meta_galley = single_line_ellipsis_galley(
-                            &painter,
-                            &meta,
-                            FontId::proportional(crate::theme::FONT_ROW_META),
-                            dim(palette.text_muted),
-                            meta_max_w,
-                        );
-                        let meta_x = (body_rect.right() - meta_galley.size().x - 10.0)
-                            .max(body_rect.left() + 140.0);
-                        painter.galley(
-                            egui::pos2(meta_x, cy - meta_galley.size().y * 0.5),
-                            meta_galley,
-                            dim(palette.text_muted),
-                        );
-
-                        let badge_reserve = if has_cached { 42.0 } else { 0.0 };
-                        let max_name_w = (meta_x - body_rect.left() - 46.0 - badge_reserve).max(40.0);
-                        let name_galley = single_line_ellipsis_galley(
-                            &painter,
-                            &entry.name,
-                            FontId::proportional(crate::theme::FONT_ROW_TITLE),
-                            name_color,
-                            max_name_w,
-                        );
-                        let name_x = body_rect.left() + 36.0;
-                        let name_w = name_galley.size().x;
-                        painter.galley(
-                            egui::pos2(name_x, cy - name_galley.size().y * 0.5),
-                            name_galley,
-                            name_color,
-                        );
-
-                        if has_cached {
-                            let badge_x = (name_x + name_w + 8.0).min(meta_x - 40.0);
-                            let badge_rect = egui::Rect::from_min_size(
-                                egui::pos2(badge_x, cy - 8.0),
-                                Vec2::new(32.0, 16.0),
-                            );
-                            painter.rect_filled(
-                                badge_rect,
-                                CornerRadius::same(4),
-                                Color32::from_rgba_unmultiplied(16, 185, 129, 36),
-                            );
-                            painter.text(
-                                badge_rect.center(),
-                                Align2::CENTER_CENTER,
-                                ".img",
-                                FontId::proportional(crate::theme::FONT_BADGE),
-                                palette.accent_teal,
-                            );
-                        }
-
-                        handle_entry_pointer_interaction(&body_resp, entry, visible, state);
-
-                        body_resp.context_menu(|ui| {
-                            render_entry_action_menu(ui, entry, has_cached, state, dialogs);
-                        });
-
-                        // Unique per-row three-dots menu button (isolated inside ui.push_id(&entry.path))
-                        ui.menu_button("•••", |ui| {
-                            render_entry_action_menu(ui, entry, has_cached, state, dialogs);
-                        });
-                    });
-
-                    ui.separator();
-                });
+                let size = vec2(ui.available_width(), ROW_H);
+                let (row, _) = ui.allocate_exact_size(size, Sense::hover());
+                if !ui.is_rect_visible(row) {
+                    // As many ids as a visible row takes, so that open menus survive scrolling.
+                    ui.skip_ahead_auto_ids(1);
+                    continue;
+                }
+                let texture = thumb_key.as_ref().and_then(|k| textures.get(k));
+                render_list_row(
+                    ui,
+                    row,
+                    entry,
+                    visible,
+                    has_cached,
+                    texture,
+                    state,
+                    dialogs,
+                    pending_drop_folder,
+                );
             }
 
-            // Clickable empty space below rows: single-click clears selection, right-click opens folder menu
+            // Empty space below the rows: a click clears the selection, a right click opens the
+            // folder menu.
             let remaining = ui.available_size();
-            let tail_h = remaining.y.max(48.0);
-            let tail_resp = ui.allocate_response(Vec2::new(remaining.x.max(100.0), tail_h), Sense::click());
+            let tail = vec2(remaining.x.max(100.0), remaining.y.max(48.0));
+            let tail_resp = ui.allocate_response(tail, Sense::click());
             if tail_resp.clicked() && state.dragging_entries.is_none() {
                 state.clear_selection();
             }
@@ -1260,7 +1321,127 @@ fn render_list_view(
         });
 }
 
-const MAX_GRID_THUMBS_IN_FLIGHT: usize = 4;
+/// One row. All of it selects on click, opens on double click, opens the menu on right click and
+/// starts a drag; the check box and the menu button sit on top.
+#[allow(clippy::too_many_arguments)]
+fn render_list_row(
+    ui: &mut egui::Ui,
+    row: Rect,
+    entry: &FileEntry,
+    visible: &[FileEntry],
+    has_cached: bool,
+    texture: Option<&(TextureHandle, f32)>,
+    state: &mut DesktopAppState,
+    dialogs: &mut ExplorerDialogState,
+    pending_drop_folder: &mut Option<(String, String)>,
+) {
+    let p = ThemePalette::of(ui);
+    let is_selected = state.selected_paths.contains(&entry.path);
+    let id = Id::new(("explorer_row", &entry.path));
+    let resp = ui.interact(row, id, Sense::click_and_drag());
+
+    // The highlight reaches a little past the gutter so that its content stays on it.
+    let bg = row.shrink2(vec2(GUTTER - SPACE_SM, 1.0));
+    paint_row_bg(ui, bg, &resp, is_selected);
+    if is_drop_target(ui, row, entry, state, pending_drop_folder) {
+        ui.painter().rect_filled(bg, RADIUS_CONTROL, p.selection_bg);
+        mark_drop_target(ui, bg);
+    }
+
+    let content = row.shrink2(vec2(GUTTER, 0.0));
+    let cols = ListColumns::new(content.x_range());
+    let cy = row.center().y;
+    let alpha = cut_alpha(state, entry);
+
+    let icon_rect =
+        Rect::from_min_size(pos2(cols.icon_x, cy - ROW_THUMB * 0.5), Vec2::splat(ROW_THUMB));
+    paint_entry_icon(ui, icon_rect, entry, texture, FONT_ICON_ROW, alpha);
+
+    let cached_w = if has_cached { 22.0 } else { 0.0 };
+    let name = elided_galley(
+        ui.painter(),
+        &entry.name,
+        regular(FONT_ROW_TITLE),
+        with_alpha(p.text_primary, alpha),
+        cols.name.span() - cached_w,
+    );
+    let name_right = cols.name.min + name.size().x;
+    let name_elided = name.elided;
+    let name_pos = pos2(cols.name.min, cy - name.size().y * 0.5);
+    ui.painter().galley(name_pos, name, p.text_primary);
+    if has_cached {
+        paint_icon(ui, pos2(name_right + 15.0, cy), icons::CACHE, 14.0, p.text_faint);
+    }
+
+    let meta_color = with_alpha(p.text_muted, alpha);
+    let meta = |x: egui::Rangef, text: &str, align| {
+        let rect = Rect::from_x_y_ranges(x, row.y_range());
+        paint_text(ui, rect, text, regular(FONT_ROW_META), meta_color, align);
+    };
+    if !entry.is_dir {
+        meta(cols.size, &format_bytes(entry.size), Align::Max);
+    }
+    if let (Some(x), Some(time)) = (cols.modified, format_modified(entry.mod_time_millis)) {
+        meta(x, &time, Align::Min);
+    }
+    if let Some(x) = cols.kind {
+        meta(x, &type_label(entry), Align::Min);
+    }
+
+    handle_entry_pointer_interaction(&resp, entry, visible, state);
+    resp.context_menu(|ui| {
+        menu_style(ui);
+        render_entry_action_menu(ui, entry, has_cached, state, dialogs);
+    });
+    let hovered = resp.contains_pointer();
+    if hovered && state.dragging_entries.is_none() {
+        let pointer_x = resp.hover_pos().map_or(0.0, |pos| pos.x);
+        if pointer_x > cols.name.max {
+            resp.on_hover_text_at_pointer(entry_details(entry));
+        } else if pointer_x > cols.name.min && pointer_x > name_right && has_cached {
+            if pointer_x < name_right + 24.0 {
+                resp.on_hover_text_at_pointer("A small copy for fast viewing is cached in .img");
+            }
+        } else if pointer_x > cols.name.min && name_elided {
+            resp.on_hover_text_at_pointer(&entry.name);
+        }
+    }
+
+    let mut controls = ui.new_child(
+        UiBuilder::new()
+            .max_rect(row)
+            .layout(Layout::left_to_right(Align::Center))
+            .id_salt(("explorer_row_controls", &entry.path)),
+    );
+    let quiet = !is_selected && !hovered;
+    controls.scope_builder(
+        UiBuilder::new().max_rect(Rect::from_center_size(
+            pos2(content.left() + 9.0, cy),
+            Vec2::splat(CONTROL_H_SM),
+        )),
+        |ui| {
+            if quiet {
+                ui.multiply_opacity(0.7);
+            }
+            if checkbox(ui, is_selected).clicked() {
+                state.toggle_selection(entry);
+            }
+        },
+    );
+    controls.scope_builder(
+        UiBuilder::new().max_rect(Rect::from_center_size(
+            pos2(content.right() - CONTROL_H_SM * 0.5, cy),
+            Vec2::splat(CONTROL_H_SM),
+        )),
+        |ui| {
+            Btn::icon_only(BtnKind::Ghost, icons::MORE, "More actions").small().menu(ui, |ui| {
+                render_entry_action_menu(ui, entry, has_cached, state, dialogs);
+            });
+        },
+    );
+}
+
+const MAX_THUMBS_IN_FLIGHT: usize = 4;
 
 fn partition_grid_indices(entries: &[FileEntry]) -> (Vec<usize>, Vec<usize>) {
     let mut picture_indices = Vec::new();
@@ -1275,74 +1456,9 @@ fn partition_grid_indices(entries: &[FileEntry]) -> (Vec<usize>, Vec<usize>) {
     (picture_indices, other_indices)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn render_masonry_section(
-    ui: &mut egui::Ui,
-    section_indices: &[usize],
-    visible: &[FileEntry],
-    col_w: f32,
-    cols: usize,
-    spacing: f32,
-    label_h: f32,
-    corner: CornerRadius,
-    tile_keys: &[Option<String>],
-    tile_cached_flags: &[bool],
-    tile_aspects: &[f32],
-    textures: &HashMap<String, (TextureHandle, f32)>,
-    state: &mut DesktopAppState,
-    dialogs: &mut ExplorerDialogState,
-    pending_drop_folder: &mut Option<(String, String)>,
-) {
-    if section_indices.is_empty() {
-        return;
-    }
-    let section_heights: Vec<f32> = section_indices
-        .iter()
-        .map(|&idx| (col_w / tile_aspects[idx].max(0.25)) + label_h)
-        .collect();
-    let buckets = assign_masonry_columns(&section_heights, cols, spacing);
-
-    ui.horizontal_top(|ui| {
-        ui.spacing_mut().item_spacing.x = spacing;
-        for col_local_indices in &buckets {
-            ui.allocate_ui_with_layout(
-                Vec2::new(col_w, 0.0),
-                Layout::top_down(Align::Min),
-                |ui| {
-                    ui.spacing_mut().item_spacing.y = spacing;
-                    for &local_i in col_local_indices {
-                        let idx = section_indices[local_i];
-                        let entry = &visible[idx];
-                        let key_opt = &tile_keys[idx];
-                        let has_cached = tile_cached_flags[idx];
-                        let aspect = tile_aspects[idx];
-                        render_masonry_tile(
-                            ui,
-                            entry,
-                            visible,
-                            col_w,
-                            aspect,
-                            corner,
-                            key_opt.as_deref(),
-                            has_cached,
-                            textures,
-                            state,
-                            dialogs,
-                            pending_drop_folder,
-                        );
-                    }
-                },
-            );
-        }
-    });
-}
-
-/// Uncropped Masonry Grid Viewer: starts with pictures at the top and works its way down
-/// across N configurable columns separated by exact `spacing_px` margins, followed below by
-/// any videos, subfolders, and other files. Thumbnails are also loaded progressively from top to bottom.
-#[allow(clippy::too_many_arguments)]
+/// Uncropped masonry grid: pictures (and videos with a poster) first, then folders and other files
+/// as compact tiles. Thumbnails load progressively from top to bottom.
 fn render_masonry_grid(
-    _ctx: &egui::Context,
     ui: &mut egui::Ui,
     state: &mut DesktopAppState,
     dialogs: &mut ExplorerDialogState,
@@ -1365,21 +1481,12 @@ fn render_masonry_grid(
     let remote = state.current_remote.clone();
     let current_path = state.current_path.clone();
 
-    let (picture_indices, other_indices) = partition_grid_indices(visible);
+    let (mut picture_indices, mut other_indices) = partition_grid_indices(visible);
 
     let mut tile_keys: Vec<Option<String>> = vec![None; visible.len()];
     let mut tile_cached_flags: Vec<bool> = vec![false; visible.len()];
     let mut tile_aspects: Vec<f32> = vec![1.0; visible.len()];
     let mut pending_thumb_requests: Vec<(usize, Option<String>)> = Vec::new();
-
-    let avail_w = (ui.available_width() - spacing * 2.0 - 10.0).max(120.0);
-    let total_gap = spacing * (cols.saturating_sub(1) as f32);
-    let col_w = ((avail_w - total_gap) / cols as f32).max(64.0);
-    let label_h = if cfg.show_labels {
-        if cols <= 3 { 38.0 } else { 24.0 }
-    } else {
-        0.0
-    };
 
     // Prepare metadata & thumbnail keys starting strictly with the top Pictures section,
     // then working down into Videos/Folders/Other items below.
@@ -1437,14 +1544,13 @@ fn render_masonry_grid(
             }
         } else {
             tile_keys[idx] = None;
-            tile_aspects[idx] = if entry.is_dir { 2.4 } else { 2.0 };
         }
     }
 
-    // Dispatch uncached thumbnails strictly from top to bottom up to MAX_GRID_THUMBS_IN_FLIGHT
+    // Dispatch uncached thumbnails strictly from top to bottom up to MAX_THUMBS_IN_FLIGHT
     // so upper-row pictures always render first before lower items compete for I/O.
     for (idx, cached_thumb_path) in pending_thumb_requests {
-        if state.in_flight_thumbs.len() >= MAX_GRID_THUMBS_IN_FLIGHT {
+        if state.in_flight_thumbs.len() >= MAX_THUMBS_IN_FLIGHT {
             break;
         }
         let entry = &visible[idx];
@@ -1460,372 +1566,348 @@ fn render_masonry_grid(
         tile_keys[idx] = Some(key);
     }
 
-    let corner = if cfg.spacing_px == 0 {
-        CornerRadius::ZERO
-    } else {
-        CornerRadius::same(10)
+    // Videos with a poster are pictures too: they follow the images.
+    other_indices.retain(|&idx| {
+        let has_poster = tile_keys[idx].is_some();
+        if has_poster {
+            picture_indices.push(idx);
+        }
+        !has_poster
+    });
+
+    // Full screen is edge to edge; otherwise the grid keeps to the page gutter.
+    let side = if is_fullscreen { spacing } else { GUTTER };
+    let margin = Margin {
+        left: side as i8,
+        right: side as i8,
+        top: if is_fullscreen { side as i8 } else { 2 },
+        bottom: if is_fullscreen { side as i8 } else { SPACE_LG as i8 },
     };
 
     egui::ScrollArea::vertical()
         .id_salt("explorer_masonry_grid_scroll")
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            let pad_bottom = if is_fullscreen { spacing } else { 24.0 };
-            egui::Frame::new()
-                .inner_margin(egui::Margin {
-                    left: spacing.round() as i8,
-                    right: spacing.round() as i8,
-                    top: spacing.round() as i8,
-                    bottom: pad_bottom.round() as i8,
-                })
-                .show(ui, |ui| {
-                    if !picture_indices.is_empty() {
-                        render_masonry_section(
-                            ui,
-                            &picture_indices,
-                            visible,
-                            col_w,
-                            cols,
-                            spacing,
-                            label_h,
-                            corner,
-                            &tile_keys,
-                            &tile_cached_flags,
-                            &tile_aspects,
-                            textures,
-                            state,
-                            dialogs,
-                            pending_drop_folder,
+            Frame::new().inner_margin(margin).show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                let avail = ui.available_width();
+                let media_of = |idx: usize| TileMedia {
+                    texture: tile_keys[idx].as_ref().and_then(|k| textures.get(k)),
+                    has_cached: tile_cached_flags[idx],
+                };
+
+                if !picture_indices.is_empty() {
+                    let total_gap = spacing * (cols as f32 - 1.0);
+                    let col_w = ((avail - total_gap) / cols as f32).max(48.0);
+                    let style = TileStyle {
+                        col_w,
+                        radius: if cfg.spacing_px == 0 { CornerRadius::ZERO } else { RADIUS_CARD },
+                        caption_h: match cfg.show_labels {
+                            true if col_w >= 200.0 => 52.0,
+                            true => 32.0,
+                            false => 0.0,
+                        },
+                    };
+                    let heights: Vec<f32> = picture_indices
+                        .iter()
+                        .map(|&idx| media_height(col_w, tile_aspects[idx]) + style.caption_h)
+                        .collect();
+                    let buckets = assign_masonry_columns(&heights, cols, spacing);
+                    let mut tiles = Vec::with_capacity(heights.len());
+                    let mut total_h = 0.0_f32;
+                    for (col, bucket) in buckets.iter().enumerate() {
+                        let x = col as f32 * (col_w + spacing);
+                        let mut y = 0.0;
+                        for &i in bucket {
+                            let rect = Rect::from_min_size(pos2(x, y), vec2(col_w, heights[i]));
+                            total_h = total_h.max(rect.bottom());
+                            tiles.push((picture_indices[i], rect));
+                            y = rect.bottom() + spacing;
+                        }
+                    }
+                    let (area, _) = ui.allocate_exact_size(vec2(avail, total_h), Sense::hover());
+                    for (idx, rect) in tiles {
+                        let rect = rect.translate(area.min.to_vec2());
+                        if !ui.is_rect_visible(rect) {
+                            ui.skip_ahead_auto_ids(1);
+                            continue;
+                        }
+                        let media = media_of(idx);
+                        let entry = &visible[idx];
+                        render_masonry_tile(
+                            ui, rect, entry, visible, &media, &style, state, dialogs,
                         );
                     }
+                }
 
-                    if !picture_indices.is_empty() && !other_indices.is_empty() {
-                        ui.add_space((spacing * 1.25).max(8.0));
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new("Folders & Other Files")
-                                    .size(11.5)
-                                    .color(ThemePalette::for_mode(state.theme_mode).text_muted),
-                            );
-                        });
-                        ui.add_space((spacing * 0.5).max(4.0));
+                if other_indices.is_empty() {
+                    return;
+                }
+                if !picture_indices.is_empty() {
+                    ui.add_space(SPACE_LG);
+                    section_title(ui, "Folders and other files", Some(other_indices.len()));
+                    ui.add_space(SPACE_SM);
+                }
+                // As many columns as chosen for the pictures, as long as names stay readable.
+                let gap = spacing.clamp(SPACE_SM, SPACE_LG);
+                let fit = |min_w: f32| ((avail + gap) / (min_w + gap)).floor().max(1.0) as usize;
+                let cols = cols.clamp(fit(340.0), fit(210.0));
+                let w = (avail - gap * (cols as f32 - 1.0)) / cols as f32;
+                let rows = other_indices.len().div_ceil(cols) as f32;
+                let total_h = rows * (COMPACT_TILE_H + gap) - gap;
+                let (area, _) = ui.allocate_exact_size(vec2(avail, total_h), Sense::hover());
+                for (i, &idx) in other_indices.iter().enumerate() {
+                    let offset = vec2(
+                        (i % cols) as f32 * (w + gap),
+                        (i / cols) as f32 * (COMPACT_TILE_H + gap),
+                    );
+                    let rect = Rect::from_min_size(area.min + offset, vec2(w, COMPACT_TILE_H));
+                    if !ui.is_rect_visible(rect) {
+                        ui.skip_ahead_auto_ids(1);
+                        continue;
                     }
-
-                    if !other_indices.is_empty() {
-                        render_masonry_section(
-                            ui,
-                            &other_indices,
-                            visible,
-                            col_w,
-                            cols,
-                            spacing,
-                            label_h,
-                            corner,
-                            &tile_keys,
-                            &tile_cached_flags,
-                            &tile_aspects,
-                            textures,
-                            state,
-                            dialogs,
-                            pending_drop_folder,
-                        );
-                    }
-                });
+                    let media = media_of(idx);
+                    render_compact_tile(
+                        ui,
+                        rect,
+                        &visible[idx],
+                        visible,
+                        &media,
+                        state,
+                        dialogs,
+                        pending_drop_folder,
+                    );
+                }
+            });
         });
 }
 
+/// Height of a picture in a column of this width.
+fn media_height(col_w: f32, aspect: f32) -> f32 {
+    (col_w / aspect.clamp(0.25, 4.0)).max(48.0).round()
+}
+
+/// How the picture tiles of the current grid are drawn.
+struct TileStyle {
+    col_w: f32,
+    radius: CornerRadius,
+    /// Height of the caption; 0 without file names.
+    caption_h: f32,
+}
+
+impl TileStyle {
+    /// Size below the name.
+    fn two_lines(&self) -> bool {
+        self.caption_h > 40.0
+    }
+    /// Menu button inside the caption instead of over the picture.
+    fn caption_menu(&self) -> bool {
+        self.caption_h > 0.0 && self.col_w >= 150.0
+    }
+}
+
+/// What a tile needs to know about its entry besides the entry itself.
+struct TileMedia<'a> {
+    texture: Option<&'a (TextureHandle, f32)>,
+    has_cached: bool,
+}
+
+fn paint_tile_ring(ui: &egui::Ui, rect: Rect, radius: CornerRadius, selected: bool, hovered: bool) {
+    let p = ThemePalette::of(ui);
+    let stroke = if selected {
+        Stroke::new(2.0_f32, p.selection_stroke)
+    } else if hovered {
+        Stroke::new(2.0_f32, p.control_strong)
+    } else if !p.is_dark {
+        // White on near-white needs a hairline, like every card.
+        Stroke::new(1.0_f32, p.border_subtle)
+    } else {
+        return;
+    };
+    ui.painter().rect_stroke(rect, radius, stroke, StrokeKind::Inside);
+}
+
+fn paint_selected_mark(ui: &egui::Ui, center: egui::Pos2, radius: f32) {
+    let p = ThemePalette::of(ui);
+    ui.painter().circle_filled(center, radius, p.accent_primary_btn);
+    paint_icon(ui, center, icons::CHECK, radius * 1.3, p.on_accent);
+}
+
+/// Picture with its whole area visible, name and size below.
 #[allow(clippy::too_many_arguments)]
 fn render_masonry_tile(
     ui: &mut egui::Ui,
+    rect: Rect,
     entry: &FileEntry,
     visible: &[FileEntry],
-    col_w: f32,
-    aspect: f32,
-    corner: CornerRadius,
-    cache_key: Option<&str>,
-    has_cached: bool,
-    textures: &HashMap<String, (TextureHandle, f32)>,
+    media: &TileMedia,
+    style: &TileStyle,
+    state: &mut DesktopAppState,
+    dialogs: &mut ExplorerDialogState,
+) {
+    let p = ThemePalette::of(ui);
+    let is_selected = state.selected_paths.contains(&entry.path);
+    let alpha = cut_alpha(state, entry);
+    let id = Id::new(("explorer_tile", &entry.path));
+    let resp = ui.interact(rect, id, Sense::click_and_drag());
+    let hovered = resp.contains_pointer();
+
+    let fill = if is_selected { p.selection_bg } else { p.bg_card };
+    ui.painter().rect_filled(rect, style.radius, fill);
+
+    let media_rect = rect.with_max_y(rect.bottom() - style.caption_h);
+    let mut media_radius = style.radius;
+    if style.caption_h > 0.0 {
+        media_radius.sw = 0;
+        media_radius.se = 0;
+    }
+    if let Some((tex, _)) = media.texture {
+        paint_picture(ui, media_rect, media_radius, tex, FULL_UV, alpha);
+        if is_video_entry(entry) {
+            let r = if style.col_w < 150.0 { 14.0 } else { 20.0 };
+            ui.painter().circle_filled(media_rect.center(), r, p.media_scrim);
+            paint_icon(ui, media_rect.center(), icons::PLAY, r, p.on_media);
+        }
+    } else {
+        ui.painter().rect_filled(media_rect, media_radius, p.bg_surface_alt);
+        let (icon, color) = icons::icon_for_entry(entry, &p);
+        let size = (style.col_w * 0.18).clamp(20.0, 40.0);
+        paint_icon(ui, media_rect.center(), icon, size, with_alpha(color, alpha));
+    }
+    paint_tile_ring(ui, rect, style.radius, is_selected, hovered);
+    if is_selected {
+        paint_selected_mark(ui, media_rect.left_top() + vec2(18.0, 18.0), 10.0);
+    }
+
+    let caption_menu = style.caption_menu();
+    let mut name_elided = true;
+    if style.caption_h > 0.0 {
+        let caption = rect.with_min_y(media_rect.bottom());
+        let pad = if style.col_w < 150.0 { SPACE_SM } else { SPACE_MD };
+        let menu_w = if caption_menu { CONTROL_H_SM } else { pad - SPACE_XS };
+        let text = egui::Rangef::new(caption.left() + pad, caption.right() - menu_w - SPACE_XS);
+        let line = |cy: f32, text_str: &str, font, color| {
+            let r = Rect::from_x_y_ranges(text, egui::Rangef::new(cy - 10.0, cy + 10.0));
+            paint_text(ui, r, text_str, font, with_alpha(color, alpha), Align::Min)
+        };
+        let cy = caption.center().y;
+        let name_cy = if style.two_lines() { cy - 9.0 } else { cy };
+        name_elided = line(name_cy, &entry.name, medium(13.0), p.text_primary);
+        if style.two_lines() {
+            line(cy + 9.0, &format_bytes(entry.size), regular(FONT_ROW_META), p.text_muted);
+        }
+    }
+
+    handle_entry_pointer_interaction(&resp, entry, visible, state);
+    resp.context_menu(|ui| {
+        menu_style(ui);
+        render_entry_action_menu(ui, entry, media.has_cached, state, dialogs);
+    });
+    if state.dragging_entries.is_none() {
+        let details = entry_details(entry);
+        let tip = if name_elided { format!("{}\n{details}", entry.name) } else { details };
+        resp.on_hover_text_at_pointer(tip);
+    }
+
+    // Without room in the caption the menu button floats over the picture on hover.
+    let button_center = if caption_menu {
+        pos2(rect.right() - SPACE_XS - CONTROL_H_SM * 0.5, rect.bottom() - style.caption_h * 0.5)
+    } else {
+        rect.right_top() + vec2(-20.0, 20.0)
+    };
+    let button = Rect::from_center_size(button_center, Vec2::splat(CONTROL_H_SM));
+    let mut menu_ui = ui.new_child(
+        UiBuilder::new().max_rect(button).id_salt(("explorer_tile_menu", &entry.path)),
+    );
+    if !caption_menu {
+        let open_id = id.with("menu_open");
+        let was_open = ui.data(|d| d.get_temp::<bool>(open_id)).unwrap_or(false);
+        if hovered || was_open {
+            menu_ui.painter().rect_filled(button, RADIUS_CONTROL, p.media_scrim);
+        } else {
+            menu_ui.set_opacity(0.0);
+        }
+        let out = Btn::icon_only(BtnKind::Ghost, icons::MORE, "More actions")
+            .icon_color(p.on_media)
+            .small()
+            .menu(&mut menu_ui, |ui| {
+                render_entry_action_menu(ui, entry, media.has_cached, state, dialogs);
+            });
+        ui.data_mut(|d| d.insert_temp(open_id, out.inner.is_some()));
+    } else {
+        Btn::icon_only(BtnKind::Ghost, icons::MORE, "More actions").small().menu(
+            &mut menu_ui,
+            |ui| render_entry_action_menu(ui, entry, media.has_cached, state, dialogs),
+        );
+    }
+}
+
+/// Height of the tiles for folders and files without a picture.
+const COMPACT_TILE_H: f32 = 60.0;
+
+/// Icon, name and size in one low tile, for folders and files without a picture.
+#[allow(clippy::too_many_arguments)]
+fn render_compact_tile(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    entry: &FileEntry,
+    visible: &[FileEntry],
+    media: &TileMedia,
     state: &mut DesktopAppState,
     dialogs: &mut ExplorerDialogState,
     pending_drop_folder: &mut Option<(String, String)>,
 ) {
-    let palette = ThemePalette::for_mode(state.theme_mode);
-    ui.push_id(&entry.path, |ui| {
-        let is_selected = state.selected_paths.contains(&entry.path);
-        let is_cut = state.is_path_cut(&entry.path);
-        let is_video = is_video_entry(entry);
-        let cols = state.grid_config.columns;
-        let show_labels = state.grid_config.show_labels;
-        let media_h = (col_w / aspect.clamp(0.25, 4.0)).max(48.0);
-        let pointer_pos = ui.input(|i| i.pointer.interact_pos());
+    let p = ThemePalette::of(ui);
+    let is_selected = state.selected_paths.contains(&entry.path);
+    let alpha = cut_alpha(state, entry);
+    let id = Id::new(("explorer_tile", &entry.path));
+    let resp = ui.interact(rect, id, Sense::click_and_drag());
+    let is_target = is_drop_target(ui, rect, entry, state, pending_drop_folder);
 
-        let is_drop_target_preview = entry.is_dir
-            && state.dragging_entries.as_ref().is_some_and(|dragged| {
-                can_drop_onto_folder(dragged, &entry.path)
-            });
+    let fill = if is_selected || is_target { p.selection_bg } else { p.bg_card };
+    ui.painter().rect_filled(rect, RADIUS_CARD, fill);
+    let selected = is_selected || is_target;
+    paint_tile_ring(ui, rect, RADIUS_CARD, selected, resp.contains_pointer());
 
-        let border = if is_selected {
-            Stroke::new(2.0_f32, palette.selection_stroke)
-        } else {
-            Stroke::new(1.0_f32, palette.border_subtle)
-        };
-        let card_fill = if is_selected {
-            palette.selection_bg
-        } else {
-            palette.bg_card
-        };
+    let cy = rect.center().y;
+    let icon_rect = Rect::from_center_size(pos2(rect.left() + 30.0, cy), Vec2::splat(36.0));
+    paint_entry_icon(ui, icon_rect, entry, media.texture, 26.0, alpha);
+    if is_selected {
+        paint_selected_mark(ui, icon_rect.right_bottom() - Vec2::splat(6.0), 8.0);
+    }
 
-        let _card_resp = egui::Frame::new()
-            .fill(card_fill)
-            .stroke(border)
-            .corner_radius(corner)
-            .show(ui, |ui| {
-                ui.set_width(col_w);
-                ui.spacing_mut().item_spacing = Vec2::ZERO;
+    let text = egui::Rangef::new(rect.left() + 58.0, rect.right() - CONTROL_H_SM - 10.0);
+    let line = |cy: f32, text_str: &str, font, color| {
+        let r = Rect::from_x_y_ranges(text, egui::Rangef::new(cy - 10.0, cy + 10.0));
+        paint_text(ui, r, text_str, font, with_alpha(color, alpha), Align::Min)
+    };
+    let name_elided = line(cy - 9.0, &entry.name, medium(13.0), p.text_primary);
+    let sub = if entry.is_dir { "Folder".to_owned() } else { format_bytes(entry.size) };
+    line(cy + 9.0, &sub, regular(FONT_ROW_META), p.text_muted);
 
-                // Media / Icon frame (supports single-click select, double-click open/navigate, drag to move)
-                let (media_rect, media_resp) =
-                    ui.allocate_exact_size(Vec2::new(col_w, media_h), Sense::click_and_drag());
-
-                let hovered_drop = is_drop_target_preview
-                    && pointer_pos.is_some_and(|p| media_rect.contains(p));
-                if hovered_drop {
-                    *pending_drop_folder = Some((entry.path.clone(), entry.name.clone()));
-                }
-
-                let loaded_tex = cache_key.and_then(|k| textures.get(k));
-                let is_loading = cache_key.is_some_and(|k| state.in_flight_thumbs.contains(k));
-                let img_tint = if is_cut {
-                    Color32::from_rgba_unmultiplied(255, 255, 255, 130)
-                } else {
-                    Color32::WHITE
-                };
-
-                if let Some((tex, _)) = loaded_tex {
-                    let painter = ui.painter();
-                    painter.image(
-                        tex.id(),
-                        media_rect,
-                        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                        img_tint,
-                    );
-                    if is_video {
-                        let radius = if cols >= 6 { 13.0 } else { 18.0 };
-                        let c = media_rect.center();
-                        painter.circle_filled(
-                            c,
-                            radius,
-                            Color32::from_rgba_unmultiplied(0, 0, 0, 155),
-                        );
-                        let s = if cols >= 6 { 5.0 } else { 7.5 };
-                        painter.add(egui::Shape::convex_polygon(
-                            vec![
-                                egui::pos2(c.x - s * 0.6, c.y - s),
-                                egui::pos2(c.x - s * 0.6, c.y + s),
-                                egui::pos2(c.x + s * 1.1, c.y),
-                            ],
-                            Color32::WHITE,
-                            Stroke::NONE,
-                        ));
-                    }
-                } else {
-                    let bg_tint = if hovered_drop {
-                        palette.teal_banner_bg
-                    } else if is_video {
-                        if palette.is_dark {
-                            Color32::from_rgb(38, 28, 58)
-                        } else {
-                            Color32::from_rgb(240, 232, 252)
-                        }
-                    } else if entry.is_dir {
-                        if palette.is_dark {
-                            Color32::from_rgb(20, 44, 66)
-                        } else {
-                            Color32::from_rgb(228, 241, 254)
-                        }
-                    } else if is_audio_entry(entry) {
-                        if palette.is_dark {
-                            Color32::from_rgb(20, 50, 44)
-                        } else {
-                            Color32::from_rgb(225, 247, 238)
-                        }
-                    } else {
-                        palette.bg_surface_alt
-                    };
-                    let painter = ui.painter();
-                    painter.rect_filled(media_rect, corner, bg_tint);
-
-                    let (icon_str, icon_color) = icon_badge_for(entry);
-                    let icon_px = if cols <= 2 {
-                        44.0
-                    } else if cols <= 4 {
-                        34.0
-                    } else {
-                        24.0
-                    };
-                    painter.text(
-                        media_rect.center()
-                            - Vec2::new(0.0, if !entry.is_dir { 8.0 } else { 0.0 }),
-                        egui::Align2::CENTER_CENTER,
-                        if is_loading { "⏳" } else { icon_str },
-                        FontId::proportional(icon_px),
-                        icon_color,
-                    );
-
-                    if !entry.is_dir && cols <= 5 {
-                        let ext = entry
-                            .name
-                            .rsplit('.')
-                            .next()
-                            .unwrap_or("")
-                            .to_ascii_uppercase();
-                        if !ext.is_empty()
-                            && ext.len() <= 5
-                            && ext != entry.name.to_ascii_uppercase()
-                        {
-                            painter.text(
-                                media_rect.center() + Vec2::new(0.0, icon_px * 0.65),
-                                egui::Align2::CENTER_CENTER,
-                                ext,
-                                FontId::monospace(11.0),
-                                palette.text_muted,
-                            );
-                        }
-                    }
-                }
-
-                if hovered_drop {
-                    ui.painter().rect_stroke(
-                        media_rect,
-                        corner,
-                        Stroke::new(2.5_f32, ACCENT_TEAL),
-                        egui::StrokeKind::Inside,
-                    );
-                }
-
-                // Selection highlight scrim & badge
-                if is_selected {
-                    let painter = ui.painter();
-                    painter.rect_filled(
-                        media_rect,
-                        corner,
-                        Color32::from_rgba_unmultiplied(56, 189, 248, 52),
-                    );
-                    let badge_center = media_rect.left_top() + Vec2::new(14.0, 14.0);
-                    painter.circle_filled(badge_center, 9.0, ACCENT_PRIMARY);
-                    painter.text(
-                        badge_center,
-                        egui::Align2::CENTER_CENTER,
-                        "✓",
-                        FontId::proportional(11.0),
-                        Color32::BLACK,
-                    );
-                }
-
-                // Keep folder name visible on bottom bar even when labels are hidden
-                if !show_labels && entry.is_dir {
-                    let strip = egui::Rect::from_min_max(
-                        egui::pos2(media_rect.left(), media_rect.bottom() - 22.0),
-                        media_rect.right_bottom(),
-                    );
-                    let painter = ui.painter_at(strip);
-                    painter.rect_filled(
-                        strip,
-                        CornerRadius::ZERO,
-                        Color32::from_rgba_unmultiplied(0, 0, 0, 155),
-                    );
-                    let strip_galley = single_line_ellipsis_galley(
-                        &painter,
-                        &entry.name,
-                        FontId::proportional(crate::theme::FONT_ROW_META),
-                        Color32::WHITE,
-                        (strip.width() - 12.0).max(20.0),
-                    );
-                    painter.galley(
-                        egui::pos2(strip.left() + 6.0, strip.center().y - strip_galley.size().y * 0.5),
-                        strip_galley,
-                        Color32::WHITE,
-                    );
-                }
-
-                handle_entry_pointer_interaction(&media_resp, entry, visible, state);
-
-                media_resp.context_menu(|ui| {
-                    render_entry_action_menu(ui, entry, has_cached, state, dialogs);
-                });
-
-                // Optional label footer (with full-width click/double-click/drag hit target + unique `•••` button)
-                if show_labels {
-                    egui::Frame::new()
-                        .inner_margin(egui::Margin::symmetric(6, 4))
-                        .show(ui, |ui| {
-                            let footer_w = (col_w - 12.0).max(20.0);
-                            ui.set_width(footer_w);
-                            let menu_reserve = if cols <= 4 { 38.0 } else { 0.0 };
-                            let text_w = (footer_w - menu_reserve).max(20.0);
-                            let footer_h = if cols <= 3 { 32.0 } else { 18.0 };
-                            ui.horizontal(|ui| {
-                                let (text_rect, text_resp) = ui.allocate_exact_size(
-                                    Vec2::new(text_w, footer_h),
-                                    Sense::click_and_drag(),
-                                );
-                                let p = ui.painter_at(text_rect);
-                                let font_sz = if cols >= 5 { 11.0 } else { 12.5 };
-                                let name_col = if entry.is_dir {
-                                    palette.accent_primary
-                                } else {
-                                    palette.text_primary
-                                };
-                                let name_galley = single_line_ellipsis_galley(
-                                    &p,
-                                    &entry.name,
-                                    FontId::proportional(font_sz),
-                                    name_col,
-                                    text_w,
-                                );
-                                p.galley(text_rect.left_top(), name_galley, name_col);
-                                if cols <= 3 {
-                                    let sub = if entry.is_dir {
-                                        "Folder".to_string()
-                                    } else {
-                                        format_bytes(entry.size)
-                                    };
-                                    let sub_galley = single_line_ellipsis_galley(
-                                        &p,
-                                        &sub,
-                                        FontId::proportional(crate::theme::FONT_ROW_META - 0.5),
-                                        palette.text_muted,
-                                        text_w,
-                                    );
-                                    p.galley(
-                                        egui::pos2(text_rect.left(), text_rect.top() + 17.0),
-                                        sub_galley,
-                                        palette.text_muted,
-                                    );
-                                }
-                                handle_entry_pointer_interaction(
-                                    &text_resp,
-                                    entry,
-                                    visible,
-                                    state,
-                                );
-                                text_resp.context_menu(|ui| {
-                                    render_entry_action_menu(
-                                        ui, entry, has_cached, state, dialogs,
-                                    );
-                                });
-                                if cols <= 4 {
-                                    ui.menu_button("•••", |ui| {
-                                        render_entry_action_menu(
-                                            ui, entry, has_cached, state, dialogs,
-                                        );
-                                    });
-                                }
-                            });
-                        });
-                }
-            });
+    handle_entry_pointer_interaction(&resp, entry, visible, state);
+    resp.context_menu(|ui| {
+        menu_style(ui);
+        render_entry_action_menu(ui, entry, media.has_cached, state, dialogs);
     });
+    if state.dragging_entries.is_none() {
+        let details = entry_details(entry);
+        let tip = if name_elided { format!("{}\n{details}", entry.name) } else { details };
+        resp.on_hover_text_at_pointer(tip);
+    }
+
+    let button = Rect::from_center_size(
+        pos2(rect.right() - 6.0 - CONTROL_H_SM * 0.5, cy),
+        Vec2::splat(CONTROL_H_SM),
+    );
+    let mut menu_ui = ui.new_child(
+        UiBuilder::new().max_rect(button).id_salt(("explorer_tile_menu", &entry.path)),
+    );
+    Btn::icon_only(BtnKind::Ghost, icons::MORE, "More actions")
+        .small()
+        .menu(&mut menu_ui, |ui| {
+            render_entry_action_menu(ui, entry, media.has_cached, state, dialogs);
+        });
 }
 
 fn render_background_context_menu(
@@ -1833,32 +1915,17 @@ fn render_background_context_menu(
     state: &mut DesktopAppState,
     dialogs: &mut ExplorerDialogState,
 ) {
-    if state.clipboard.is_some() && ui.button("Paste Here (Ctrl+V)").clicked() {
-        state.paste_clipboard_here();
-        ui.close_menu();
+    menu_style(ui);
+    if state.clipboard.is_some() {
+        if MenuItem::new(icons::PASTE, "Paste here").shortcut("Ctrl+V").show(ui).clicked() {
+            state.paste_clipboard_here();
+            ui.close_menu();
+        }
+        menu_separator(ui);
     }
-    if !state.undo_stack.is_empty() && ui.button("Undo (Ctrl+Z)").clicked() {
-        state.undo_last_action();
-        ui.close_menu();
-    }
-    if state.clipboard.is_some() || !state.undo_stack.is_empty() {
-        ui.separator();
-    }
-    if ui.button("📁 New Folder").clicked() {
-        dialogs.new_folder_name.clear();
-        dialogs.show_new_folder = true;
-        ui.close_menu();
-    }
-    if ui.button("📝 New Note / Text File").clicked() {
-        dialogs.new_file_name = "note.md".to_string();
-        dialogs.show_new_file = true;
-        ui.close_menu();
-    }
-    ui.separator();
-    if ui.button("Refresh (F5)").clicked() {
-        state.refresh_current_directory();
-        ui.close_menu();
-    }
+    render_new_items(ui, dialogs);
+    menu_separator(ui);
+    render_undo_and_refresh(ui, state);
 }
 
 fn render_entry_action_menu(
@@ -1868,132 +1935,66 @@ fn render_entry_action_menu(
     state: &mut DesktopAppState,
     dialogs: &mut ExplorerDialogState,
 ) {
-    if entry.is_dir {
-        if ui.button("Open Folder").clicked() {
-            state.open_file(entry.clone(), None, false, false);
+    let clicked = |ui: &mut egui::Ui, item: MenuItem| {
+        let clicked = item.show(ui).clicked();
+        if clicked {
             ui.close_menu();
         }
-        if ui.button("Download Folder…").clicked() {
-            ui.close_menu();
+        clicked
+    };
+    if entry.is_dir {
+        if clicked(ui, MenuItem::new(icons::FOLDER_OPEN, "Open folder").shortcut("Enter")) {
+            state.open_file(entry.clone(), None, false, false);
+        }
+        if clicked(ui, MenuItem::new(icons::DOWNLOAD, "Download folder…")) {
             if let Some(dest_dir) = rfd::FileDialog::new().pick_folder() {
                 state.download_remote_entries_to_dir(vec![entry.clone()], dest_dir);
             }
         }
-        ui.separator();
     } else {
-        if is_image_entry(entry) && ui.button("Open in Built-in Image Viewer").clicked() {
-            state.open_image_viewer(entry.clone(), false);
-            ui.close_menu();
-        }
-        if ui.button("Open").clicked() {
+        if clicked(ui, MenuItem::new(icons::OPEN, "Open").shortcut("Enter")) {
             state.open_file(entry.clone(), None, false, false);
-            ui.close_menu();
         }
-        if has_cached && ui.button("Open Original (Full Quality)").clicked() {
+        if is_image_entry(entry)
+            && clicked(ui, MenuItem::new(icons::FILE_IMAGE, "Open in built-in viewer"))
+        {
+            state.open_image_viewer(entry.clone(), false);
+        }
+        if has_cached && clicked(ui, MenuItem::new(icons::FILE, "Open original (full quality)")) {
             state.open_file(entry.clone(), None, false, true);
-            ui.close_menu();
         }
-        if ui.button("Open with… (Set Always-Use App)").clicked() {
+        if clicked(ui, MenuItem::new(icons::OPEN_WITH, "Open with…")) {
             state.open_file(entry.clone(), None, true, false);
-            ui.close_menu();
         }
-        if ui.button("Stream via HTTP (VLC / mpv)").clicked() {
+        if clicked(ui, MenuItem::new(icons::STREAM, "Stream to VLC or mpv")) {
             state.open_file(entry.clone(), Some(OpenStrategy::HttpStream), false, false);
-            ui.close_menu();
         }
-        if ui.button("Edit as Text / Note").clicked() {
-            state.open_file(
-                entry.clone(),
-                Some(OpenStrategy::InAppTextEditor),
-                false,
-                false,
-            );
-            ui.close_menu();
+        if clicked(ui, MenuItem::new(icons::NOTE_NEW, "Edit as text")) {
+            state.open_file(entry.clone(), Some(OpenStrategy::InAppTextEditor), false, false);
         }
-        if ui.button("Download As…").clicked() {
-            ui.close_menu();
-            if let Some(dest) = rfd::FileDialog::new()
-                .set_file_name(&entry.name)
-                .save_file()
-            {
+        if clicked(ui, MenuItem::new(icons::DOWNLOAD, "Download as…")) {
+            if let Some(dest) = rfd::FileDialog::new().set_file_name(&entry.name).save_file() {
                 state.download_entry_to_host_file(entry.clone(), dest);
             }
         }
-        ui.separator();
     }
-    if ui.button("Select / Deselect").clicked() {
+    menu_separator(ui);
+    let select = if state.selected_paths.contains(&entry.path) { "Deselect" } else { "Select" };
+    if clicked(ui, MenuItem::new(icons::CHECK, select)) {
         state.toggle_selection(entry);
-        ui.close_menu();
     }
-    if ui.button("Copy (Ctrl+C)").clicked() {
+    if clicked(ui, MenuItem::new(icons::COPY, "Copy").shortcut("Ctrl+C")) {
         state.copy_selection_to_clipboard(ClipboardMode::Copy, Some(entry.clone()));
-        ui.close_menu();
     }
-    if ui.button("Cut / Move (Ctrl+X)").clicked() {
+    if clicked(ui, MenuItem::new(icons::CUT, "Cut").shortcut("Ctrl+X")) {
         state.copy_selection_to_clipboard(ClipboardMode::Cut, Some(entry.clone()));
-        ui.close_menu();
     }
-    if ui.button("Rename (F2)").clicked() {
+    if clicked(ui, MenuItem::new(icons::EDIT, "Rename").shortcut("F2")) {
         dialogs.rename_value = entry.name.clone();
         dialogs.rename_target = Some(entry.clone());
-        ui.close_menu();
     }
-    if ui
-        .button(RichText::new("Delete (Del)").color(ACCENT_DANGER))
-        .clicked()
-    {
+    menu_separator(ui);
+    if clicked(ui, MenuItem::new(icons::DELETE, "Delete").shortcut("Del").danger()) {
         dialogs.delete_targets = Some(vec![entry.clone()]);
-        ui.close_menu();
     }
-}
-
-fn icon_badge_for(entry: &FileEntry) -> (&'static str, Color32) {
-    if entry.is_dir {
-        ("📁", ACCENT_PRIMARY)
-    } else if is_video_entry(entry) {
-        ("🎬", Color32::from_rgb(192, 132, 252))
-    } else if is_audio_entry(entry) {
-        ("🎵", ACCENT_TEAL)
-    } else if is_image_entry(entry) {
-        ("🖼", Color32::from_rgb(251, 191, 36))
-    } else if is_text_entry(entry) {
-        ("📝", Color32::from_rgb(147, 197, 253))
-    } else {
-        ("📄", TEXT_MUTED)
-    }
-}
-
-#[allow(dead_code)]
-fn truncate_label(s: &str, max_chars: usize) -> String {
-    if s.chars().count() <= max_chars {
-        s.to_string()
-    } else {
-        let mut out: String = s.chars().take(max_chars.saturating_sub(1)).collect();
-        out.push('…');
-        out
-    }
-}
-
-fn single_line_ellipsis_galley(
-    painter: &egui::Painter,
-    text: &str,
-    font_id: FontId,
-    color: Color32,
-    max_width: f32,
-) -> std::sync::Arc<egui::Galley> {
-    let mut job = egui::text::LayoutJob::single_section(
-        text.to_owned(),
-        egui::text::TextFormat {
-            font_id,
-            color,
-            ..Default::default()
-        },
-    );
-    job.wrap = egui::text::TextWrapping {
-        max_width: max_width.max(8.0),
-        max_rows: 1,
-        break_anywhere: true,
-        overflow_character: Some('…'),
-    };
-    painter.layout_job(job)
 }

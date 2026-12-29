@@ -1,12 +1,25 @@
 use crate::external_open::discover_suggested_apps;
 use crate::helpers::{format_bytes, parent_path};
 use crate::models::{
-    FileEntry, FolderCacheStatus, GridViewConfig, ImageCompressionAlgorithm, MediaCacheConfig,
+    FileEntry, GridViewConfig, ImageCompressionAlgorithm, MediaCacheConfig,
     VideoCompressionAlgorithm,
 };
 use crate::state::DesktopAppState;
-use crate::theme::{ACCENT_AMBER, ACCENT_DANGER, ACCENT_PRIMARY, ACCENT_TEAL, TEXT_MUTED};
-use egui::{Align, Color32, CornerRadius, Layout, RichText, Sense, Vec2};
+use crate::theme::{
+    medium, regular, with_alpha, ThemePalette, CONTROL_H, FONT_BODY, FONT_ICON, FONT_ICON_ROW,
+    FONT_ROW_META, FONT_ROW_TITLE, FONT_SMALL, RADIUS_CARD, RADIUS_CONTROL, ROW_H, SPACE_LG,
+    SPACE_MD, SPACE_SM, SPACE_XS,
+};
+use crate::ui::icons;
+use crate::ui::widgets::{
+    checkbox, checkbox_row, dialog, dialog_with, elided_label, field, list_row, note, paint_icon,
+    paint_text, section_title, segmented_fill, slider_row, split_row, switch_row, text_area, Btn,
+    BtnKind, TextInput, Tone,
+};
+use egui::{
+    pos2, vec2, Align, Color32, CornerRadius, Frame, Layout, Margin, Rect, RichText, Sense, Vec2,
+};
+use std::cell::RefCell;
 
 #[derive(Debug, Default)]
 pub struct ExplorerDialogState {
@@ -63,6 +76,31 @@ impl ExplorerDialogState {
     }
 }
 
+fn folder_label(state: &DesktopAppState) -> String {
+    format!("{}:/{}", state.current_remote, state.current_path)
+}
+
+/// Opens a group of fields after another one.
+fn group(ui: &mut egui::Ui, title: &str) {
+    ui.add_space(SPACE_MD);
+    section_title(ui, title, None);
+}
+
+/// Inset area for a list inside a dialog.
+fn list_well<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    let p = ThemePalette::of(ui);
+    Frame::new()
+        .fill(p.bg_base)
+        .corner_radius(RADIUS_CONTROL)
+        .inner_margin(Margin::same(4))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 0.0;
+            add(ui)
+        })
+        .inner
+}
+
 pub fn render_grid_config_modal(
     ctx: &egui::Context,
     state: &mut DesktopAppState,
@@ -71,109 +109,60 @@ pub fn render_grid_config_modal(
     if !dialogs.show_grid_config {
         return;
     }
-    let title = if dialogs.grid_config_entering {
-        "Grid View Options"
-    } else {
-        "Adjust Grid Layout"
-    };
-    let mut open = true;
+    let entering = dialogs.grid_config_entering;
     let mut confirmed = false;
+    let mut cancelled = false;
 
-    egui::Window::new(title)
-        .collapsible(false)
-        .resizable(false)
-        .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-        .fixed_size(Vec2::new(430.0, 0.0))
-        .open(&mut open)
-        .show(ctx, |ui| {
-            // Live masonry preview
+    let out = dialog_with(
+        ctx,
+        "grid_config",
+        "Grid layout",
+        480.0,
+        dialogs,
+        |ui, dialogs| {
             draw_masonry_preview(ui, dialogs.draft_grid_cols, dialogs.draft_grid_spacing);
-            ui.add_space(10.0);
+            ui.add_space(SPACE_SM);
 
-            ui.label(
-                RichText::new(format!(
-                    "Images / icons side by side: {}",
-                    dialogs.draft_grid_cols
-                ))
-                .strong(),
-            );
-            ui.horizontal_wrapped(|ui| {
-                for count in GridViewConfig::MIN_COLUMNS..=GridViewConfig::MAX_COLUMNS {
-                    let selected = dialogs.draft_grid_cols == count;
-                    if ui
-                        .selectable_label(selected, RichText::new(format!(" {} ", count)))
-                        .clicked()
-                    {
-                        dialogs.draft_grid_cols = count;
-                    }
-                }
+            field(ui, "Pictures side by side", None, None, |ui| {
+                let columns: Vec<(usize, String)> = (GridViewConfig::MIN_COLUMNS
+                    ..=GridViewConfig::MAX_COLUMNS)
+                    .map(|n| (n, n.to_string()))
+                    .collect();
+                segmented_fill(ui, &mut dialogs.draft_grid_cols, &columns);
             });
-
-            ui.add_space(8.0);
-            ui.label(
-                RichText::new(format!(
-                    "Margin between items: {} px",
-                    dialogs.draft_grid_spacing
-                ))
-                .strong(),
+            slider_row(
+                ui,
+                "Space between pictures",
+                &mut dialogs.draft_grid_spacing,
+                GridViewConfig::MIN_SPACING_PX..=GridViewConfig::MAX_SPACING_PX,
+                " px",
             );
-            ui.horizontal_wrapped(|ui| {
-                for preset in [0u32, 4, 8, 12, 16, 24] {
-                    let label = if preset == 0 {
-                        "None".to_string()
-                    } else {
-                        format!("{} px", preset)
-                    };
-                    if ui
-                        .selectable_label(dialogs.draft_grid_spacing == preset, label)
-                        .clicked()
-                    {
-                        dialogs.draft_grid_spacing = preset;
-                    }
-                }
-            });
-            ui.add(
-                egui::Slider::new(
-                    &mut dialogs.draft_grid_spacing,
-                    GridViewConfig::MIN_SPACING_PX..=GridViewConfig::MAX_SPACING_PX,
-                )
-                .suffix(" px"),
-            );
-
-            ui.add_space(6.0);
-            ui.checkbox(
-                &mut dialogs.draft_grid_labels,
-                "Show file names beneath tiles",
-            );
-            ui.checkbox(
+            let presets = [
+                (0u32, "None"),
+                (4, "4 px"),
+                (8, "8 px"),
+                (12, "12 px"),
+                (16, "16 px"),
+                (24, "24 px"),
+            ];
+            segmented_fill(ui, &mut dialogs.draft_grid_spacing, &presets);
+            ui.add_space(SPACE_SM);
+            switch_row(ui, &mut dialogs.draft_grid_labels, "Show file names", None);
+            switch_row(
+                ui,
                 &mut dialogs.draft_grid_fullscreen,
-                "Full screen mode (hide sidebar & chrome for edge-to-edge viewing)",
+                "Full screen",
+                Some("Hides the sidebar and toolbar. Press Esc to leave."),
             );
+        },
+        |ui, _| {
+            let label = if entering { "Open grid view" } else { "Apply" };
+            confirmed = Btn::primary(label).show(ui).clicked();
+            cancelled = Btn::ghost("Cancel").show(ui).clicked();
+        },
+    );
 
-            ui.add_space(10.0);
-            ui.separator();
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let btn_label = if dialogs.grid_config_entering {
-                    "Open Grid View"
-                } else {
-                    "Apply"
-                };
-                if ui
-                    .add(
-                        egui::Button::new(RichText::new(btn_label).color(Color32::WHITE).strong())
-                            .fill(Color32::from_rgb(24, 118, 186)),
-                    )
-                    .clicked()
-                {
-                    confirmed = true;
-                }
-                if ui.button("Cancel").clicked() {
-                    dialogs.show_grid_config = false;
-                }
-            });
-        });
-
-    if !open {
+    if out.close || cancelled {
         dialogs.show_grid_config = false;
     }
     if confirmed {
@@ -193,43 +182,55 @@ pub fn render_grid_config_modal(
     }
 }
 
+/// Miniature of the grid with the chosen columns and spacing.
 fn draw_masonry_preview(ui: &mut egui::Ui, columns: usize, spacing_px: u32) {
-    let cols = columns.clamp(1, 8);
-    let desired = Vec2::new(ui.available_width(), 92.0);
-    let (rect, _) = ui.allocate_exact_size(desired, Sense::hover());
-    let painter = ui.painter_at(rect);
-
-    painter.rect_filled(rect, CornerRadius::same(10), ui.visuals().faint_bg_color);
-    let inner = rect.shrink(8.0);
-    let gap = (spacing_px as f32) * 0.45;
-    let total_gap = gap * (cols.saturating_sub(1) as f32);
-    let col_w = ((inner.width() - total_gap) / cols as f32).max(8.0);
-    let corner = if spacing_px == 0 {
-        CornerRadius::ZERO
-    } else {
-        CornerRadius::same(5)
-    };
+    let p = ThemePalette::of(ui);
+    let cols = columns.clamp(GridViewConfig::MIN_COLUMNS, GridViewConfig::MAX_COLUMNS);
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 108.0), Sense::hover());
+    ui.painter().rect_filled(rect, RADIUS_CARD, p.bg_base);
+    let inner = rect.shrink(SPACE_MD);
+    let gap = spacing_px as f32 * 0.45;
+    let col_w = (inner.width() - gap * (cols as f32 - 1.0)) / cols as f32;
+    let corner = CornerRadius::same(if spacing_px == 0 { 0 } else { 5 });
 
     for c in 0..cols {
-        let x = inner.left() + (c as f32) * (col_w + gap);
-        let top_h = if c % 2 == 0 { 44.0 } else { 28.0 };
-        let bot_h = (inner.height() - top_h - gap).max(12.0);
-        let top_rect = egui::Rect::from_min_size(egui::pos2(x, inner.top()), Vec2::new(col_w, top_h));
-        let bot_rect = egui::Rect::from_min_size(
-            egui::pos2(x, inner.top() + top_h + gap),
-            Vec2::new(col_w, bot_h),
-        );
-        painter.rect_filled(
-            top_rect,
-            corner,
-            Color32::from_rgba_unmultiplied(56, 189, 248, 125),
-        );
-        painter.rect_filled(
-            bot_rect,
-            corner,
-            Color32::from_rgba_unmultiplied(16, 185, 129, 115),
-        );
+        let x = inner.left() + c as f32 * (col_w + gap);
+        let split = inner.top() + inner.height() * if c % 2 == 0 { 0.6 } else { 0.4 };
+        let x_range = egui::Rangef::new(x, x + col_w);
+        let tiles = [
+            (inner.top(), split - gap * 0.5, with_alpha(p.icon_folder, 0.55)),
+            (split + gap * 0.5, inner.bottom(), p.control_strong),
+        ];
+        for (top, bottom, color) in tiles {
+            let tile = Rect::from_x_y_ranges(x_range, egui::Rangef::new(top, bottom));
+            ui.painter().rect_filled(tile, corner, color);
+        }
     }
+}
+
+fn image_format_label(algorithm: ImageCompressionAlgorithm) -> &'static str {
+    match algorithm {
+        ImageCompressionAlgorithm::WebpLossy => "WebP lossy",
+        ImageCompressionAlgorithm::Jpeg => "JPEG",
+        ImageCompressionAlgorithm::WebpLossless => "WebP lossless",
+        ImageCompressionAlgorithm::Png => "PNG lossless",
+    }
+}
+
+fn video_format_label(algorithm: VideoCompressionAlgorithm) -> &'static str {
+    match algorithm {
+        VideoCompressionAlgorithm::H264Avc => "H.264 (AVC)",
+        VideoCompressionAlgorithm::H265Hevc => "H.265 (HEVC), smaller",
+        VideoCompressionAlgorithm::ThumbnailOnly => "Poster only, fast",
+    }
+}
+
+#[derive(Default)]
+struct MediaCacheClicks {
+    save: bool,
+    cancel: bool,
+    sync: bool,
+    clear: bool,
 }
 
 pub fn render_media_cache_modal(
@@ -240,265 +241,24 @@ pub fn render_media_cache_modal(
     if !dialogs.show_media_cache {
         return;
     }
-    let mut open = true;
-    let mut save_clicked = false;
-    let mut sync_clicked = false;
-    let mut clear_clicked = false;
-    let folder_label = format!("{}:/{}", state.current_remote, state.current_path);
-    let status_snap: Option<FolderCacheStatus> = state.folder_cache_status.clone();
+    let mut clicks = MediaCacheClicks::default();
+    let mut cx = (&mut *dialogs, &mut clicks);
+    let out = dialog_with(
+        ctx,
+        "media_cache",
+        "Media cache",
+        560.0,
+        &mut cx,
+        |ui, (dialogs, clicks)| {
+            media_cache_form(ui, state, &mut dialogs.draft_media_cache, clicks);
+        },
+        |ui, (_, clicks)| {
+            clicks.save = Btn::primary("Save").show(ui).clicked();
+            clicks.cancel = Btn::ghost("Cancel").show(ui).clicked();
+        },
+    );
 
-    egui::Window::new("Folder Media Cache (.img)")
-        .collapsible(false)
-        .resizable(true)
-        .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-        .min_width(530.0)
-        .default_size(Vec2::new(545.0, 600.0))
-        .open(&mut open)
-        .show(ctx, |ui| {
-            egui::ScrollArea::vertical().max_height(535.0).show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.checkbox(
-                        &mut dialogs.draft_media_cache.enabled,
-                        RichText::new("Enable per-folder .img media caching").strong(),
-                    );
-                });
-                ui.label(
-                    RichText::new("Keeps your original folder & files completely untouched, and creates a hidden .img subfolder with compressed copies for fast previews.")
-                        .small()
-                        .color(TEXT_MUTED),
-                );
-                ui.checkbox(
-                    &mut dialogs.draft_media_cache.background_crawl_enabled,
-                    "Continue caching visited folders & subfolders in background (open folder prioritized)",
-                );
-                let bg = &state.background_cache_status;
-                if bg.is_running || bg.completed_folders > 0 {
-                    ui.label(
-                        RichText::new(if bg.is_running {
-                            let target = if bg.active_path.is_empty() {
-                                format!("{}:/", bg.active_remote)
-                            } else {
-                                format!("{}:/{}", bg.active_remote, bg.active_path)
-                            };
-                            format!(
-                                "Background queue: {} ({} folder(s) queued, {} done)",
-                                target, bg.queued_folders, bg.completed_folders
-                            )
-                        } else {
-                            format!(
-                                "Background queue idle • {} folder(s) completed this session",
-                                bg.completed_folders
-                            )
-                        })
-                        .small()
-                        .color(ACCENT_PRIMARY),
-                    );
-                }
-
-                if let Some(status) = &status_snap {
-                    if status.cached_item_count > 0 || status.read_only_skipped {
-                        ui.add_space(6.0);
-                        egui::Frame::new()
-                            .fill(ui.visuals().faint_bg_color)
-                            .corner_radius(CornerRadius::same(8))
-                            .inner_margin(8.0)
-                            .show(ui, |ui| {
-                                ui.label(
-                                    RichText::new(format!("Current folder: {}", folder_label))
-                                        .small()
-                                        .strong(),
-                                );
-                                if status.read_only_skipped {
-                                    ui.label(
-                                        RichText::new("Remote appears read-only — .img creation was skipped.")
-                                            .small()
-                                            .color(ACCENT_DANGER),
-                                    );
-                                } else {
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "{} cached • Originals untouched ({}) + {} in .img/ • Saves ~{}/view",
-                                            status.cached_item_count,
-                                            format_bytes(status.total_original_bytes),
-                                            format_bytes(status.total_cached_bytes),
-                                            format_bytes(status.saved_bytes())
-                                        ))
-                                        .small()
-                                        .color(ACCENT_TEAL),
-                                    );
-                                }
-                            });
-                    }
-                }
-
-                ui.add_space(8.0);
-                ui.separator();
-                ui.label(RichText::new("Image Compression").strong());
-                ui.horizontal_wrapped(|ui| {
-                    for algo in ImageCompressionAlgorithm::ALL {
-                        if ui
-                            .selectable_label(
-                                dialogs.draft_media_cache.image_algorithm == algo,
-                                algo.display_name(),
-                            )
-                            .clicked()
-                        {
-                            dialogs.draft_media_cache.image_algorithm = algo;
-                        }
-                    }
-                });
-
-                if !dialogs.draft_media_cache.image_algorithm.is_lossless() {
-                    ui.horizontal(|ui| {
-                        ui.label("Image quality:");
-                        ui.add(
-                            egui::Slider::new(
-                                &mut dialogs.draft_media_cache.image_quality_percent,
-                                MediaCacheConfig::MIN_QUALITY_PERCENT
-                                    ..=MediaCacheConfig::MAX_QUALITY_PERCENT,
-                            )
-                            .suffix("%"),
-                        );
-                    });
-                }
-
-                ui.horizontal_wrapped(|ui| {
-                    ui.label("Max dimension:");
-                    for (dim, label) in [
-                        (720u32, "720px"),
-                        (1080, "1080px"),
-                        (1440, "1440px"),
-                        (2160, "4K"),
-                        (0, "Original"),
-                    ] {
-                        if ui
-                            .selectable_label(
-                                dialogs.draft_media_cache.image_max_dimension_px == dim,
-                                label,
-                            )
-                            .clicked()
-                        {
-                            dialogs.draft_media_cache.image_max_dimension_px = dim;
-                        }
-                    }
-                });
-
-                ui.add_space(8.0);
-                ui.separator();
-                ui.label(RichText::new("Video Compression").strong());
-                ui.horizontal_wrapped(|ui| {
-                    for algo in VideoCompressionAlgorithm::ALL {
-                        if ui
-                            .selectable_label(
-                                dialogs.draft_media_cache.video_algorithm == algo,
-                                algo.display_name(),
-                            )
-                            .clicked()
-                        {
-                            dialogs.draft_media_cache.video_algorithm = algo;
-                        }
-                    }
-                });
-
-                if dialogs.draft_media_cache.video_algorithm.transcodes_full_video() {
-                    ui.horizontal(|ui| {
-                        ui.label("Video quality / bitrate:");
-                        ui.add(
-                            egui::Slider::new(
-                                &mut dialogs.draft_media_cache.video_quality_percent,
-                                MediaCacheConfig::MIN_QUALITY_PERCENT
-                                    ..=MediaCacheConfig::MAX_QUALITY_PERCENT,
-                            )
-                            .suffix("%"),
-                        );
-                    });
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label("Max video width:");
-                        for (w, label) in [(480u32, "480p"), (720, "720p"), (1080, "1080p")] {
-                            if ui
-                                .selectable_label(
-                                    dialogs.draft_media_cache.video_max_width_px == w,
-                                    label,
-                                )
-                                .clicked()
-                            {
-                                dialogs.draft_media_cache.video_max_width_px = w;
-                            }
-                        }
-                    });
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label("Max source size to transcode:");
-                        for (mb, label) in [
-                            (25u32, "25 MB"),
-                            (50, "50 MB"),
-                            (100, "100 MB"),
-                            (250, "250 MB"),
-                            (0, "No limit"),
-                        ] {
-                            if ui
-                                .selectable_label(
-                                    dialogs.draft_media_cache.max_video_source_size_mb == mb,
-                                    label,
-                                )
-                                .clicked()
-                            {
-                                dialogs.draft_media_cache.max_video_source_size_mb = mb;
-                            }
-                        }
-                    });
-                    ui.label(
-                        RichText::new("Larger videos automatically fall back to fast range-streamed poster thumbnails (no full download).")
-                            .small()
-                            .color(TEXT_MUTED),
-                    );
-                }
-
-                ui.add_space(8.0);
-                ui.separator();
-                ui.checkbox(
-                    &mut dialogs.draft_media_cache.prefer_cached_when_opening,
-                    "Prefer cached .img version when opening (full original always available in menu)",
-                );
-                ui.checkbox(
-                    &mut dialogs.draft_media_cache.show_hidden_cache_folders,
-                    "Show hidden .img folders in explorer",
-                );
-
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    if ui.button("Sync Folder Now").clicked() {
-                        sync_clicked = true;
-                    }
-                    if ui
-                        .button(RichText::new("Clear .img in This Folder").color(ACCENT_DANGER))
-                        .clicked()
-                    {
-                        clear_clicked = true;
-                    }
-                });
-            });
-
-            ui.separator();
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui
-                    .add(
-                        egui::Button::new(RichText::new("Save").color(Color32::WHITE).strong())
-                            .fill(Color32::from_rgb(24, 118, 186)),
-                    )
-                    .clicked()
-                {
-                    save_clicked = true;
-                }
-                if ui.button("Cancel").clicked() {
-                    dialogs.show_media_cache = false;
-                }
-            });
-        });
-
-    if !open {
-        dialogs.show_media_cache = false;
-    }
-    if sync_clicked {
+    if clicks.sync {
         let was_enabled = state.media_cache_config.enabled;
         let mut cfg = dialogs.draft_media_cache.clone();
         cfg.enabled = true;
@@ -506,14 +266,133 @@ pub fn render_media_cache_modal(
         if was_enabled {
             state.sync_current_folder_cache_now();
         }
-        dialogs.show_media_cache = false;
-    } else if clear_clicked {
+    } else if clicks.clear {
         state.clear_current_folder_cache();
-        dialogs.show_media_cache = false;
-    } else if save_clicked {
+    } else if clicks.save {
         state.update_media_cache_config(dialogs.draft_media_cache.clone());
-        dialogs.show_media_cache = false;
+    } else if !clicks.cancel && !out.close {
+        return;
     }
+    dialogs.show_media_cache = false;
+}
+
+fn media_cache_form(
+    ui: &mut egui::Ui,
+    state: &DesktopAppState,
+    draft: &mut MediaCacheConfig,
+    clicks: &mut MediaCacheClicks,
+) {
+    let quality = MediaCacheConfig::MIN_QUALITY_PERCENT..=MediaCacheConfig::MAX_QUALITY_PERCENT;
+
+    switch_row(
+        ui,
+        &mut draft.enabled,
+        "Keep small copies of pictures and videos",
+        Some(
+            "They go into a hidden .img folder next to your files, so previews load faster. \
+             Your own files are never changed.",
+        ),
+    );
+    switch_row(
+        ui,
+        &mut draft.background_crawl_enabled,
+        "Continue in the background",
+        Some("Also caches visited folders and their subfolders, after the open one."),
+    );
+    let bg = &state.background_cache_status;
+    if bg.is_running {
+        let text = format!(
+            "Now caching {}:/{}. Folders queued: {}, done: {}.",
+            bg.active_remote, bg.active_path, bg.queued_folders, bg.completed_folders
+        );
+        note(ui, Tone::Info, &text);
+    } else if bg.completed_folders > 0 {
+        let text = format!("Folders cached in this session: {}.", bg.completed_folders);
+        note(ui, Tone::Neutral, &text);
+    }
+
+    group(ui, "Pictures");
+    field(ui, "Format", None, None, |ui| {
+        let options = ImageCompressionAlgorithm::ALL.map(|a| (a, image_format_label(a)));
+        segmented_fill(ui, &mut draft.image_algorithm, &options);
+    });
+    if !draft.image_algorithm.is_lossless() {
+        slider_row(ui, "Quality", &mut draft.image_quality_percent, quality.clone(), "%");
+    }
+    field(ui, "Longest side", None, None, |ui| {
+        let options = [
+            (720u32, "720 px"),
+            (1080, "1080 px"),
+            (1440, "1440 px"),
+            (2160, "4K"),
+            (0, "Original"),
+        ];
+        segmented_fill(ui, &mut draft.image_max_dimension_px, &options);
+    });
+
+    group(ui, "Videos");
+    field(ui, "Format", None, None, |ui| {
+        let options = VideoCompressionAlgorithm::ALL.map(|a| (a, video_format_label(a)));
+        segmented_fill(ui, &mut draft.video_algorithm, &options);
+    });
+    if draft.video_algorithm.transcodes_full_video() {
+        slider_row(ui, "Quality", &mut draft.video_quality_percent, quality, "%");
+        field(ui, "Largest width", None, None, |ui| {
+            let options = [(480u32, "480p"), (720, "720p"), (1080, "1080p")];
+            segmented_fill(ui, &mut draft.video_max_width_px, &options);
+        });
+        let help = "Larger videos only get a poster picture, without downloading the whole file.";
+        field(ui, "Convert videos up to", Some(help), None, |ui| {
+            let options = [
+                (25u32, "25 MB"),
+                (50, "50 MB"),
+                (100, "100 MB"),
+                (250, "250 MB"),
+                (0, "No limit"),
+            ];
+            segmented_fill(ui, &mut draft.max_video_source_size_mb, &options);
+        });
+    }
+
+    group(ui, "Browsing");
+    switch_row(
+        ui,
+        &mut draft.prefer_cached_when_opening,
+        "Open the small copy first",
+        Some("The original in full quality stays available in the file menu."),
+    );
+    switch_row(ui, &mut draft.show_hidden_cache_folders, "Show .img folders", None);
+
+    group(ui, "This folder");
+    let p = ThemePalette::of(ui);
+    elided_label(ui, &folder_label(state), regular(FONT_BODY), p.text_muted);
+    if let Some(status) = &state.folder_cache_status {
+        if status.read_only_skipped {
+            note(ui, Tone::Warn, "This storage is read-only, so nothing can be cached here.");
+        } else if status.cached_item_count > 0 {
+            let text = format!(
+                "Files cached: {}. The copies take {} instead of {}, saving about {} per view.",
+                status.cached_item_count,
+                format_bytes(status.total_cached_bytes),
+                format_bytes(status.total_original_bytes),
+                format_bytes(status.saved_bytes())
+            );
+            note(ui, Tone::Secure, &text);
+        }
+    }
+    ui.add_space(SPACE_XS);
+    ui.horizontal(|ui| {
+        clicks.sync = Btn::tonal("Save and cache now")
+            .icon(icons::REFRESH)
+            .tooltip("Saves these settings, turns the media cache on and starts with this folder")
+            .show(ui)
+            .clicked();
+        clicks.clear = Btn::danger("Clear cached copies")
+            .icon(icons::DELETE)
+            .tooltip("Deletes the .img folder in this folder. Your own files stay.")
+            .show(ui)
+            .clicked();
+    });
 }
 
 pub fn render_open_with_modal(
@@ -524,75 +403,81 @@ pub fn render_open_with_modal(
     let Some(pending) = state.pending_open_with.clone() else {
         return;
     };
-    let mut open = true;
+    let current_default = state.default_apps_by_ext.get(&pending.extension).cloned();
     let mut launch_app: Option<Option<String>> = None;
+    let mut cancelled = false;
 
-    egui::Window::new(format!("Open \"{}\" with…", pending.display_name))
-        .collapsible(false)
-        .resizable(false)
-        .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-        .fixed_size(Vec2::new(430.0, 0.0))
-        .open(&mut open)
-        .show(ctx, |ui| {
-            if let Some(current_default) = state.default_apps_by_ext.get(&pending.extension) {
-                ui.label(
-                    RichText::new(format!(
-                        "Current default for .{}: {}",
-                        pending.extension, current_default
-                    ))
-                    .small()
-                    .color(ACCENT_TEAL),
-                );
+    let out = dialog_with(
+        ctx,
+        "open_with",
+        &format!("Open “{}” with", pending.display_name),
+        480.0,
+        dialogs,
+        |ui, dialogs| {
+            if let Some(app) = &current_default {
+                let text = format!(".{} files open with {app} now.", pending.extension);
+                note(ui, Tone::Neutral, &text);
+                ui.add_space(SPACE_XS);
             }
-
-            ui.label("Choose an installed app or enter a custom executable:");
             let suggested = discover_suggested_apps(pending.is_stream);
             if !suggested.is_empty() {
-                ui.horizontal_wrapped(|ui| {
-                    for (label, bin) in suggested {
-                        if ui.button(label).clicked() {
-                            dialogs.open_with_custom_cmd = bin.to_string();
+                field(ui, "Installed apps", None, None, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        for (label, bin) in suggested {
+                            let chosen = dialogs.open_with_custom_cmd == bin;
+                            if Btn::tonal(label).active(chosen).show(ui).clicked() {
+                                dialogs.open_with_custom_cmd = bin.to_string();
+                            }
                         }
-                    }
+                    });
                 });
             }
-
-            ui.horizontal(|ui| {
-                ui.text_edit_singleline(&mut dialogs.open_with_custom_cmd);
-                if ui.button("Browse…").clicked() {
-                    if let Some(path) = rfd::FileDialog::new().pick_file() {
-                        dialogs.open_with_custom_cmd = path.to_string_lossy().into_owned();
-                    }
-                }
+            let help = "Leave empty to use the app your system opens this file with.";
+            field(ui, "App or command", Some(help), None, |ui| {
+                let command = RefCell::new(&mut dialogs.open_with_custom_cmd);
+                split_row(
+                    ui,
+                    "command",
+                    CONTROL_H,
+                    160.0,
+                    |ui| {
+                        TextInput::new(&mut command.borrow_mut())
+                            .hint("vlc or /usr/bin/vlc")
+                            .show(ui);
+                    },
+                    |ui| {
+                        if Btn::tonal("Browse…").show(ui).clicked() {
+                            if let Some(path) = rfd::FileDialog::new().pick_file() {
+                                **command.borrow_mut() = path.to_string_lossy().into_owned();
+                            }
+                        }
+                    },
+                );
             });
-
             if !pending.extension.is_empty() {
-                ui.checkbox(
+                checkbox_row(
+                    ui,
                     &mut dialogs.open_with_always,
-                    format!("Always use this app for .{} files", pending.extension),
+                    &format!("Always use it for .{} files", pending.extension),
+                    None,
                 );
             }
-
-            ui.add_space(6.0);
-            ui.separator();
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui
-                    .button(RichText::new("Open").color(ACCENT_PRIMARY).strong())
-                    .clicked()
-                {
-                    let cmd = dialogs.open_with_custom_cmd.trim().to_string();
-                    launch_app = Some(if cmd.is_empty() { None } else { Some(cmd) });
-                }
-                if ui.button("Use System Default").clicked() {
+        },
+        |ui, dialogs| {
+            if Btn::primary("Open").show(ui).clicked() {
+                let cmd = dialogs.open_with_custom_cmd.trim().to_string();
+                launch_app = Some((!cmd.is_empty()).then_some(cmd));
+            }
+            cancelled = Btn::ghost("Cancel").show(ui).clicked();
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                if Btn::tonal("Use system default").show(ui).clicked() {
                     launch_app = Some(None);
                 }
-                if ui.button("Cancel").clicked() {
-                    state.pending_open_with = None;
-                }
             });
-        });
+        },
+    );
 
-    if !open {
+    if out.close || cancelled {
         state.pending_open_with = None;
     }
     if let Some(cmd_opt) = launch_app {
@@ -610,143 +495,37 @@ pub fn render_local_upload_picker_modal(
     if !dialogs.show_local_upload_picker {
         return;
     }
-    let mut open = true;
     let mut trigger_upload = false;
+    let mut cancelled = false;
     let mut navigate_to: Option<String> = None;
 
-    let all_selected = !state.local_picker_entries.is_empty()
-        && state
-            .local_picker_entries
-            .iter()
-            .all(|e| state.local_picker_selected.contains_key(&e.path));
-
-    egui::Window::new("Upload from Device (Select All)")
-        .collapsible(false)
-        .resizable(true)
-        .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-        .default_size(Vec2::new(500.0, 440.0))
-        .open(&mut open)
-        .show(ctx, |ui| {
-            ui.label(
-                RichText::new(format!(
-                    "Destination: {}:/{}",
-                    state.current_remote, state.current_path
-                ))
-                .small()
-                .color(TEXT_MUTED),
-            );
-
-            ui.horizontal(|ui| {
-                if !state.local_picker_path.is_empty() && ui.button("< Up").clicked() {
-                    navigate_to = Some(parent_path(&state.local_picker_path));
-                }
-                let loc = if state.local_picker_path.is_empty() {
-                    "/local".to_string()
-                } else {
-                    format!("/{}", state.local_picker_path)
-                };
-                ui.label(RichText::new(loc).monospace().small());
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let toggle_label = if all_selected {
-                        "Deselect All"
-                    } else {
-                        "Select All"
-                    };
-                    if ui
-                        .add_enabled(
-                            !state.local_picker_entries.is_empty(),
-                            egui::Button::new(toggle_label),
-                        )
-                        .clicked()
-                    {
-                        if all_selected {
-                            for e in &state.local_picker_entries {
-                                state.local_picker_selected.remove(&e.path);
-                            }
-                        } else {
-                            for e in &state.local_picker_entries {
-                                state
-                                    .local_picker_selected
-                                    .insert(e.path.clone(), e.clone());
-                            }
-                        }
+    let out = dialog_with(
+        ctx,
+        "local_upload_picker",
+        "Upload from this device",
+        560.0,
+        state,
+        |ui, state| upload_picker_body(ui, state, &mut navigate_to),
+        |ui, state| {
+            let count = state.local_picker_selected.len();
+            let label = match count {
+                0 => "Upload".to_string(),
+                1 => "Upload 1 item".to_string(),
+                n => format!("Upload {n} items"),
+            };
+            trigger_upload = ui.add_enabled(count > 0, Btn::primary(label)).clicked();
+            cancelled = Btn::ghost("Cancel").show(ui).clicked();
+            if count > 0 {
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    if Btn::ghost("Clear selection").show(ui).clicked() {
+                        state.local_picker_selected.clear();
                     }
                 });
-            });
-
-            if state.local_picker_loading {
-                ui.spinner();
             }
-            if let Some(err) = &state.local_picker_error {
-                ui.label(RichText::new(err).color(ACCENT_DANGER).small());
-            }
+        },
+    );
 
-            ui.separator();
-            egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
-                let list = state.local_picker_entries.clone();
-                for entry in list {
-                    let mut checked = state.local_picker_selected.contains_key(&entry.path);
-                    ui.horizontal(|ui| {
-                        if ui.checkbox(&mut checked, "").changed() {
-                            if checked {
-                                state
-                                    .local_picker_selected
-                                    .insert(entry.path.clone(), entry.clone());
-                            } else {
-                                state.local_picker_selected.remove(&entry.path);
-                            }
-                        }
-                        let icon = if entry.is_dir { "📁" } else { "📄" };
-                        let resp = ui.selectable_label(false, format!("{} {}", icon, entry.name));
-                        if resp.clicked() {
-                            if entry.is_dir {
-                                navigate_to = Some(entry.path.clone());
-                            } else if checked {
-                                state.local_picker_selected.remove(&entry.path);
-                            } else {
-                                state
-                                    .local_picker_selected
-                                    .insert(entry.path.clone(), entry.clone());
-                            }
-                        }
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let meta = if entry.is_dir {
-                                "Folder".to_string()
-                            } else {
-                                format_bytes(entry.size)
-                            };
-                            ui.label(RichText::new(meta).small().color(TEXT_MUTED));
-                        });
-                    });
-                }
-            });
-
-            ui.separator();
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let count = state.local_picker_selected.len();
-                if ui
-                    .add_enabled(
-                        count > 0,
-                        egui::Button::new(
-                            RichText::new(format!("Upload ({})", count))
-                                .color(ACCENT_PRIMARY)
-                                .strong(),
-                        ),
-                    )
-                    .clicked()
-                {
-                    trigger_upload = true;
-                }
-                if count > 0 && ui.button("Clear").clicked() {
-                    state.local_picker_selected.clear();
-                }
-                if ui.button("Cancel").clicked() {
-                    dialogs.show_local_upload_picker = false;
-                }
-            });
-        });
-
-    if !open {
+    if out.close || cancelled {
         dialogs.show_local_upload_picker = false;
     }
     if let Some(next_path) = navigate_to {
@@ -760,236 +539,363 @@ pub fn render_local_upload_picker_modal(
     }
 }
 
+fn upload_picker_body(
+    ui: &mut egui::Ui,
+    state: &mut DesktopAppState,
+    navigate_to: &mut Option<String>,
+) {
+    let p = ThemePalette::of(ui);
+    let target = format!("Choose what to upload to {}", folder_label(state));
+    elided_label(ui, &target, regular(FONT_SMALL), p.text_muted);
+
+    let list = state.local_picker_entries.clone();
+    let all_selected = !list.is_empty()
+        && list.iter().all(|e| state.local_picker_selected.contains_key(&e.path));
+    let path = state.local_picker_path.clone();
+    split_row(
+        ui,
+        "location",
+        CONTROL_H,
+        120.0,
+        |ui| {
+            if !path.is_empty()
+                && Btn::icon_only(BtnKind::Tonal, icons::BACK, "Parent folder").show(ui).clicked()
+            {
+                *navigate_to = Some(parent_path(&path));
+            }
+            let (icon_rect, _) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::hover());
+            paint_icon(ui, icon_rect.center(), icons::DEVICE, FONT_ICON, p.text_muted);
+            let place = if path.is_empty() { "This device".to_owned() } else { format!("/{path}") };
+            elided_label(ui, &place, medium(FONT_BODY), p.text_primary);
+        },
+        |ui| {
+            let label = if all_selected { "Deselect all" } else { "Select all" };
+            if ui.add_enabled(!list.is_empty(), Btn::tonal(label)).clicked() {
+                for e in &list {
+                    if all_selected {
+                        state.local_picker_selected.remove(&e.path);
+                    } else {
+                        state.local_picker_selected.insert(e.path.clone(), e.clone());
+                    }
+                }
+            }
+            if state.local_picker_loading && !list.is_empty() {
+                ui.add(egui::Spinner::new().size(18.0).color(p.accent_primary));
+            }
+        },
+    );
+    if let Some(err) = &state.local_picker_error {
+        note(ui, Tone::Danger, err);
+    }
+
+    let screen_h = ui.ctx().screen_rect().height();
+    let max_h = (screen_h - 330.0).clamp(ROW_H * 3.0, ROW_H * 10.0);
+    list_well(ui, |ui| {
+        if list.is_empty() {
+            let (rect, _) =
+                ui.allocate_exact_size(vec2(ui.available_width(), ROW_H * 3.0), Sense::hover());
+            if state.local_picker_loading {
+                let spinner = Rect::from_center_size(rect.center(), Vec2::splat(22.0));
+                ui.put(spinner, egui::Spinner::new().size(22.0).color(p.accent_primary));
+            } else if state.local_picker_error.is_none() {
+                let font = regular(FONT_BODY);
+                paint_text(ui, rect, "This folder is empty", font, p.text_muted, Align::Center);
+            }
+            return;
+        }
+        egui::ScrollArea::vertical()
+            .id_salt("upload_picker_list")
+            .max_height(max_h)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                // Room for the scroll bar next to the sizes.
+                ui.set_max_width(ui.available_width() - SPACE_SM);
+                for entry in &list {
+                    ui.push_id(&entry.path, |ui| {
+                        upload_picker_row(ui, state, entry, navigate_to);
+                    });
+                }
+            });
+    });
+}
+
+fn upload_picker_row(
+    ui: &mut egui::Ui,
+    state: &mut DesktopAppState,
+    entry: &FileEntry,
+    navigate_to: &mut Option<String>,
+) {
+    let p = ThemePalette::of(ui);
+    let checked = state.local_picker_selected.contains_key(&entry.path);
+    let mut toggle = false;
+    let row = list_row(ui, ROW_H, checked, Sense::click(), |ui| {
+        toggle = checkbox(ui, checked).clicked();
+        let (icon_rect, _) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::hover());
+        let (icon, color) = icons::icon_for_entry(entry, &p);
+        paint_icon(ui, icon_rect.center(), icon, FONT_ICON_ROW, color);
+
+        let right = ui.available_rect_before_wrap();
+        let size_rect = right.with_min_x(right.right() - 72.0);
+        let name_rect = right.with_max_x(size_rect.left() - SPACE_MD);
+        let font = regular(FONT_ROW_TITLE);
+        let elided = paint_text(ui, name_rect, &entry.name, font, p.text_primary, Align::Min);
+        if entry.is_dir {
+            let at = pos2(right.right() - 8.0, right.center().y);
+            paint_icon(ui, at, icons::CARET_RIGHT, 14.0, p.text_faint);
+        } else {
+            let size = format_bytes(entry.size);
+            let font = regular(FONT_ROW_META);
+            paint_text(ui, size_rect, &size, font, p.text_muted, Align::Max);
+        }
+        elided
+    });
+    if row.response.clicked() {
+        if entry.is_dir {
+            *navigate_to = Some(entry.path.clone());
+        } else {
+            toggle = true;
+        }
+    }
+    if row.inner {
+        row.response.on_hover_text(&entry.name);
+    }
+    if toggle {
+        if checked {
+            state.local_picker_selected.remove(&entry.path);
+        } else {
+            state.local_picker_selected.insert(entry.path.clone(), entry.clone());
+        }
+    }
+}
+
+/// What to do after a dialog with one text field was shown.
+#[derive(PartialEq)]
+enum NameChoice {
+    Pending,
+    Cancel,
+    Confirm,
+}
+
+/// Dialog that asks for a file or folder name. Enter confirms.
+fn name_dialog(
+    ctx: &egui::Context,
+    id: &str,
+    title: &str,
+    label: &str,
+    help: &str,
+    confirm_label: &str,
+    value: &mut String,
+) -> NameChoice {
+    let mut confirm = false;
+    let mut cancel = false;
+    let out = dialog_with(
+        ctx,
+        id,
+        title,
+        440.0,
+        value,
+        |ui, value| {
+            field(ui, label, None, None, |ui| {
+                let response = TextInput::new(value).show(ui);
+                if !help.is_empty() {
+                    let color = ThemePalette::of(ui).text_muted;
+                    elided_label(ui, help, regular(FONT_SMALL), color);
+                }
+                response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))
+            })
+        },
+        |ui, value| {
+            let named = !value.trim().is_empty();
+            confirm = ui.add_enabled(named, Btn::primary(confirm_label)).clicked();
+            cancel = Btn::ghost("Cancel").show(ui).clicked();
+        },
+    );
+    if out.close || cancel {
+        NameChoice::Cancel
+    } else if (confirm || out.body) && !value.trim().is_empty() {
+        NameChoice::Confirm
+    } else {
+        NameChoice::Pending
+    }
+}
+
 pub fn render_simple_explorer_modals(
     ctx: &egui::Context,
     state: &mut DesktopAppState,
     dialogs: &mut ExplorerDialogState,
 ) {
-    // New Folder
     if dialogs.show_new_folder {
-        let mut open = true;
-        let mut confirm = false;
-        egui::Window::new("New Folder")
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-            .open(&mut open)
-            .show(ctx, |ui| {
-                ui.label("Folder name:");
-                let resp = ui.text_edit_singleline(&mut dialogs.new_folder_name);
-                if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                    confirm = true;
-                }
-                ui.add_space(6.0);
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui
-                        .add_enabled(
-                            !dialogs.new_folder_name.trim().is_empty(),
-                            egui::Button::new("Create"),
-                        )
-                        .clicked()
-                    {
-                        confirm = true;
-                    }
-                    if ui.button("Cancel").clicked() {
-                        dialogs.show_new_folder = false;
-                    }
-                });
-            });
-        if !open {
+        let choice = name_dialog(
+            ctx,
+            "new_folder",
+            "New folder",
+            "Folder name",
+            &format!("Created in {}", folder_label(state)),
+            "Create",
+            &mut dialogs.new_folder_name,
+        );
+        if choice != NameChoice::Pending {
             dialogs.show_new_folder = false;
         }
-        if confirm && !dialogs.new_folder_name.trim().is_empty() {
-            let name = dialogs.new_folder_name.clone();
-            dialogs.new_folder_name.clear();
-            dialogs.show_new_folder = false;
+        if choice == NameChoice::Confirm {
+            let name = std::mem::take(&mut dialogs.new_folder_name);
             state.create_folder(&name);
         }
     }
 
-    // New File / Note
     if dialogs.show_new_file {
-        let mut open = true;
-        let mut confirm = false;
-        egui::Window::new("New File / Note")
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-            .open(&mut open)
-            .show(ctx, |ui| {
-                ui.label("File name (e.g. notes.md):");
-                let resp = ui.text_edit_singleline(&mut dialogs.new_file_name);
-                if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                    confirm = true;
-                }
-                ui.add_space(6.0);
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui
-                        .add_enabled(
-                            !dialogs.new_file_name.trim().is_empty(),
-                            egui::Button::new("Create & Edit"),
-                        )
-                        .clicked()
-                    {
-                        confirm = true;
-                    }
-                    if ui.button("Cancel").clicked() {
-                        dialogs.show_new_file = false;
-                    }
-                });
-            });
-        if !open {
+        let choice = name_dialog(
+            ctx,
+            "new_file",
+            "New note or text file",
+            "File name",
+            "For example notes.md. It opens in the editor.",
+            "Create and edit",
+            &mut dialogs.new_file_name,
+        );
+        if choice != NameChoice::Pending {
             dialogs.show_new_file = false;
         }
-        if confirm && !dialogs.new_file_name.trim().is_empty() {
-            let name = dialogs.new_file_name.clone();
-            dialogs.show_new_file = false;
-            state.create_new_text_file(&name);
+        if choice == NameChoice::Confirm {
+            state.create_new_text_file(&dialogs.new_file_name.clone());
         }
     }
 
-    // Rename
     if let Some(target) = dialogs.rename_target.clone() {
-        let mut open = true;
-        let mut confirm = false;
-        egui::Window::new("Rename")
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-            .open(&mut open)
-            .show(ctx, |ui| {
-                ui.label(format!("Rename \"{}\":", target.name));
-                let resp = ui.text_edit_singleline(&mut dialogs.rename_value);
-                if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                    confirm = true;
-                }
-                ui.add_space(6.0);
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui
-                        .add_enabled(
-                            !dialogs.rename_value.trim().is_empty(),
-                            egui::Button::new("Rename"),
-                        )
-                        .clicked()
-                    {
-                        confirm = true;
-                    }
-                    if ui.button("Cancel").clicked() {
-                        dialogs.rename_target = None;
-                    }
-                });
-            });
-        if !open {
+        let choice = name_dialog(
+            ctx,
+            "rename",
+            if target.is_dir { "Rename folder" } else { "Rename file" },
+            "New name",
+            &format!("Now: {}", target.name),
+            "Rename",
+            &mut dialogs.rename_value,
+        );
+        if choice != NameChoice::Pending {
             dialogs.rename_target = None;
         }
-        if confirm && !dialogs.rename_value.trim().is_empty() {
-            let new_name = dialogs.rename_value.clone();
-            dialogs.rename_target = None;
-            state.rename_entry(target, &new_name);
+        if choice == NameChoice::Confirm {
+            state.rename_entry(target, &dialogs.rename_value.clone());
         }
     }
 
-    // Delete confirmation
-    if let Some(targets) = dialogs.delete_targets.clone() {
-        let mut open = true;
-        let mut confirm = false;
-        egui::Window::new(format!("Delete {} item(s)?", targets.len()))
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-            .open(&mut open)
-            .show(ctx, |ui| {
-                ui.label(
-                    RichText::new(format!(
-                        "This permanently deletes the selected item(s) from {}:",
-                        state.current_remote
-                    ))
-                    .color(ACCENT_AMBER),
-                );
-                for item in targets.iter().take(5) {
-                    ui.label(format!("• {}", item.name));
-                }
-                if targets.len() > 5 {
-                    ui.label(format!("…and {} more", targets.len() - 5));
-                }
-                ui.add_space(8.0);
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui
-                        .button(RichText::new("Delete").color(ACCENT_DANGER).strong())
-                        .clicked()
-                    {
-                        confirm = true;
-                    }
-                    if ui.button("Cancel").clicked() {
-                        dialogs.delete_targets = None;
-                    }
-                });
-            });
-        if !open {
-            dialogs.delete_targets = None;
-        }
-        if confirm {
-            dialogs.delete_targets = None;
-            state.delete_entries(targets);
-        }
-    }
+    render_delete_modal(ctx, state, dialogs);
+    render_exported_text_modal(ctx, state);
+}
 
-    // Exported text modal (rclone.conf or PQ vault)
-    if let Some(exported) = state.exported_text_modal.clone() {
-        let mut open = true;
-        egui::Window::new(format!("Exported: {}", exported.title))
-            .collapsible(false)
-            .resizable(true)
-            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-            .default_size(Vec2::new(560.0, 400.0))
-            .open(&mut open)
-            .show(ctx, |ui| {
-                let mut text = exported.content.clone();
-                egui::ScrollArea::vertical().max_height(310.0).show(ui, |ui| {
-                    ui.add(
-                        egui::TextEdit::multiline(&mut text)
-                            .font(egui::TextStyle::Monospace)
-                            .desired_width(f32::INFINITY)
-                            .desired_rows(14),
+fn render_delete_modal(
+    ctx: &egui::Context,
+    state: &mut DesktopAppState,
+    dialogs: &mut ExplorerDialogState,
+) {
+    const SHOWN: usize = 5;
+    let Some(targets) = dialogs.delete_targets.clone() else {
+        return;
+    };
+    let title = match targets.as_slice() {
+        [one] if one.is_dir => "Delete this folder?".to_string(),
+        [_] => "Delete this file?".to_string(),
+        many => format!("Delete {} items?", many.len()),
+    };
+    let mut confirm = false;
+    let mut cancel = false;
+    let out = dialog(
+        ctx,
+        "delete",
+        &title,
+        440.0,
+        |ui| {
+            let p = ThemePalette::of(ui);
+            let what = match targets.as_slice() {
+                [one] if one.is_dir => "This folder and everything in it",
+                [_] => "This file",
+                _ => "These items",
+            };
+            let mut text = format!("{what} will be permanently deleted from {}.", state.current_remote);
+            if targets.len() > 1 && targets.iter().any(|t| t.is_dir) {
+                text.push_str(" Folders are deleted with everything in them.");
+            }
+            ui.add(egui::Label::new(RichText::new(text).color(p.text_muted)).wrap());
+            ui.add_space(SPACE_XS);
+            list_well(ui, |ui| {
+                let line = |ui: &mut egui::Ui, icon: Option<(&str, Color32)>, text: &str, color| {
+                    let size = vec2(ui.available_width(), 30.0);
+                    let (row, resp) = ui.allocate_exact_size(size, Sense::hover());
+                    if let Some((icon, color)) = icon {
+                        let center = pos2(row.left() + SPACE_LG, row.center().y);
+                        paint_icon(ui, center, icon, FONT_ICON, color);
+                    }
+                    let name = Rect::from_min_max(
+                        pos2(row.left() + 32.0, row.top()),
+                        row.right_bottom() - vec2(SPACE_SM, 0.0),
                     );
-                });
-                ui.separator();
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.button("Close").clicked() {
-                        state.exported_text_modal = None;
+                    if paint_text(ui, name, text, regular(FONT_BODY), color, Align::Min) {
+                        resp.on_hover_text(text);
                     }
-                    if ui.button("Save to File…").clicked() {
-                        let suggested = if exported.title.contains("pqrclone") {
-                            "backup.pqrclone"
-                        } else {
-                            "rclone.conf"
-                        };
-                        if let Some(path) = rfd::FileDialog::new()
-                            .set_file_name(suggested)
-                            .save_file()
-                        {
-                            match std::fs::write(&path, &exported.content) {
-                                Ok(()) => {
-                                    state.status_message =
-                                        Some(format!("Saved to {}", path.display()));
-                                }
-                                Err(err) => {
-                                    state.error_message = Some(err.to_string());
-                                }
-                            }
-                        }
-                    }
-                    if ui
-                        .button(RichText::new("Copy to Clipboard").color(ACCENT_PRIMARY))
-                        .clicked()
-                    {
-                        ctx.copy_text(exported.content.clone());
-                        state.status_message = Some("Copied to clipboard".to_string());
-                    }
-                });
+                };
+                for item in targets.iter().take(SHOWN) {
+                    let icon = icons::icon_for_entry(item, &p);
+                    line(ui, Some(icon), &item.name, p.text_primary);
+                }
+                if targets.len() > SHOWN {
+                    let more = format!("and {} more", targets.len() - SHOWN);
+                    line(ui, None, &more, p.text_muted);
+                }
             });
-        if !open {
-            state.exported_text_modal = None;
-        }
+        },
+        |ui| {
+            confirm = Btn::danger_filled("Delete").icon(icons::DELETE).show(ui).clicked();
+            cancel = Btn::ghost("Cancel").show(ui).clicked();
+        },
+    );
+    if out.close || cancel || confirm {
+        dialogs.delete_targets = None;
+    }
+    if confirm {
+        state.delete_entries(targets);
+    }
+}
+
+/// Exported rclone.conf or encrypted backup, to copy or save.
+fn render_exported_text_modal(ctx: &egui::Context, state: &mut DesktopAppState) {
+    let Some(exported) = state.exported_text_modal.clone() else {
+        return;
+    };
+    let mut close = false;
+    let out = dialog(
+        ctx,
+        "exported_text",
+        &exported.title,
+        600.0,
+        |ui| {
+            let mut text = exported.content.clone();
+            text_area(ui, &mut text, "", 8);
+        },
+        |ui| {
+            if Btn::primary("Copy").icon(icons::COPY).show(ui).clicked() {
+                ctx.copy_text(exported.content.clone());
+                state.status_message = Some("Copied to clipboard".to_string());
+            }
+            if Btn::tonal("Save to file…").icon(icons::SAVE).show(ui).clicked() {
+                let suggested = if exported.title.contains("pqrclone") {
+                    "backup.pqrclone"
+                } else {
+                    "rclone.conf"
+                };
+                if let Some(path) = rfd::FileDialog::new().set_file_name(suggested).save_file() {
+                    match std::fs::write(&path, &exported.content) {
+                        Ok(()) => {
+                            state.status_message = Some(format!("Saved to {}", path.display()));
+                        }
+                        Err(err) => state.error_message = Some(err.to_string()),
+                    }
+                }
+            }
+            close = Btn::ghost("Close").show(ui).clicked();
+        },
+    );
+    if out.close || close {
+        state.exported_text_modal = None;
     }
 }

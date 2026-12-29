@@ -2,6 +2,7 @@
 
 use mobile_rclone_desktop::backend::{FfiRcloneBackend, RcloneBackend};
 use mobile_rclone_desktop::media_cache::{FolderMediaCacheManager, RustMediaCompressor};
+use mobile_rclone_desktop::models::ThemeMode;
 use mobile_rclone_desktop::state::DesktopAppState;
 use mobile_rclone_desktop::thumbnail_cache::ThumbnailCache;
 use mobile_rclone_desktop::ui::{DesktopApp, ScreenshotTourConfig};
@@ -9,12 +10,29 @@ use mobile_rclone_desktop::vault_seed::DesktopPaths;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-fn parse_cli_args() -> (Option<PathBuf>, Option<PathBuf>, Option<ScreenshotTourConfig>) {
+struct CliArgs {
+    data_dir: Option<PathBuf>,
+    local_root: Option<PathBuf>,
+    tour: Option<ScreenshotTourConfig>,
+    window_size: Option<[f32; 2]>,
+}
+
+/// Parses `WxH`, for example `1240x820`.
+fn parse_size(value: &str) -> Option<[f32; 2]> {
+    let (w, h) = value.split_once(['x', 'X'])?;
+    let (w, h) = (w.trim().parse::<f32>().ok()?, h.trim().parse::<f32>().ok()?);
+    (w >= 100.0 && h >= 100.0).then_some([w, h])
+}
+
+fn parse_cli_args() -> CliArgs {
     let mut args = std::env::args().skip(1);
     let mut data_dir: Option<PathBuf> = None;
     let mut local_root: Option<PathBuf> = None;
     let mut tour_dir: Option<PathBuf> = None;
     let mut tour_folder = String::new();
+    let mut tour_theme: Option<ThemeMode> = None;
+    let mut tour_states = false;
+    let mut window_size: Option<[f32; 2]> = None;
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -38,6 +56,17 @@ fn parse_cli_args() -> (Option<PathBuf>, Option<PathBuf>, Option<ScreenshotTourC
                     tour_folder = val;
                 }
             }
+            "--tour-theme" => {
+                tour_theme = match args.next().as_deref() {
+                    Some("dark") => Some(ThemeMode::Dark),
+                    Some("light") => Some(ThemeMode::Light),
+                    _ => None,
+                };
+            }
+            "--tour-states" => tour_states = true,
+            "--window-size" => {
+                window_size = args.next().as_deref().and_then(parse_size);
+            }
             _ => {}
         }
     }
@@ -45,8 +74,15 @@ fn parse_cli_args() -> (Option<PathBuf>, Option<PathBuf>, Option<ScreenshotTourC
     let tour = tour_dir.map(|output_dir| ScreenshotTourConfig {
         output_dir,
         target_folder: tour_folder,
+        theme: tour_theme,
+        states: tour_states,
     });
-    (data_dir, local_root, tour)
+    CliArgs {
+        data_dir,
+        local_root,
+        tour,
+        window_size,
+    }
 }
 
 fn load_window_icon() -> Option<egui::IconData> {
@@ -61,7 +97,12 @@ fn load_window_icon() -> Option<egui::IconData> {
 }
 
 fn main() -> eframe::Result<()> {
-    let (data_dir, local_root, tour) = parse_cli_args();
+    let CliArgs {
+        data_dir,
+        local_root,
+        tour,
+        window_size,
+    } = parse_cli_args();
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -99,7 +140,7 @@ fn main() -> eframe::Result<()> {
 
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("mobile-rclone Desktop")
-        .with_inner_size([1240.0, 820.0])
+        .with_inner_size(window_size.unwrap_or([1240.0, 820.0]))
         .with_min_inner_size([760.0, 520.0]);
     if let Some(icon) = load_window_icon() {
         viewport = viewport.with_icon(Arc::new(icon));

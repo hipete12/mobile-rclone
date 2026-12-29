@@ -5,6 +5,14 @@ plugins {
     id("org.jetbrains.kotlin.plugin.serialization")
 }
 
+// The Android framework jar for Robolectric is resolved by Gradle like any other dependency (cached,
+// same repositories) rather than being downloaded by the test process. Must match robolectric.properties.
+val robolectricSdk: Configuration by configurations.creating { isTransitive = false }
+val robolectricSdkDir = tasks.register<Sync>("robolectricSdkDir") {
+    from(robolectricSdk)
+    into(layout.buildDirectory.dir("robolectric-sdk"))
+}
+
 android {
     namespace = "com.mobilerclone"
     compileSdk = 35
@@ -13,8 +21,8 @@ android {
         applicationId = "com.mobilerclone"
         minSdk = 26
         targetSdk = 35
-        versionCode = 15
-        versionName = "0.2.6"
+        versionCode = 16
+        versionName = "0.2.7"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -84,6 +92,20 @@ android {
         unitTests {
             isIncludeAndroidResources = true
             isReturnDefaultValues = true
+            all { test ->
+                test.maxHeapSize = "2g"
+                test.dependsOn(robolectricSdkDir)
+                test.systemProperty("robolectric.offline", "true")
+                test.systemProperty("robolectric.dependency.dir", robolectricSdkDir.get().destinationDir.path)
+                // `-PuiShots=<out dir>` renders the full screenshot gallery; see UiGalleryTest.
+                val shots = findProperty("uiShots")?.toString()
+                if (shots != null) {
+                    test.outputs.upToDateWhen { false }
+                    test.systemProperty("ui.shots.dir", shots.ifBlank { file("build/ui-shots").path })
+                    test.systemProperty("ui.shots.device", findProperty("uiShotsDevice")?.toString().orEmpty())
+                    test.systemProperty("ui.shots.name", findProperty("uiShotsName")?.toString().orEmpty())
+                }
+            }
         }
     }
 }
@@ -114,7 +136,11 @@ dependencies {
 
     debugImplementation("androidx.compose.ui:ui-tooling")
 
+    testImplementation(composeBom)
+    testImplementation("androidx.compose.ui:ui-test-junit4")
+    testImplementation("androidx.test.espresso:espresso-core:3.5.0")
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.9.0")
     testImplementation("org.robolectric:robolectric:4.13")
+    robolectricSdk("org.robolectric:android-all-instrumented:14-robolectric-10818077-i6")
 }

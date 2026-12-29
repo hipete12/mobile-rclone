@@ -4,9 +4,9 @@ import android.graphics.Bitmap
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
@@ -15,19 +15,16 @@ import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.PaddingValues
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -35,19 +32,15 @@ import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.automirrored.filled.OpenInNew
-import androidx.compose.material.icons.filled.BrokenImage
-import androidx.compose.material.icons.filled.Cached
-import androidx.compose.material.icons.filled.HighQuality
-import androidx.compose.material.icons.filled.Image
-import androidx.compose.material.icons.filled.ZoomOutMap
+import androidx.compose.material.icons.automirrored.outlined.OpenInNew
+import androidx.compose.material.icons.outlined.BrokenImage
+import androidx.compose.material.icons.outlined.HighQuality
+import androidx.compose.material.icons.outlined.PhotoLibrary
+import androidx.compose.material.icons.outlined.ZoomOutMap
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Surface
-import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -69,17 +62,35 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import com.mobilerclone.rclone.FileEntry
 import com.mobilerclone.rclone.RcloneConfigHelper
-import kotlinx.coroutines.launch
+import com.mobilerclone.ui.components.AppIcons
+import com.mobilerclone.ui.components.AppMenuItem
+import com.mobilerclone.ui.components.AppTopBar
+import com.mobilerclone.ui.components.BackButton
+import com.mobilerclone.ui.components.BarAction
+import com.mobilerclone.ui.components.EmptyState
+import com.mobilerclone.ui.theme.Dimens
+import com.mobilerclone.ui.theme.MobileRcloneTheme
 import kotlin.math.abs
+import kotlinx.coroutines.launch
 
+/** Shows the pictures of a folder on black, in the dark colours whatever the theme of the app is. */
 @Composable
 fun ImageViewerScreen(
+    viewer: ImageViewerState,
+    state: MainUiState,
+    controller: MainController,
+    thumbnailCache: ImageThumbnailCache,
+    onClose: () -> Unit
+) = MobileRcloneTheme(darkTheme = true) { ViewerContent(viewer, state, controller, thumbnailCache, onClose) }
+
+@Composable
+private fun ViewerContent(
     viewer: ImageViewerState,
     state: MainUiState,
     controller: MainController,
@@ -95,7 +106,7 @@ fun ImageViewerScreen(
     val initialPage = viewer.currentIndex.coerceIn(0, entries.lastIndex)
     val pagerState = rememberPagerState(initialPage = initialPage) { entries.size }
     val stripState = rememberLazyListState(
-        initialFirstVisibleItemIndex = (initialPage - 2).coerceAtLeast(0)
+        initialFirstVisibleItemIndex = initialPage
     )
     val coroutineScope = rememberCoroutineScope()
 
@@ -115,10 +126,8 @@ fun ImageViewerScreen(
     LaunchedEffect(pagerState.currentPage) {
         val idx = pagerState.currentPage.coerceIn(0, entries.lastIndex)
         controller.setImageViewerIndex(idx)
-        runCatching {
-            val targetScroll = (idx - 2).coerceAtLeast(0)
-            stripState.animateScrollToItem(targetScroll)
-        }
+        // The padding at both ends of the strip is half its width, so this centres the current picture.
+        runCatching { stripState.animateScrollToItem(idx) }
     }
 
     val pathToIndex = remember(entries) {
@@ -132,8 +141,10 @@ fun ImageViewerScreen(
         val loaded = HashSet<String>()
         while (loaded.size < entries.size) {
             val active = pagerState.currentPage.coerceIn(0, entries.lastIndex)
-            val firstVisible = stripState.firstVisibleItemIndex.coerceIn(0, entries.lastIndex)
-            val focusIdx = if (abs(firstVisible - active) > 4) firstVisible + 2 else active
+            val strip = stripState.layoutInfo
+            val stripCentre = (strip.viewportStartOffset + strip.viewportEndOffset) / 2
+            val centred = strip.visibleItemsInfo.minByOrNull { abs(it.offset + it.size / 2 - stripCentre) }?.index ?: active
+            val focusIdx = if (abs(centred - active) > 4) centred else active
             val nextIdx = (0 until entries.size)
                 .filter { entries[it].path !in loaded }
                 .minByOrNull { abs(it - focusIdx) }
@@ -275,7 +286,7 @@ fun ImageViewerScreen(
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(Color.Black)
+            .background(MaterialTheme.colorScheme.scrim)
     ) {
         HorizontalPager(
             state = pagerState,
@@ -309,161 +320,145 @@ fun ImageViewerScreen(
                 isFailed = isFailed,
                 resetSignal = resetZoomTriggers[pageEntry.path] ?: 0,
                 onScaleChanged = { sc -> pageScales[pageEntry.path] = sc },
-                onSingleTap = { showChrome = !showChrome }
+                onSingleTap = { showChrome = !showChrome },
+                onOpenWith = { controller.openFile(pageEntry, alwaysChoose = true, forceOriginal = true) }
             )
         }
 
-        // Top translucent bar (Back, Name & X/N index, .img Cache toggle, Zoom Reset, Open External)
         AnimatedVisibility(
             visible = showChrome,
             enter = fadeIn(),
             exit = fadeOut(),
             modifier = Modifier.align(Alignment.TopCenter)
         ) {
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(
-                        Brush.verticalGradient(
-                            colors = listOf(Color.Black.copy(alpha = 0.78f), Color.Transparent)
-                        )
-                    )
-                    .statusBarsPadding()
-                    .padding(horizontal = 6.dp, vertical = 6.dp)
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    IconButton(onClick = onClose) {
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                            contentDescription = "Close viewer",
-                            tint = Color.White
-                        )
-                    }
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = currentEntry.name,
-                            color = Color.White,
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        val hasCachedForCurrent = currentCachedRec != null && currentCachedRec.cachedFileName.isNotBlank()
-                        val metaSuffix = when {
-                            currentCachedMediaPath != null -> " • .img cache"
-                            hasCachedForCurrent -> " • Original"
-                            else -> ""
-                        }
-                        Text(
-                            text = "${currentIdx + 1} / ${entries.size} • ${RcloneConfigHelper.formatBytes(currentEntry.size)}$metaSuffix",
-                            color = Color.White.copy(alpha = 0.78f),
-                            style = MaterialTheme.typography.labelSmall,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-
-                    if (isCurrentZoomed) {
-                        IconButton(
-                            onClick = {
-                                resetZoomTriggers[currentEntry.path] =
-                                    (resetZoomTriggers[currentEntry.path] ?: 0) + 1
-                            }
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.ZoomOutMap,
-                                contentDescription = "Reset zoom",
-                                tint = Color.White
-                            )
-                        }
-                    }
-
-                    val isUsingCache = viewer.preferCached
-                    IconButton(onClick = { controller.toggleImageViewerPreferCached() }) {
-                        Icon(
-                            imageVector = if (isUsingCache) Icons.Default.Cached else Icons.Default.HighQuality,
-                            contentDescription = if (isUsingCache) "Viewing .img cache (tap for original)" else "Viewing original (tap for .img cache)",
-                            tint = if (isUsingCache) Color(0xFF34D399) else Color.White.copy(alpha = 0.85f)
-                        )
-                    }
-
-                    IconButton(
-                        onClick = { controller.openFile(currentEntry, alwaysChoose = true, forceOriginal = true) }
-                    ) {
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Filled.OpenInNew,
-                            contentDescription = "Open with external app",
-                            tint = Color.White
-                        )
-                    }
-                }
-            }
+            val hasCachedCopy = currentCachedRec != null && currentCachedRec.cachedFileName.isNotBlank()
+            ViewerBar(
+                name = currentEntry.name,
+                details = listOfNotNull(
+                    "${currentIdx + 1} of ${entries.size}",
+                    RcloneConfigHelper.formatBytes(currentEntry.size),
+                    if (currentCachedMediaPath != null) "small copy" else if (hasCachedCopy) "original" else null
+                ).joinToString(", "),
+                zoomed = isCurrentZoomed,
+                preferCached = viewer.preferCached,
+                onResetZoom = {
+                    resetZoomTriggers[currentEntry.path] = (resetZoomTriggers[currentEntry.path] ?: 0) + 1
+                },
+                onTogglePreferCached = { controller.toggleImageViewerPreferCached() },
+                onOpenWith = { controller.openFile(currentEntry, alwaysChoose = true, forceOriginal = true) },
+                onClose = onClose
+            )
         }
 
-        // Bottom scrollable thumbnail filmstrip (quick jump across images in folder)
         AnimatedVisibility(
             visible = showChrome && entries.size > 1,
             enter = fadeIn(),
             exit = fadeOut(),
             modifier = Modifier.align(Alignment.BottomCenter)
         ) {
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(
-                        Brush.verticalGradient(
-                            colors = listOf(Color.Transparent, Color.Black.copy(alpha = 0.84f))
-                        )
-                    )
-                    .navigationBarsPadding()
-                    .padding(vertical = 8.dp)
-            ) {
-                LazyRow(
-                    state = stripState,
-                    contentPadding = PaddingValues(horizontal = 14.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically
+            Filmstrip(
+                entries = entries,
+                currentIndex = currentIdx,
+                thumbnails = stripThumbnails,
+                state = stripState,
+                onSelect = { idx -> coroutineScope.launch { pagerState.animateScrollToPage(idx) } }
+            )
+        }
+    }
+}
+
+@Composable
+private fun ViewerBar(
+    name: String,
+    details: String,
+    zoomed: Boolean,
+    preferCached: Boolean,
+    onResetZoom: () -> Unit,
+    onTogglePreferCached: () -> Unit,
+    onOpenWith: () -> Unit,
+    onClose: () -> Unit
+) {
+    val scrim = MaterialTheme.colorScheme.scrim
+    val shade = Brush.verticalGradient(0f to scrim.copy(alpha = 0.8f), 0.75f to scrim.copy(alpha = 0.7f), 1f to Color.Transparent)
+    Box(Modifier.background(shade).padding(bottom = 24.dp)) {
+        AppTopBar(
+            title = name,
+            subtitle = details,
+            containerColor = Color.Transparent,
+            navigationIcon = { BackButton(onClose, contentDescription = "Close viewer") },
+            actions = if (zoomed) listOf(BarAction(Icons.Outlined.ZoomOutMap, "Reset zoom", onResetZoom)) else emptyList(),
+            menuContent = { close ->
+                AppMenuItem(
+                    "Small copy",
+                    { close(); if (!preferCached) onTogglePreferCached() },
+                    icon = Icons.Outlined.PhotoLibrary,
+                    supporting = "Cached, loads faster",
+                    selected = preferCached
+                )
+                AppMenuItem(
+                    "Original",
+                    { close(); if (preferCached) onTogglePreferCached() },
+                    icon = Icons.Outlined.HighQuality,
+                    supporting = "Full quality",
+                    selected = !preferCached
+                )
+                HorizontalDivider(Modifier.padding(vertical = 4.dp))
+                AppMenuItem("Open with…", { close(); onOpenWith() }, icon = Icons.AutoMirrored.Outlined.OpenInNew)
+            }
+        )
+    }
+}
+
+private val StripItem = 56.dp
+
+/** All pictures of the folder; the current one is in the middle and framed. */
+@Composable
+private fun Filmstrip(
+    entries: List<FileEntry>,
+    currentIndex: Int,
+    thumbnails: Map<String, Bitmap>,
+    state: LazyListState,
+    onSelect: (Int) -> Unit
+) {
+    val scheme = MaterialTheme.colorScheme
+    BoxWithConstraints(
+        Modifier
+            .fillMaxWidth()
+            .background(Brush.verticalGradient(listOf(Color.Transparent, scheme.scrim.copy(alpha = 0.8f))))
+            .navigationBarsPadding()
+            .padding(vertical = 12.dp)
+    ) {
+        LazyRow(
+            state = state,
+            contentPadding = PaddingValues(horizontal = ((maxWidth - StripItem) / 2).coerceAtLeast(0.dp)),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            itemsIndexed(entries, key = { _, item -> item.path }) { idx, item ->
+                val current = idx == currentIndex
+                val shape = MaterialTheme.shapes.small
+                Box(
+                    Modifier
+                        .size(StripItem)
+                        .clip(shape)
+                        .background(scheme.surfaceContainerHighest)
+                        .then(if (current) Modifier.border(3.dp, scheme.primary, shape) else Modifier)
+                        .clickable { onSelect(idx) }
+                        .semantics { selected = current },
+                    contentAlignment = Alignment.Center
                 ) {
-                    itemsIndexed(entries, key = { _, item -> item.path }) { idx, item ->
-                        val isSelected = idx == currentIdx
-                        val thumbBmp = stripThumbnails[item.path]
-                        Surface(
-                            shape = RoundedCornerShape(8.dp),
-                            border = if (isSelected) {
-                                BorderStroke(2.5.dp, Color(0xFF38BDF8))
-                            } else {
-                                BorderStroke(1.dp, Color.White.copy(alpha = 0.18f))
-                            },
-                            color = Color(0xFF161D2A),
+                    val thumbnail = thumbnails[item.path]
+                    if (thumbnail != null) {
+                        Image(
+                            bitmap = thumbnail.asImageBitmap(),
+                            contentDescription = item.name,
+                            contentScale = ContentScale.Crop,
+                            alpha = if (current) 1f else 0.6f,
                             modifier = Modifier
-                                .size(if (isSelected) 62.dp else 54.dp)
-                                .clip(RoundedCornerShape(8.dp))
-                                .clickable {
-                                    coroutineScope.launch { pagerState.animateScrollToPage(idx) }
-                                }
-                        ) {
-                            Box(contentAlignment = Alignment.Center) {
-                                if (thumbBmp != null) {
-                                    Image(
-                                        bitmap = thumbBmp.asImageBitmap(),
-                                        contentDescription = item.name,
-                                        contentScale = ContentScale.Crop,
-                                        alpha = if (isSelected) 1f else 0.72f,
-                                        modifier = Modifier.fillMaxSize()
-                                    )
-                                } else {
-                                    Icon(
-                                        imageVector = Icons.Default.Image,
-                                        contentDescription = null,
-                                        tint = Color.White.copy(alpha = 0.35f),
-                                        modifier = Modifier.size(20.dp)
-                                    )
-                                }
-                            }
-                        }
+                                .fillMaxSize()
+                                .then(if (current) Modifier.padding(5.dp).clip(RoundedCornerShape(4.dp)) else Modifier)
+                        )
+                    } else {
+                        Icon(AppIcons.Image, item.name, Modifier.size(Dimens.iconSmall), tint = scheme.onSurfaceVariant)
                     }
                 }
             }
@@ -479,7 +474,8 @@ private fun ZoomableImagePage(
     isFailed: Boolean,
     resetSignal: Int,
     onScaleChanged: (Float) -> Unit,
-    onSingleTap: () -> Unit
+    onSingleTap: () -> Unit,
+    onOpenWith: () -> Unit
 ) {
     var scale by remember(entry.path) { mutableFloatStateOf(1f) }
     var offset by remember(entry.path) { mutableStateOf(Offset.Zero) }
@@ -583,28 +579,22 @@ private fun ZoomableImagePage(
             )
             if (bitmap == null) {
                 CircularProgressIndicator(
-                    color = Color.White.copy(alpha = 0.85f),
-                    strokeWidth = 2.5.dp,
+                    strokeWidth = 3.dp,
                     modifier = Modifier.size(32.dp)
                 )
             }
         } else if (isFailed) {
-            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                Icon(
-                    imageVector = Icons.Default.BrokenImage,
-                    contentDescription = null,
-                    tint = Color.White.copy(alpha = 0.6f),
-                    modifier = Modifier.size(48.dp)
-                )
-                Spacer(Modifier.height(8.dp))
-                Text(
-                    text = "Unable to decode image",
-                    color = Color.White.copy(alpha = 0.72f),
-                    style = MaterialTheme.typography.bodyMedium
-                )
-            }
+            EmptyState(
+                icon = Icons.Outlined.BrokenImage,
+                title = "Cannot show this picture",
+                message = entry.name,
+                modifier = Modifier.padding(top = 40.dp, bottom = 88.dp),
+                actionLabel = "Open with…",
+                actionIcon = Icons.AutoMirrored.Outlined.OpenInNew,
+                onAction = onOpenWith
+            )
         } else {
-            CircularProgressIndicator(color = Color.White)
+            CircularProgressIndicator(Modifier.size(32.dp), strokeWidth = 3.dp)
         }
     }
 }

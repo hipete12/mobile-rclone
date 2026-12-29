@@ -7,12 +7,14 @@ use mobile_rclone_desktop::media_cache::{FolderMediaCacheManager, RustMediaCompr
 use mobile_rclone_desktop::models::{
     BackendSchema, BackendTemplate, CryptSetupRequest, EntropyEstimate, ExplorerViewMode,
     FileEntry, GeneratedSecret, HandleInfo, InitResult, OAuthStartResult, OAuthWaitResult,
-    RemoteInfo, SecuritySummary, StreamRegistration, TransferJob, ValidationResult,
+    RemoteInfo, SecuritySummary, StreamRegistration, ThemeMode, TransferJob, ValidationResult,
 };
 use mobile_rclone_desktop::state::DesktopAppState;
 use mobile_rclone_desktop::thumbnail_cache::ThumbnailCache;
 use mobile_rclone_desktop::ui::dialogs::ExplorerDialogState;
 use mobile_rclone_desktop::ui::explorer::render_explorer_screen;
+use mobile_rclone_desktop::ui::icons;
+use mobile_rclone_desktop::ui::DesktopApp;
 use mobile_rclone_desktop::vault_seed::DesktopPaths;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -348,8 +350,13 @@ impl Harness {
         }];
         state.entries = backend.fs.lock().unwrap().list("");
 
+        // Same fonts and style as the real app: the widgets use its font families.
+        let ctx = Context::default();
+        mobile_rclone_desktop::fonts::install_multilingual_fonts(&ctx);
+        mobile_rclone_desktop::theme::apply_theme(&ctx, ThemeMode::Dark);
+
         Self {
-            ctx: Context::default(),
+            ctx,
             rt,
             backend,
             state,
@@ -519,7 +526,7 @@ fn single_click_selects_double_click_navigates_and_three_dots_menu_works_on_ever
 
     let projects_pos = find_text_center(&out, "Projects").expect("Projects folder must render");
     let backups_pos = find_text_center(&out, "Backups").expect("Backups folder must render");
-    let dots = find_all_text_centers(&out, "•••");
+    let dots = find_all_text_centers(&out, icons::MORE);
     assert!(
         dots.len() >= 4,
         "every row must render its own ••• button, found {}",
@@ -530,22 +537,23 @@ fn single_click_selects_double_click_navigates_and_three_dots_menu_works_on_ever
     h.click_at(dots[0], Modifiers::NONE);
     let menu_out_0 = h.step(vec![], Modifiers::NONE, 0.05);
     assert!(
-        find_text_center(&menu_out_0, "Open Folder").is_some(),
-        "clicking ••• on row 0 must open folder menu with 'Open Folder'"
+        find_text_center(&menu_out_0, "Open folder").is_some(),
+        "clicking ••• on row 0 must open folder menu with 'Open folder'"
     );
     assert!(
-        find_text_center(&menu_out_0, "Rename (F2)").is_some(),
-        "clicking ••• on row 0 must render 'Rename (F2)'"
+        find_text_center(&menu_out_0, "Rename").is_some()
+            && find_text_center(&menu_out_0, "F2").is_some(),
+        "clicking ••• on row 0 must render 'Rename' with its shortcut 'F2'"
     );
 
     // Close menu by clicking empty space, then click ••• on row 1
     h.click_at(Pos2::new(500.0, 650.0), Modifiers::NONE);
     let out2 = h.step(vec![], Modifiers::NONE, 0.05);
-    let dots2 = find_all_text_centers(&out2, "•••");
+    let dots2 = find_all_text_centers(&out2, icons::MORE);
     h.click_at(dots2[1], Modifiers::NONE);
     let menu_out_1 = h.step(vec![], Modifiers::NONE, 0.05);
     assert!(
-        find_text_center(&menu_out_1, "Open Folder").is_some(),
+        find_text_center(&menu_out_1, "Open folder").is_some(),
         "clicking ••• on row 1 must ALSO open folder menu"
     );
     h.click_at(Pos2::new(500.0, 650.0), Modifiers::NONE);
@@ -692,7 +700,7 @@ fn ctrl_c_x_v_z_a_f2_delete_and_drag_drop_move_with_undo() {
     h.state.clear_selection();
     h.state.view_mode = ExplorerViewMode::Grid;
     let grid_out = h.step(vec![], Modifiers::NONE, 0.5);
-    let grid_dots = find_all_text_centers(&grid_out, "•••");
+    let grid_dots = find_all_text_centers(&grid_out, icons::MORE);
     assert!(
         grid_dots.len() >= 2,
         "Grid View tiles must render ••• menu buttons, found {}",
@@ -701,8 +709,8 @@ fn ctrl_c_x_v_z_a_f2_delete_and_drag_drop_move_with_undo() {
     h.click_at(grid_dots[0], Modifiers::NONE);
     let grid_menu_out = h.step(vec![], Modifiers::NONE, 0.05);
     assert!(
-        find_text_center(&grid_menu_out, "Open Folder").is_some(),
-        "clicking ••• on Grid View folder tile must open menu with 'Open Folder'"
+        find_text_center(&grid_menu_out, "Open folder").is_some(),
+        "clicking ••• on Grid View folder tile must open menu with 'Open folder'"
     );
     // Close menu and double-click Projects from empty selection
     h.click_at(Pos2::new(1050.0, 720.0), Modifiers::NONE);
@@ -768,7 +776,7 @@ fn grid_view_renders_pictures_above_folders_and_other_files() {
 
     let pic_a_pos = find_text_center(&out, "alpha_pic.jpg").expect("alpha_pic.jpg painted");
     let pic_b_pos = find_text_center(&out, "beta_pic.png").expect("beta_pic.png painted");
-    let sep_pos = find_text_center(&out, "Folders & Other Files").expect("section divider painted");
+    let sep_pos = find_text_center(&out, "Folders and other files").expect("section divider painted");
     let folder_pos = find_text_center(&out, "AlbumFolder").expect("AlbumFolder painted");
     let note_pos = find_text_center(&out, "notes.txt").expect("notes.txt painted");
 
@@ -781,11 +789,48 @@ fn grid_view_renders_pictures_above_folders_and_other_files() {
     );
     assert!(
         sep_pos.y < folder_pos.y && sep_pos.y < note_pos.y,
-        "Folders & Other Files must render cleanly below pictures divider: sep={:?}, folder={:?}, note={:?}",
+        "Folders and other files must render cleanly below pictures divider: sep={:?}, folder={:?}, note={:?}",
         sep_pos,
         folder_pos,
         note_pos
     );
+}
+
+/// Without file names there is no caption: the menu button floats over the picture on hover, and
+/// its menu must stay open while the pointer moves away from the picture.
+#[test]
+fn grid_tile_without_caption_opens_its_menu_from_the_floating_button() {
+    let mut h = Harness::new();
+    h.state.entries = vec![FileEntry {
+        name: "alpha_pic.jpg".into(),
+        path: "alpha_pic.jpg".into(),
+        size: 1024,
+        mime_type: "image/jpeg".into(),
+        mod_time_millis: 300,
+        is_dir: false,
+    }];
+    let config = mobile_rclone_desktop::models::GridViewConfig {
+        show_labels: false,
+        ..Default::default()
+    };
+    h.state.enter_grid_view(config, false);
+    let out = h.step(vec![], Modifiers::NONE, 0.2);
+    assert!(find_text_center(&out, "alpha_pic.jpg").is_none());
+    assert!(
+        find_text_center(&out, icons::MORE).is_none(),
+        "the button must be hidden until the tile is hovered"
+    );
+
+    h.step(vec![Event::PointerMoved(Pos2::new(120.0, 200.0))], Modifiers::NONE, 0.05);
+    let hover = h.step(vec![], Modifiers::NONE, 0.05);
+    let more = find_text_center(&hover, icons::MORE).expect("hovering must show the button");
+    h.click_at(more, Modifiers::NONE);
+    let away = Event::PointerMoved(Pos2::new(900.0, 700.0));
+    h.step(vec![away], Modifiers::NONE, 0.05);
+    let menu = h.step(vec![], Modifiers::NONE, 0.05);
+    let rename = find_text_center(&menu, "Rename").expect("the menu must stay open");
+    h.click_at(rename, Modifiers::NONE);
+    assert!(h.dialogs.rename_target.is_some());
 }
 
 #[test]
@@ -842,4 +887,101 @@ fn grid_button_enters_immediately_and_locks_loaded_tile_keys() {
         Some(orig_key.as_str()),
         "Already-rendered grid tile key must stay locked instead of swapping when .img manifest arrives"
     );
+}
+
+/// Regression test: v0.2.5 stopped installing the multilingual fallback fonts at startup, so
+/// Chinese file names rendered as `□` even though the font loader itself was still correct.
+/// Exercises the real `DesktopApp::new` startup path instead of calling the loader directly.
+#[test]
+fn desktop_app_startup_installs_fonts_that_render_chinese_file_names() {
+    let harness = Harness::new();
+    let ctx = Context::default();
+    let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+    let _guard = harness.rt.enter();
+    let mut app = DesktopApp::new(&cc, harness.state, None);
+
+    for mode in [ThemeMode::Dark, ThemeMode::Light] {
+        app.state.set_theme_mode(mode);
+        mobile_rclone_desktop::theme::apply_theme(&ctx, mode);
+        let _ = ctx.run(RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.label("中文资料库");
+            });
+        });
+        for sample in ["中文资料库", "繁體中文", "日本語フォルダ", "한국어"] {
+            for font_id in [
+                egui::FontId::proportional(14.0),
+                egui::FontId::monospace(14.0),
+                mobile_rclone_desktop::theme::medium(14.0),
+                mobile_rclone_desktop::theme::semibold(14.0),
+            ] {
+                assert!(
+                    ctx.fonts(|f| f.has_glyphs(&font_id, sample)),
+                    "{sample:?} would render as empty boxes with {font_id:?} in {mode:?} mode"
+                );
+            }
+        }
+    }
+}
+
+/// The banner reacts to clicks as a whole; that must not swallow the clicks on its own buttons.
+#[test]
+fn banner_buttons_act_themselves_and_the_rest_of_the_banner_opens_details() {
+    use mobile_rclone_desktop::models::{
+        DesktopTransferBatch, TransferBatchDirection, TransferBatchStatus,
+    };
+    let mut h = Harness::new();
+    h.state.media_cache_config.enabled = true;
+    h.state.folder_cache_status = Some(mobile_rclone_desktop::models::FolderCacheStatus {
+        cached_item_count: 6,
+        ..Default::default()
+    });
+    h.state.batches = vec![DesktopTransferBatch {
+        id: "b1".into(),
+        title: "Camera Roll".into(),
+        direction: TransferBatchDirection::Upload,
+        src_remote: String::new(),
+        src_dir: String::new(),
+        dst_remote: "local".into(),
+        dst_dir: String::new(),
+        status: TransferBatchStatus::Failed,
+        status_detail: String::new(),
+        last_error: "quota exceeded".into(),
+        created_at_ms: 0,
+        total_files: 4,
+        completed_files: 1,
+        failed_files: 0,
+        total_bytes: 400,
+        completed_bytes: 100,
+        active_file_name: String::new(),
+        active_file_transferred: 0,
+        active_file_total: 0,
+        speed_bytes_per_sec: 0.0,
+        items: Vec::new(),
+    }];
+
+    h.step(vec![], Modifiers::NONE, 0.2);
+    let out = h.step(vec![], Modifiers::NONE, 0.2);
+    let options = find_text_center(&out, "Options").expect("Options painted");
+    h.click_at(options, Modifiers::NONE);
+    assert!(h.dialogs.show_media_cache, "Options must open the media cache dialog");
+    assert!(h.state.progress_detail_target.is_none(), "Options must not open the details");
+    h.dialogs.show_media_cache = false;
+
+    let out = h.step(vec![], Modifiers::NONE, 1.0);
+    let resume = find_text_center(&out, "Resume").expect("Resume painted");
+    let (_, title) = collect_text_rects(&out)
+        .into_iter()
+        .find(|(text, _)| text.starts_with("Upload failed at"))
+        .expect("banner title painted");
+    let title = title.center();
+    h.click_at(title, Modifiers::NONE);
+    assert!(h.state.progress_detail_target.is_some(), "the banner itself opens the details");
+    h.state.progress_detail_target = None;
+
+    h.step(vec![], Modifiers::NONE, 1.0);
+    h.click_at(resume, Modifiers::NONE);
+    assert!(h.state.progress_detail_target.is_none(), "Resume must not open the details");
+    // Resuming clears the error right away; this batch has no items, so its run ends at once.
+    assert_eq!(h.state.batches[0].last_error, "", "Resume must resume the batch");
 }
