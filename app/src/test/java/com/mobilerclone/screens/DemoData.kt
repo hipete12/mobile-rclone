@@ -103,6 +103,17 @@ object DemoData {
         RemoteInfo("scratch", "memory")
     )
 
+    val security = com.mobilerclone.rclone.SecuritySummary(
+        vaultKem = "ML-KEM-1024 (NIST FIPS 203) + X25519 + HKDF-SHA-512",
+        vaultAead = "XChaCha20-Poly1305 (256-bit key / 128-bit PQ security)",
+        exportKdf = "Argon2id (64 MiB, 3 iterations, 4 lanes)",
+        transportTls = "TLS 1.3 with X25519MLKEM768 where the server supports it",
+        remoteCryptCipher = "rclone crypt XSalsa20-Poly1305 (256-bit) + EME-AES-256"
+    )
+
+    const val CONF = "[minio-lab]\ntype = s3\nendpoint = https://s3.example.com:9000\n\n" +
+        "[$LONG_REMOTE-copy]\ntype = smb\nhost = nas.local\n\n[公司网盘]\ntype = webdav\nurl = https://cloud.example.cn\n"
+
     val templates: List<BackendTemplate> = listOf(
         BackendTemplate(
             "s3", "S3 / MinIO / R2 / Custom Endpoint", "Object Storage",

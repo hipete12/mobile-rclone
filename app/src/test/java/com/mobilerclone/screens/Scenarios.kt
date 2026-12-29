@@ -152,31 +152,62 @@ object Scenarios {
         // Remotes
         Scenario("40_remotes", state = { it.remotes() }),
         Scenario("41_remotes_end", state = { it.remotes() }, act = { swipeUp(); swipeUp(); swipeUp() }),
+        Scenario("41b_remotes_missing_base", backend = { remotes = DemoData.manyRemotes.filter { it.isCrypt } }, state = { it.remotes() }),
         Scenario("42_remotes_only_local", backend = { remotes = DemoData.manyRemotes.take(1) }, state = { it.remotes() }),
         Scenario("43_menu_remote_actions", state = { it.remotes() }, act = { tap("Remote actions", 1) }),
-        Scenario("44_dialog_security", state = { it.remotes() }, act = { tapAny("Post-Quantum Security Info", "Security details") }),
-        Scenario("45_dialog_add_remote", state = { it.remotes() }, act = { tap("Add Remote") }),
-        Scenario("46_dialog_add_remote_type_menu", state = { it.remotes() }, act = { tap("Add Remote"); tap("Remote Type / Provider") }),
-        Scenario("47_dialog_edit_remote", state = { it.remotes() }, act = { tap("Remote actions", 1); tap("Edit Configuration") }),
+        Scenario("43b_menu_remotes_more", state = { it.remotes() }, act = { tap("More options") }),
+        Scenario("44_dialog_security", state = { it.remotes().copy(security = DemoData.security) }, act = { tap("Details") }),
+        Scenario("45_dialog_add_remote", state = { it.remotes() }, act = { tap("Add remote") }),
+        Scenario("45b_dialog_add_remote_checked", state = { it.remotes() }, act = {
+            tap("Add remote"); type("Name", "名字 not valid"); tap("Validate")
+        }),
+        Scenario("45c_dialog_add_drive", state = { it.remotes() }, act = {
+            swipeUp(); swipeUp(); swipeUp(); tap("Google Drive", -1)
+        }),
+        Scenario("46_dialog_add_remote_type_menu", state = { it.remotes() }, act = { tap("Add remote"); tap("Type") }),
+        Scenario("46b_dialog_add_remote_provider_menu", state = { it.remotes() }, act = { tap("Add remote"); tap("Provider") }),
+        Scenario("47_dialog_edit_remote", state = { it.remotes() }, act = { tap("Remote actions", 1); tap("Edit") }),
         Scenario("48_dialog_edit_remote_end", state = { it.remotes() }, act = {
-            tap("Remote actions", 1); tap("Edit Configuration"); scrollTo("some_legacy_key")
+            tap("Remote actions", 1); tap("Edit"); scrollTo("Some legacy key")
         }),
-        Scenario("49_dialog_option_picker", state = { it.remotes() }, act = { tap("Add Remote"); tap("Add Option") }),
-        Scenario("50_dialog_crypt", state = { it.remotes() }, act = { tap("Remote actions", 1); tap("Encrypt with Crypt") }),
+        Scenario("48b_dialog_edit_remote_warning", state = { it.remotes() }, act = {
+            tap("Remote actions", 1); tap("Edit"); scrollTo("some_legacy_key is not a known option for s3 and will be ignored by rclone")
+        }),
+        Scenario("49_dialog_option_picker", state = { it.remotes() }, act = { tap("Add remote"); tap("Add option") }),
+        Scenario("49b_dialog_option_picker_custom", state = { it.remotes() }, act = {
+            tap("Add remote"); tap("Add option"); type("Search options", "nothing like it"); tap("Add an option that is not listed")
+        }),
+        Scenario("50_dialog_crypt", state = { it.remotes() }, act = { tap("Remote actions", 1); tap("Add encrypted remote here") }),
         Scenario("51_dialog_crypt_end", state = { it.remotes() }, act = {
-            tap("Remote actions", 1); tap("Encrypt with Crypt"); scrollTo("Encrypt directory names")
+            tap("Remote actions", 0); tap("Add encrypted remote here")
+            type("Password", "correct horse battery"); scrollTo("Encrypt folder names")
         }),
-        Scenario("52_dialog_import", state = { it.remotes() }, act = { tap("Import") }),
-        Scenario("53_dialog_export", state = { it.remotes() }, act = { tapAny("Export / PQ Vault", "Export") }),
-        Scenario("54_dialog_remove_remote", state = { it.remotes() }, act = { tap("Remote actions", 3); tap("Remove Remote") }),
+        Scenario("51b_dialog_crypt_generate", state = { it.remotes() }, act = {
+            tap("Remote actions", 0); tap("Add encrypted remote here"); tap("Generate")
+        }),
+        Scenario("52_dialog_import", state = { it.remotes() }, act = { tap("More options"); tap("Import rclone.conf", -1) }),
+        Scenario("52b_dialog_import_found", state = { it.remotes() }, act = {
+            tap("More options"); tap("Import rclone.conf", -1); type("Contents of rclone.conf", DemoData.CONF)
+            scrollTo("Keep the remotes I already have")
+        }),
+        Scenario("53_dialog_export", state = { it.remotes() }, act = { tap("More options"); tap("Export rclone.conf") }),
+        Scenario("53b_dialog_backup", state = { it.remotes() }, act = { tap("More options"); tap("Encrypted backup") }),
+        Scenario("53c_dialog_backup_restore", state = { it.remotes() }, act = {
+            tap("More options"); tap("Encrypted backup"); tap("Restore")
+        }),
+        Scenario("54_dialog_remove_remote", state = { it.remotes() }, act = { tap("Remote actions", 1); tap("Remove") }),
 
         // Transfers
         Scenario("60_transfers", backend = withJobs, state = { it.transfers() }),
         Scenario("61_transfers_end", backend = withJobs, state = { it.transfers() }, act = { swipeUp(); swipeUp(); swipeUp() }),
         Scenario("62_transfers_empty", state = { it.copy(activeTab = AppTab.TRANSFERS) }),
+        Scenario("62b_transfers_none_failed", backend = { jobs = DemoData.transfers.take(1) }, state = {
+            it.copy(activeTab = AppTab.TRANSFERS, transfers = DemoData.transfers.take(1))
+        }, act = { tap("Failed") }),
         Scenario("63_transfers_filter_failed", backend = withJobs, state = { it.transfers() }, act = { tap("Failed") }),
         Scenario("65_detail_batch", backend = withJobs, state = { it.transfers().copy(progressDetailTarget = ProgressDetailTarget.Batch("b-up")) }),
         Scenario("66_detail_batch_failed", backend = withJobs, state = { it.transfers().copy(progressDetailTarget = ProgressDetailTarget.Batch("b-fail")) }),
+        Scenario("66b_detail_batch_done", backend = withJobs, state = { it.transfers().copy(progressDetailTarget = ProgressDetailTarget.Batch("b-done")) }),
         Scenario("67_detail_job", backend = withJobs, state = { it.transfers().copy(progressDetailTarget = ProgressDetailTarget.Job("job-7f3a91c2")) }),
         Scenario("68_detail_job_failed", backend = withJobs, state = { it.transfers().copy(progressDetailTarget = ProgressDetailTarget.Job("job-3")) }),
         Scenario("69_detail_media_cache", state = { busyExplorer(it).copy(progressDetailTarget = ProgressDetailTarget.MediaCache) }),
