@@ -13,7 +13,8 @@ use crate::models::{
     AppTab, BackgroundCacheStatus, CachedMediaEntry, ClipboardEntry, ClipboardMode, ClipboardState, DesktopBatchItem, DesktopTransferBatch,
     ExplorerViewMode, FileEntry, FolderCacheStatus, GridViewConfig, ProgressDetailTarget,
     RemoteInfo, StreamRegistration, ThemeMode, TransferBatchDirection as Dir,
-    TransferBatchItemStatus as ItemStatus, TransferBatchStatus as Status, TransferJob, VideoCompressionAlgorithm,
+    TransferBatchItemStatus as ItemStatus, TransferBatchStatus as Status, TransferJob,
+    ValidationResult, VideoCompressionAlgorithm,
 };
 use crate::state::PendingOpenWith;
 use egui::{ColorImage, Context, Event, Modifiers, PointerButton, Pos2};
@@ -38,6 +39,8 @@ struct Step {
     setup: fn(&mut DesktopApp) -> bool,
     /// Clicks the first text on screen that contains one of these, trying them in order.
     click: &'static [&'static str],
+    /// Matches to pass over before the one that is clicked.
+    skip: usize,
     button: PointerButton,
     /// Drags the clicked text over this one instead of releasing the button.
     drag_to: &'static [&'static str],
@@ -53,6 +56,7 @@ impl Step {
             file,
             setup,
             click: &[],
+            skip: 0,
             button: PointerButton::Primary,
             drag_to: &[],
             frames: 6,
@@ -72,6 +76,10 @@ impl Step {
     const fn drag(mut self, from: &'static [&'static str], to: &'static [&'static str]) -> Self {
         self.click = from;
         self.drag_to = to;
+        self
+    }
+    const fn skip(mut self, matches: usize) -> Self {
+        self.skip = matches;
         self
     }
     const fn gallery(mut self, page: Gallery) -> Self {
@@ -412,6 +420,62 @@ const STATE_STEPS: &[Step] = &[
         app.remotes_dialogs.show_pq_vault = true;
         true
     }),
+    Step::new("57_pq_restore.png", |app| {
+        app.state.active_tab = AppTab::Remotes;
+        app.remotes_dialogs.show_pq_vault = true;
+        app.remotes_dialogs.pq_restore = true;
+        app.remotes_dialogs.pq_merge = true;
+        app.remotes_dialogs.pq_import_b64 = "UFFSQ0xPTkUx7mW3s0oV9m1dD2QxYk9wZ1R1c2VyZGF0YQ".repeat(40);
+        true
+    }),
+    Step::new("58_remote_validation_errors.png", |app| {
+        app.state.active_tab = AppTab::Remotes;
+        app.remotes_dialogs.open_add_remote(&mut app.state);
+        app.remotes_dialogs.form_name = "minio-lab".into();
+        app.state.active_validation = Some(ValidationResult {
+            valid: false,
+            field_errors: [
+                ("access_key_id", "Enter the access key of an account that can list this bucket"),
+                ("region", "Invalid string value: unknown region \"eu-nowhere\""),
+                ("chunk_size", "Invalid SizeSuffix value: strconv.ParseFloat: parsing \"5 potatoes\": invalid syntax"),
+            ]
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .into(),
+            warnings: vec!["Unknown option \"acces_key\" for backend \"s3\"".into()],
+            ..Default::default()
+        });
+        true
+    })
+    .ready(|app| app.state.active_schema.is_some()),
+    Step::new("59_add_drive_advanced.png", |app| {
+        app.state.active_tab = AppTab::Remotes;
+        app.remotes_dialogs
+            .open_add_remote_with("drive", "", &mut app.state);
+        app.remotes_dialogs.show_advanced_options = true;
+        true
+    })
+    .ready(|app| app.state.active_schema.is_some()),
+    Step::new("60_remote_type_menu.png", |app| {
+        app.state.active_tab = AppTab::Remotes;
+        app.remotes_dialogs.open_add_remote(&mut app.state);
+        true
+    })
+    .ready(|app| app.state.active_schema.is_some())
+    .click(&["S3 / MinIO"]),
+    Step::new("61_remote_presets_menu.png", |app| {
+        app.state.active_tab = AppTab::Remotes;
+        app.remotes_dialogs
+            .open_add_remote_with("s3", "AWS", &mut app.state);
+        true
+    })
+    .ready(|app| app.state.active_schema.is_some())
+    .click(&[icons::CARET_DOWN])
+    .skip(2),
+    Step::new("62_remotes_header_menu.png", |app| {
+        app.state.active_tab = AppTab::Remotes;
+        true
+    })
+    .click(&[icons::MORE]),
     Step::new("55_security_info.png", |app| {
         app.state.active_tab = AppTab::Remotes;
         app.remotes_dialogs.show_security_info = true;
@@ -762,8 +826,9 @@ impl TourRunner {
     }
 }
 
-/// Centre of the first text painted this frame that contains one of `needles`.
-fn find_text(ctx: &Context, needles: &[&str]) -> Option<Pos2> {
+/// Centre of the text painted this frame that contains one of `needles`, after passing over
+/// `skip` matches.
+fn find_text(ctx: &Context, needles: &[&str], mut skip: usize) -> Option<Pos2> {
     fn walk(shape: &egui::Shape, needle: &str) -> Option<Pos2> {
         match shape {
             egui::Shape::Text(t) if t.galley.text().contains(needle) => {
@@ -773,6 +838,11 @@ fn find_text(ctx: &Context, needles: &[&str]) -> Option<Pos2> {
             _ => None,
         }
     }
+    let mut wanted = move |_: &Pos2| {
+        let hit = skip == 0;
+        skip = skip.saturating_sub(1);
+        hit
+    };
     let content = egui::Rect::everything_right_of(crate::theme::SIDEBAR_W);
     let layers: Vec<egui::LayerId> = ctx.memory(|m| m.layer_ids().collect());
     ctx.graphics(|g| {
@@ -783,6 +853,7 @@ fn find_text(ctx: &Context, needles: &[&str]) -> Option<Pos2> {
                 g.get(*layer)?.all_entries().find_map(|clipped| {
                     walk(&clipped.shape, needle)
                         .filter(|p| content.contains(*p) && clipped.clip_rect.contains(*p))
+                        .filter(&mut wanted)
                 })
             })
         })
@@ -897,10 +968,10 @@ fn drive(app: &mut DesktopApp, tour: &mut TourRunner, ctx: &Context) {
     }
 
     if tour.frame == 4 && !step.click.is_empty() {
-        match find_text(ctx, step.click) {
+        match find_text(ctx, step.click, step.skip) {
             Some(pos) => {
                 tour.queue_click(pos, step.button);
-                if let Some(target) = find_text(ctx, step.drag_to) {
+                if let Some(target) = find_text(ctx, step.drag_to, 0) {
                     // Released by the click that ends the step, over the sidebar.
                     tour.input.pop();
                     tour.input.push(vec![Event::PointerMoved(pos + (target - pos) * 0.5)]);
