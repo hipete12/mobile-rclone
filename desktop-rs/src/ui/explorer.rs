@@ -5,8 +5,7 @@ use crate::helpers::{
 use crate::models::{ClipboardMode, ExplorerViewMode, FileEntry, OpenStrategy, SortOrder};
 use crate::state::DesktopAppState;
 use crate::theme::{
-    ThemePalette, ACCENT_AMBER, ACCENT_DANGER, ACCENT_PRIMARY, ACCENT_TEAL, BORDER_SUBTLE,
-    TEXT_MUTED, TEXT_PRIMARY,
+    ThemePalette, ACCENT_DANGER, ACCENT_PRIMARY, ACCENT_TEAL, BORDER_SUBTLE, TEXT_MUTED,
 };
 use crate::ui::dialogs::{
     render_grid_config_modal, render_local_upload_picker_modal, render_media_cache_modal,
@@ -358,7 +357,7 @@ fn render_selection_bar(
     let selected = state.selected_entries();
     egui::Frame::new()
         .fill(palette.bg_surface)
-        .stroke(Stroke::new(1.0, palette.border_subtle))
+        .stroke(Stroke::new(1.0_f32, palette.border_subtle))
         .inner_margin(egui::Margin::symmetric(10, 4))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
@@ -710,7 +709,7 @@ fn render_explorer_banners(
         let mut clicked_detail = false;
         let resp = egui::Frame::new()
             .fill(bg)
-            .stroke(Stroke::new(1.0, palette.border_subtle))
+            .stroke(Stroke::new(1.0_f32, palette.border_subtle))
             .inner_margin(egui::Margin::symmetric(10, 5))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
@@ -767,7 +766,7 @@ fn render_explorer_banners(
     if let Some(stream) = state.active_stream.clone() {
         egui::Frame::new()
             .fill(palette.teal_banner_bg)
-            .stroke(Stroke::new(1.0, palette.teal_banner_stroke))
+            .stroke(Stroke::new(1.0_f32, palette.teal_banner_stroke))
             .inner_margin(egui::Margin::symmetric(10, 4))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
@@ -793,7 +792,7 @@ fn render_explorer_banners(
     if let Some(cb) = state.clipboard.clone() {
         egui::Frame::new()
             .fill(palette.amber_banner_bg)
-            .stroke(Stroke::new(1.0, palette.amber_banner_stroke))
+            .stroke(Stroke::new(1.0_f32, palette.amber_banner_stroke))
             .inner_margin(egui::Margin::symmetric(10, 4))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
@@ -1179,10 +1178,13 @@ fn render_list_view(
                         } else {
                             format!("{} • {}", format_bytes(entry.size), entry.mime_type)
                         };
-                        let meta_galley = painter.layout_no_wrap(
-                            meta,
-                            FontId::proportional(11.5),
+                        let meta_max_w = (body_rect.width() * 0.42).max(90.0);
+                        let meta_galley = single_line_ellipsis_galley(
+                            &painter,
+                            &meta,
+                            FontId::proportional(crate::theme::FONT_ROW_META),
                             dim(palette.text_muted),
+                            meta_max_w,
                         );
                         let meta_x = (body_rect.right() - meta_galley.size().x - 10.0)
                             .max(body_rect.left() + 140.0);
@@ -1194,9 +1196,10 @@ fn render_list_view(
 
                         let badge_reserve = if has_cached { 42.0 } else { 0.0 };
                         let max_name_w = (meta_x - body_rect.left() - 46.0 - badge_reserve).max(40.0);
-                        let name_galley = painter.layout(
-                            entry.name.clone(),
-                            FontId::proportional(13.5),
+                        let name_galley = single_line_ellipsis_galley(
+                            &painter,
+                            &entry.name,
+                            FontId::proportional(crate::theme::FONT_ROW_TITLE),
                             name_color,
                             max_name_w,
                         );
@@ -1223,7 +1226,7 @@ fn render_list_view(
                                 badge_rect.center(),
                                 Align2::CENTER_CENTER,
                                 ".img",
-                                FontId::proportional(10.5),
+                                FontId::proportional(crate::theme::FONT_BADGE),
                                 palette.accent_teal,
                             );
                         }
@@ -1725,17 +1728,22 @@ fn render_masonry_tile(
                         egui::pos2(media_rect.left(), media_rect.bottom() - 22.0),
                         media_rect.right_bottom(),
                     );
-                    let painter = ui.painter();
+                    let painter = ui.painter_at(strip);
                     painter.rect_filled(
                         strip,
                         CornerRadius::ZERO,
                         Color32::from_rgba_unmultiplied(0, 0, 0, 155),
                     );
-                    painter.text(
-                        egui::pos2(strip.left() + 6.0, strip.center().y),
-                        egui::Align2::LEFT_CENTER,
-                        truncate_label(&entry.name, 18),
-                        FontId::proportional(11.5),
+                    let strip_galley = single_line_ellipsis_galley(
+                        &painter,
+                        &entry.name,
+                        FontId::proportional(crate::theme::FONT_ROW_META),
+                        Color32::WHITE,
+                        (strip.width() - 12.0).max(20.0),
+                    );
+                    painter.galley(
+                        egui::pos2(strip.left() + 6.0, strip.center().y - strip_galley.size().y * 0.5),
+                        strip_galley,
                         Color32::WHITE,
                     );
                 }
@@ -1763,28 +1771,35 @@ fn render_masonry_tile(
                                 );
                                 let p = ui.painter_at(text_rect);
                                 let font_sz = if cols >= 5 { 11.0 } else { 12.5 };
-                                let name_galley = p.layout(
-                                    entry.name.clone(),
+                                let name_col = if entry.is_dir {
+                                    palette.accent_primary
+                                } else {
+                                    palette.text_primary
+                                };
+                                let name_galley = single_line_ellipsis_galley(
+                                    &p,
+                                    &entry.name,
                                     FontId::proportional(font_sz),
-                                    if entry.is_dir {
-                                        palette.accent_primary
-                                    } else {
-                                        palette.text_primary
-                                    },
+                                    name_col,
                                     text_w,
                                 );
-                                p.galley(text_rect.left_top(), name_galley, palette.text_primary);
+                                p.galley(text_rect.left_top(), name_galley, name_col);
                                 if cols <= 3 {
                                     let sub = if entry.is_dir {
                                         "Folder".to_string()
                                     } else {
                                         format_bytes(entry.size)
                                     };
-                                    p.text(
+                                    let sub_galley = single_line_ellipsis_galley(
+                                        &p,
+                                        &sub,
+                                        FontId::proportional(crate::theme::FONT_ROW_META - 0.5),
+                                        palette.text_muted,
+                                        text_w,
+                                    );
+                                    p.galley(
                                         egui::pos2(text_rect.left(), text_rect.top() + 17.0),
-                                        Align2::LEFT_TOP,
-                                        sub,
-                                        FontId::proportional(11.0),
+                                        sub_galley,
                                         palette.text_muted,
                                     );
                                 }
@@ -1948,6 +1963,7 @@ fn icon_badge_for(entry: &FileEntry) -> (&'static str, Color32) {
     }
 }
 
+#[allow(dead_code)]
 fn truncate_label(s: &str, max_chars: usize) -> String {
     if s.chars().count() <= max_chars {
         s.to_string()
@@ -1956,4 +1972,28 @@ fn truncate_label(s: &str, max_chars: usize) -> String {
         out.push('…');
         out
     }
+}
+
+fn single_line_ellipsis_galley(
+    painter: &egui::Painter,
+    text: &str,
+    font_id: FontId,
+    color: Color32,
+    max_width: f32,
+) -> std::sync::Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::single_section(
+        text.to_owned(),
+        egui::text::TextFormat {
+            font_id,
+            color,
+            ..Default::default()
+        },
+    );
+    job.wrap = egui::text::TextWrapping {
+        max_width: max_width.max(8.0),
+        max_rows: 1,
+        break_anywhere: true,
+        overflow_character: Some('…'),
+    };
+    painter.layout_job(job)
 }

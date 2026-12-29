@@ -530,3 +530,90 @@ fn bulk_folder_download_downloads_recursively_and_skips_img() {
     );
     assert!(!dest_root.path().join("Album/.img/pic.jpg.webp").exists());
 }
+
+#[test]
+fn viewer_cache_eviction_and_remotes_quick_connect() {
+    use mobile_rclone_desktop::backend::FfiRcloneBackend;
+    use mobile_rclone_desktop::media_cache::FolderMediaCacheManager;
+    use mobile_rclone_desktop::state::DesktopAppState;
+    use mobile_rclone_desktop::thumbnail_cache::{DecodedThumb, ThumbnailCache};
+    use mobile_rclone_desktop::ui::remotes::RemotesDialogState;
+    use std::sync::Arc;
+
+    let tmp = TempDir::new().unwrap();
+    let local_root = TempDir::new().unwrap();
+    let paths = DesktopPaths::resolve(Some(tmp.path()), Some(local_root.path()));
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let backend: Arc<dyn mobile_rclone_desktop::backend::RcloneBackend> =
+        Arc::new(FfiRcloneBackend::load(None).expect("load FFI bridge"));
+    rt.block_on(backend.init(
+        &paths.vault_path().to_string_lossy(),
+        "",
+        &local_root.path().to_string_lossy(),
+    ))
+    .unwrap();
+    let thumb_cache = Arc::new(ThumbnailCache::new(
+        Arc::clone(&backend),
+        &paths.cache_dir,
+        Some(local_root.path().to_path_buf()),
+        2,
+        16,
+        1024 * 1024,
+    ));
+    let cache_mgr = Arc::new(FolderMediaCacheManager::new(
+        Arc::clone(&backend),
+        Arc::new(mobile_rclone_desktop::media_cache::RustMediaCompressor),
+        &paths.cache_dir,
+        Some(local_root.path().to_path_buf()),
+    ));
+    let mut app = DesktopAppState::new(backend, paths, rt.handle().clone(), thumb_cache, cache_mgr);
+
+    let photos: Vec<FileEntry> = (0..12)
+        .map(|i| FileEntry {
+            name: format!("img_{:02}.jpg", i),
+            path: format!("Photos/img_{:02}.jpg", i),
+            size: 1024,
+            mime_type: "image/jpeg".into(),
+            mod_time_millis: 1000 + i as i64,
+            is_dir: false,
+        })
+        .collect();
+    app.current_remote = "local".to_string();
+    app.current_path = "Photos".to_string();
+    app.entries = photos.clone();
+    app.open_image_viewer(photos[0].clone(), false);
+    // Simulate 10 cached full-res decoded entries
+    for entry in &photos[..10] {
+        app.viewer_images.insert(
+            app.viewer_image_key("local", entry, None),
+            Some(Arc::new(DecodedThumb {
+                width: 4,
+                height: 4,
+                rgba: vec![255; 64],
+            })),
+        );
+    }
+    app.set_image_viewer_index(8);
+    assert!(
+        app.viewer_images.len() <= 5,
+        "viewer_images should evict entries far from index 8, got {}",
+        app.viewer_images.len()
+    );
+
+    app.close_image_viewer();
+    assert!(app.viewer_images.is_empty());
+    assert!(app.clear_viewer_textures);
+
+    let mut remotes_dialogs = RemotesDialogState::default();
+    remotes_dialogs.open_add_remote_with("webdav", "nextcloud", &mut app);
+    assert!(remotes_dialogs.show_add_edit);
+    assert_eq!(remotes_dialogs.form_type, "webdav");
+    assert_eq!(
+        remotes_dialogs.form_params.get("vendor").map(String::as_str),
+        Some("nextcloud")
+    );
+}
+

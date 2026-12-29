@@ -226,10 +226,13 @@ pub struct DesktopAppState {
     // Thumbnail & built-in image viewer tracking
     pub decoded_thumbs: HashMap<String, Option<Arc<DecodedThumb>>>,
     pub in_flight_thumbs: HashSet<String>,
+    pub pending_thumb_uploads: Vec<String>,
     pub use_builtin_image_viewer: bool,
     pub image_viewer: Option<ImageViewerState>,
     pub viewer_images: HashMap<String, Option<Arc<DecodedThumb>>>,
     pub in_flight_viewer_images: HashSet<String>,
+    pub pending_viewer_uploads: Vec<String>,
+    pub clear_viewer_textures: bool,
     viewer_strip_generation: Arc<AtomicU64>,
     viewer_focus_index: Arc<AtomicUsize>,
 
@@ -365,10 +368,13 @@ impl DesktopAppState {
             local_picker_selected: BTreeMap::new(),
             decoded_thumbs: HashMap::new(),
             in_flight_thumbs: HashSet::new(),
+            pending_thumb_uploads: Vec::new(),
             use_builtin_image_viewer: settings.use_builtin_image_viewer,
             image_viewer: None,
             viewer_images: HashMap::new(),
             in_flight_viewer_images: HashSet::new(),
+            pending_viewer_uploads: Vec::new(),
+            clear_viewer_textures: false,
             viewer_strip_generation: Arc::new(AtomicU64::new(0)),
             viewer_focus_index: Arc::new(AtomicUsize::new(0)),
             status_message: None,
@@ -708,14 +714,16 @@ impl DesktopAppState {
                 }
                 AppMessage::ThumbnailLoaded { cache_key, thumb } => {
                     self.in_flight_thumbs.remove(&cache_key);
-                    self.decoded_thumbs.insert(cache_key, thumb);
+                    self.decoded_thumbs.insert(cache_key.clone(), thumb);
+                    self.pending_thumb_uploads.push(cache_key);
                 }
                 AppMessage::ViewerImageLoaded {
                     viewer_key,
                     decoded,
                 } => {
                     self.in_flight_viewer_images.remove(&viewer_key);
-                    self.viewer_images.insert(viewer_key, decoded);
+                    self.viewer_images.insert(viewer_key.clone(), decoded);
+                    self.pending_viewer_uploads.push(viewer_key);
                 }
                 AppMessage::FolderCacheManifestUpdated {
                     remote,
@@ -994,6 +1002,7 @@ impl DesktopAppState {
             .peek_memory(remote, entry, target_px, cached_remote_path)
         {
             self.decoded_thumbs.insert(key.clone(), Some(hit));
+            self.pending_thumb_uploads.push(key.clone());
             return (key, true);
         }
         let busy = self.in_flight_thumbs.contains(&key);
@@ -2433,6 +2442,9 @@ impl DesktopAppState {
         self.viewer_strip_generation.fetch_add(1, Ordering::Relaxed);
         self.image_viewer = None;
         self.in_flight_viewer_images.clear();
+        self.viewer_images.clear();
+        self.pending_viewer_uploads.clear();
+        self.clear_viewer_textures = true;
     }
 
     pub fn request_viewer_images_around(&mut self) {
@@ -2443,6 +2455,24 @@ impl DesktopAppState {
         if len == 0 {
             return;
         }
+        let keep_start = viewer.current_index.saturating_sub(2);
+        let keep_end = (viewer.current_index + 2).min(len - 1);
+        let mut keep_keys = HashSet::new();
+        for idx in keep_start..=keep_end {
+            let entry = &viewer.entries[idx];
+            let force_orig = viewer.force_original_paths.contains(&entry.path);
+            let cached_path = self.viewer_cached_media_path_for(
+                &viewer.folder_path,
+                entry,
+                viewer.prefer_cached,
+                force_orig,
+            );
+            keep_keys.insert(self.viewer_image_key(&viewer.remote, entry, cached_path.as_deref()));
+        }
+        if self.viewer_images.len() > 6 {
+            self.viewer_images.retain(|k, _| keep_keys.contains(k));
+        }
+
         let mut indices = vec![viewer.current_index];
         if viewer.current_index + 1 < len {
             indices.push(viewer.current_index + 1);

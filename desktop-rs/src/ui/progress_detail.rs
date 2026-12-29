@@ -4,7 +4,7 @@ use crate::models::{
 };
 use crate::state::DesktopAppState;
 use crate::theme::ThemePalette;
-use egui::{Align, Color32, CornerRadius, Layout, RichText, Stroke};
+use egui::{Align, CornerRadius, Layout, RichText, Stroke};
 
 pub fn render_progress_detail_modal(ctx: &egui::Context, state: &mut DesktopAppState) {
     let Some(target) = state.progress_detail_target.clone() else {
@@ -76,7 +76,7 @@ fn render_batch_detail(
 
     egui::Frame::new()
         .fill(palette.bg_card)
-        .stroke(Stroke::new(1.0, palette.border_subtle))
+        .stroke(Stroke::new(1.0_f32, palette.border_subtle))
         .corner_radius(CornerRadius::same(8))
         .inner_margin(12.0)
         .show(ui, |ui| {
@@ -175,7 +175,7 @@ fn render_batch_detail(
                 ui.add_space(4.0);
                 egui::Frame::new()
                     .fill(palette.danger_banner_bg)
-                    .stroke(Stroke::new(1.0, palette.danger_banner_stroke))
+                    .stroke(Stroke::new(1.0_f32, palette.danger_banner_stroke))
                     .corner_radius(CornerRadius::same(6))
                     .inner_margin(6.0)
                     .show(ui, |ui| {
@@ -230,7 +230,7 @@ fn render_batch_detail(
                 };
                 egui::Frame::new()
                     .fill(palette.bg_surface)
-                    .stroke(Stroke::new(1.0, palette.border_subtle))
+                    .stroke(Stroke::new(1.0_f32, palette.border_subtle))
                     .corner_radius(CornerRadius::same(6))
                     .inner_margin(8.0)
                     .show(ui, |ui| {
@@ -267,7 +267,7 @@ fn render_job_detail(
     let pct = job.progress_fraction().unwrap_or(0.0);
     egui::Frame::new()
         .fill(palette.bg_card)
-        .stroke(Stroke::new(1.0, palette.border_subtle))
+        .stroke(Stroke::new(1.0_f32, palette.border_subtle))
         .corner_radius(CornerRadius::same(8))
         .inner_margin(12.0)
         .show(ui, |ui| {
@@ -351,7 +351,7 @@ fn render_media_cache_detail(
 
     egui::Frame::new()
         .fill(palette.bg_card)
-        .stroke(Stroke::new(1.0, palette.border_subtle))
+        .stroke(Stroke::new(1.0_f32, palette.border_subtle))
         .corner_radius(CornerRadius::same(8))
         .inner_margin(12.0)
         .show(ui, |ui| {
@@ -406,7 +406,7 @@ fn render_media_cache_detail(
     ui.add_space(8.0);
     egui::Frame::new()
         .fill(palette.bg_card)
-        .stroke(Stroke::new(1.0, palette.border_subtle))
+        .stroke(Stroke::new(1.0_f32, palette.border_subtle))
         .corner_radius(CornerRadius::same(8))
         .inner_margin(12.0)
         .show(ui, |ui| {

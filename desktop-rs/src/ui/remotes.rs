@@ -43,14 +43,30 @@ pub struct RemotesDialogState {
 
 impl RemotesDialogState {
     pub fn open_add_remote(&mut self, state: &mut DesktopAppState) {
+        self.open_add_remote_with("s3", "Other", state);
+    }
+
+    pub fn open_add_remote_with(
+        &mut self,
+        backend_type: &str,
+        provider: &str,
+        state: &mut DesktopAppState,
+    ) {
         self.show_add_edit = true;
         self.editing_name = None;
         self.form_name.clear();
-        self.form_type = "s3".to_string();
-        self.form_provider = "Other".to_string();
+        self.form_type = backend_type.to_string();
+        self.form_provider = provider.to_string();
         self.form_params.clear();
-        self.form_params
-            .insert("provider".to_string(), "Other".to_string());
+        if !provider.is_empty() {
+            let p_key = if backend_type == "webdav" {
+                "vendor"
+            } else {
+                "provider"
+            };
+            self.form_params
+                .insert(p_key.to_string(), provider.to_string());
+        }
         self.show_advanced_options = false;
         self.custom_key.clear();
         self.custom_val.clear();
@@ -126,13 +142,35 @@ pub fn render_remotes_screen(
         dialogs.form_params.insert("token".to_string(), code);
     }
 
-    // Compact top header
+    let remotes_snap = state.remotes.clone();
+    let crypt_count = remotes_snap.iter().filter(|r| r.is_crypt).count();
+    let known_names: HashSet<String> = remotes_snap.iter().map(|r| r.name.clone()).collect();
+
+    // Unified compact top header bar matching Files & Transfers tabs
     egui::Frame::new()
         .fill(palette.bg_surface)
+        .stroke(Stroke::new(1.0_f32, palette.border_subtle))
+        .corner_radius(CornerRadius::same(10))
         .inner_margin(egui::Margin::symmetric(12, 8))
         .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Remotes & Post-Quantum Vault").strong().size(16.0));
+                ui.label(
+                    RichText::new("Remotes")
+                        .size(crate::theme::FONT_HEADER)
+                        .strong(),
+                );
+                ui.separator();
+                let summary = if crypt_count > 0 {
+                    format!("{} configured • {} crypt • PQ Vault", remotes_snap.len(), crypt_count)
+                } else {
+                    format!("{} configured • PQ Vault", remotes_snap.len())
+                };
+                ui.label(
+                    RichText::new(summary)
+                        .size(crate::theme::FONT_HEADER_SUB)
+                        .color(palette.text_muted),
+                );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui
                         .button(
@@ -145,16 +183,16 @@ pub fn render_remotes_screen(
                         dialogs.open_add_remote(state);
                     }
                     if ui
-                        .button(RichText::new("🔒 Guided Crypt").color(palette.accent_teal))
+                        .button(RichText::new("🔒 Crypt").color(palette.accent_teal))
                         .clicked()
                     {
                         dialogs.open_crypt_wizard(state);
                     }
-                    if ui.button("Import rclone.conf").clicked() {
+                    if ui.button("Import .conf").clicked() {
                         dialogs.import_merge = true;
                         dialogs.show_import_conf = true;
                     }
-                    if ui.button("Export Conf").clicked() {
+                    if ui.button("Export").clicked() {
                         state.export_rclone_conf();
                     }
                     if ui.button("PQ Backup").clicked() {
@@ -170,162 +208,411 @@ pub fn render_remotes_screen(
 
     ui.add_space(6.0);
 
-    // Compact PQ Vault status summary card
+    // Full-width slim PQ Vault status strip
     egui::Frame::new()
         .fill(palette.teal_banner_bg)
         .stroke(Stroke::new(1.0_f32, palette.teal_banner_stroke))
         .corner_radius(CornerRadius::same(10))
-        .inner_margin(10.0)
+        .inner_margin(egui::Margin::symmetric(12, 8))
         .show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
+            ui.set_min_width(ui.available_width());
+            let kem = if state.security.vault_kem.is_empty() {
+                "ML-KEM-1024 + X25519"
+            } else {
+                &state.security.vault_kem
+            };
+            let aead = if state.security.vault_aead.is_empty() {
+                "XChaCha20-Poly1305"
+            } else {
+                &state.security.vault_aead
+            };
+            ui.horizontal(|ui| {
                 ui.label(
                     RichText::new("🛡 Post-Quantum Vault Active")
+                        .size(crate::theme::FONT_ROW_TITLE)
                         .strong()
                         .color(palette.accent_teal),
                 );
-                let kem = if state.security.vault_kem.is_empty() {
-                    "ML-KEM-1024 + X25519"
-                } else {
-                    &state.security.vault_kem
-                };
-                let aead = if state.security.vault_aead.is_empty() {
-                    "XChaCha20-Poly1305"
-                } else {
-                    &state.security.vault_aead
-                };
-                ui.label(
-                    RichText::new(format!(
-                        "• {} • {} • Zero plaintext rclone.conf on disk",
-                        kem, aead
-                    ))
-                    .small()
-                    .color(palette.text_muted),
+                let vault_info_w = (ui.available_width() - 96.0).max(80.0);
+                ui.allocate_ui_with_layout(
+                    Vec2::new(vault_info_w, 18.0),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.set_max_width(vault_info_w);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!(
+                                    "• {} • {} • Zero plaintext rclone.conf on disk",
+                                    kem, aead
+                                ))
+                                .size(crate::theme::FONT_ROW_META)
+                                .color(palette.text_muted),
+                            )
+                            .truncate(),
+                        );
+                    },
                 );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.small_button("Stack Info ›").clicked() {
+                        dialogs.show_security_info = true;
+                    }
+                });
             });
         });
 
     ui.add_space(8.0);
 
-    // Remotes list
-    let remotes_snap = state.remotes.clone();
-    let known_names: HashSet<String> = remotes_snap.iter().map(|r| r.name.clone()).collect();
+    egui::ScrollArea::vertical()
+        .id_salt("remotes_main_scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            let avail_w = ui.available_width().max(260.0);
+            let gap = 8.0_f32;
+            let cols = if avail_w >= 760.0 { 2usize } else { 1usize };
+            let card_w = ((avail_w - gap * (cols.saturating_sub(1) as f32)) / cols as f32)
+                .max(220.0);
 
-    egui::ScrollArea::vertical().show(ui, |ui| {
-        for remote in &remotes_snap {
-            let missing_crypt_base = if remote.is_crypt && !remote.target_remote.is_empty() {
-                let base = remote
-                    .target_remote
-                    .split(':')
-                    .next()
-                    .unwrap_or("")
-                    .trim();
-                if !base.is_empty() && !known_names.contains(base) {
-                    Some(base.to_string())
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
+            ui.label(
+                RichText::new(format!("CONFIGURED REMOTES ({})", remotes_snap.len()))
+                    .size(crate::theme::FONT_SECTION)
+                    .strong()
+                    .color(palette.text_muted),
+            );
+            ui.add_space(4.0);
 
-            egui::Frame::new()
-                .fill(palette.bg_card)
-                .stroke(Stroke::new(1.0_f32, palette.border_subtle))
-                .corner_radius(CornerRadius::same(10))
-                .inner_margin(12.0)
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        let icon = if remote.is_default_local {
-                            "💻"
-                        } else if remote.is_crypt {
-                            "🔒"
-                        } else {
-                            "☁"
-                        };
-                        ui.label(RichText::new(icon).size(18.0));
-                        ui.vertical(|ui| {
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new(&remote.name).strong().size(15.0));
-                                egui::Frame::new()
-                                    .fill(palette.bg_surface_alt)
-                                    .corner_radius(CornerRadius::same(4))
-                                    .inner_margin(egui::Margin::symmetric(6, 1))
-                                    .show(ui, |ui| {
-                                        ui.label(
-                                            RichText::new(&remote.r#type)
-                                                .small()
-                                                .color(palette.accent_primary),
-                                        );
-                                    });
-                                if remote.has_custom_endpoint {
-                                    ui.label(
-                                        RichText::new("Custom Endpoint")
-                                            .small()
-                                            .color(palette.accent_amber),
-                                    );
-                                }
-                            });
-                            let subtitle = if remote.is_crypt {
-                                format!("Encrypts -> {}", remote.target_remote)
-                            } else if !remote.endpoint.is_empty() {
-                                remote.endpoint.clone()
-                            } else if !remote.target_remote.is_empty() {
-                                remote.target_remote.clone()
+            for chunk in remotes_snap.chunks(cols) {
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
+                    for remote in chunk {
+                        let missing_crypt_base = if remote.is_crypt && !remote.target_remote.is_empty() {
+                            let base = remote
+                                .target_remote
+                                .split(':')
+                                .next()
+                                .unwrap_or("")
+                                .trim();
+                            if !base.is_empty() && !known_names.contains(base) {
+                                Some(base.to_string())
                             } else {
-                                "Configured in PQ vault".to_string()
-                            };
-                            ui.label(RichText::new(subtitle).small().color(palette.text_muted));
-                        });
+                                None
+                            }
+                        } else {
+                            None
+                        };
 
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if !remote.is_default_local
-                                && ui
-                                    .button(RichText::new("Delete").color(palette.accent_danger))
-                                    .clicked()
-                            {
-                                dialogs.delete_remote_target = Some(remote.name.clone());
-                            }
-                            if !remote.is_default_local && ui.button("Edit").clicked() {
-                                dialogs.open_edit_remote(&remote.name, &remote.r#type, state);
-                            }
-                            if ui.button("Test").clicked() {
-                                state.test_remote(&remote.name);
-                            }
-                            if ui
-                                .button(
-                                    RichText::new("Open")
-                                        .color(palette.accent_primary)
-                                        .strong(),
-                                )
-                                .clicked()
-                            {
-                                state.open_remote(&remote.name, "");
-                            }
-                        });
-                    });
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(card_w, 0.0),
+                            Layout::top_down(Align::Min),
+                            |ui| {
+                                egui::Frame::new()
+                                    .fill(palette.bg_card)
+                                    .stroke(Stroke::new(1.0_f32, palette.border_subtle))
+                                    .corner_radius(CornerRadius::same(10))
+                                    .inner_margin(10.0)
+                                    .show(ui, |ui| {
+                                        let inner_w = (card_w - 22.0).max(160.0);
+                                        ui.set_width(inner_w);
 
-                    if let Some(missing_base) = missing_crypt_base {
-                        ui.add_space(6.0);
-                        egui::Frame::new()
-                            .fill(palette.danger_banner_bg)
-                            .stroke(Stroke::new(1.0_f32, palette.danger_banner_stroke))
-                            .corner_radius(CornerRadius::same(6))
-                            .inner_margin(6.0)
-                            .show(ui, |ui| {
-                                ui.label(
-                                    RichText::new(format!(
-                                        "⚠ Missing base remote \"{}\" referenced by {}. Edit this crypt remote or import \"{}\".",
-                                        missing_base, remote.target_remote, missing_base
-                                    ))
-                                    .small()
-                                    .color(palette.accent_amber),
-                                );
-                            });
+                                        // Header row inside card: Icon + Left-aligned Name + Type Pill + right Browse btn
+                                        ui.horizontal(|ui| {
+                                            let icon = if remote.is_default_local {
+                                                "💻"
+                                            } else if remote.is_crypt {
+                                                "🔒"
+                                            } else {
+                                                "☁"
+                                            };
+                                            ui.label(RichText::new(icon).size(16.0));
+                                            let pill_text = if remote.is_default_local {
+                                                "LOCAL".to_string()
+                                            } else {
+                                                remote.r#type.to_uppercase()
+                                            };
+                                            let open_reserve = 68.0;
+                                            let pill_reserve = (pill_text.len() as f32 * 7.0 + 20.0).min(84.0);
+                                            let left_budget = (inner_w - open_reserve).max(90.0);
+                                            ui.allocate_ui_with_layout(
+                                                Vec2::new(left_budget, 20.0),
+                                                Layout::left_to_right(Align::Center),
+                                                |ui| {
+                                                    ui.set_max_width(left_budget);
+                                                    let name_max = (left_budget - pill_reserve).max(50.0);
+                                                    ui.scope(|ui| {
+                                                        ui.set_max_width(name_max);
+                                                        ui.add(
+                                                            egui::Label::new(
+                                                                RichText::new(&remote.name)
+                                                                    .size(crate::theme::FONT_ROW_TITLE)
+                                                                    .strong(),
+                                                            )
+                                                            .truncate(),
+                                                        );
+                                                    });
+                                                    egui::Frame::new()
+                                                        .fill(palette.bg_surface_alt)
+                                                        .corner_radius(CornerRadius::same(4))
+                                                        .inner_margin(egui::Margin::symmetric(5, 1))
+                                                        .show(ui, |ui| {
+                                                            ui.label(
+                                                                RichText::new(&pill_text)
+                                                                    .size(crate::theme::FONT_BADGE)
+                                                                    .strong()
+                                                                    .color(if remote.is_crypt {
+                                                                        palette.accent_teal
+                                                                    } else {
+                                                                        palette.accent_primary
+                                                                    }),
+                                                            );
+                                                        });
+                                                },
+                                            );
+                                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                                if ui
+                                                    .add(egui::Button::new(
+                                                        RichText::new("Browse")
+                                                            .color(Color32::WHITE)
+                                                            .size(crate::theme::FONT_SMALL)
+                                                            .strong(),
+                                                    )
+                                                    .fill(palette.accent_primary_btn))
+                                                    .clicked()
+                                                {
+                                                    state.open_remote(&remote.name, "");
+                                                }
+                                            });
+                                        });
+
+                                        // Left-aligned single-line truncated endpoint / target line
+                                        let subtitle = if remote.is_crypt {
+                                            format!("Encrypts → {}", remote.target_remote)
+                                        } else if !remote.endpoint.is_empty() {
+                                            remote.endpoint.clone()
+                                        } else if !remote.target_remote.is_empty() {
+                                            remote.target_remote.clone()
+                                        } else {
+                                            "Configured in PQ vault".to_string()
+                                        };
+                                        ui.allocate_ui_with_layout(
+                                            Vec2::new(inner_w, 16.0),
+                                            Layout::left_to_right(Align::Center),
+                                            |ui| {
+                                                ui.set_max_width(inner_w);
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(subtitle)
+                                                            .size(crate::theme::FONT_ROW_META)
+                                                            .color(palette.text_muted),
+                                                    )
+                                                    .truncate(),
+                                                );
+                                            },
+                                        );
+
+                                        if let Some(missing_base) = &missing_crypt_base {
+                                            ui.add_space(4.0);
+                                            egui::Frame::new()
+                                                .fill(palette.danger_banner_bg)
+                                                .stroke(Stroke::new(1.0_f32, palette.danger_banner_stroke))
+                                                .corner_radius(CornerRadius::same(6))
+                                                .inner_margin(6.0)
+                                                .show(ui, |ui| {
+                                                    ui.label(
+                                                        RichText::new(format!(
+                                                            "⚠ Missing base remote \"{}\" referenced by {}",
+                                                            missing_base, remote.target_remote
+                                                        ))
+                                                        .size(crate::theme::FONT_SMALL)
+                                                        .color(palette.accent_danger),
+                                                    );
+                                                });
+                                        }
+
+                                        ui.add_space(6.0);
+                                        ui.separator();
+                                        ui.horizontal(|ui| {
+                                            if ui.small_button("Test").clicked() {
+                                                state.test_remote(&remote.name);
+                                            }
+                                            if !remote.is_default_local && ui.small_button("Edit").clicked() {
+                                                dialogs.open_edit_remote(&remote.name, &remote.r#type, state);
+                                            }
+                                            if !remote.is_crypt && ui.small_button("Encrypt").clicked() {
+                                                dialogs.open_crypt_wizard(state);
+                                                dialogs.crypt_base_remote = remote.name.clone();
+                                            }
+                                            if remote.has_custom_endpoint {
+                                                ui.label(
+                                                    RichText::new("• Custom Endpoint")
+                                                        .size(crate::theme::FONT_BADGE)
+                                                        .color(palette.accent_amber),
+                                                );
+                                            }
+                                            if !remote.is_default_local {
+                                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                                    if ui
+                                                        .small_button(
+                                                            RichText::new("Remove").color(palette.accent_danger),
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        dialogs.delete_remote_target = Some(remote.name.clone());
+                                                    }
+                                                });
+                                            }
+                                        });
+                                    });
+                            },
+                        );
                     }
                 });
-            ui.add_space(8.0);
-        }
-    });
+                ui.add_space(6.0);
+            }
+
+            ui.add_space(10.0);
+            ui.label(
+                RichText::new("QUICK CONNECT PROVIDER")
+                    .size(crate::theme::FONT_SECTION)
+                    .strong()
+                    .color(palette.text_muted),
+            );
+            ui.add_space(4.0);
+
+            struct QuickProviderCard<'a> {
+                icon: &'a str,
+                title: &'a str,
+                subtitle: &'a str,
+                action: QuickAction<'a>,
+            }
+            enum QuickAction<'a> {
+                Add(&'a str, &'a str),
+                Crypt,
+                ImportConf,
+            }
+
+            let providers = [
+                QuickProviderCard {
+                    icon: "🗄",
+                    title: "S3 / R2 / MinIO",
+                    subtitle: "Compatible object buckets",
+                    action: QuickAction::Add("s3", "Other"),
+                },
+                QuickProviderCard {
+                    icon: "🌐",
+                    title: "WebDAV / Nextcloud",
+                    subtitle: "HTTPS self-hosted share",
+                    action: QuickAction::Add("webdav", "other"),
+                },
+                QuickProviderCard {
+                    icon: "☁",
+                    title: "Google Drive",
+                    subtitle: "OAuth2 cloud drive",
+                    action: QuickAction::Add("drive", ""),
+                },
+                QuickProviderCard {
+                    icon: "🔑",
+                    title: "SFTP / SSH",
+                    subtitle: "Host, port & keypair",
+                    action: QuickAction::Add("sftp", ""),
+                },
+                QuickProviderCard {
+                    icon: "📦",
+                    title: "OneDrive",
+                    subtitle: "Personal or SharePoint",
+                    action: QuickAction::Add("onedrive", ""),
+                },
+                QuickProviderCard {
+                    icon: "📘",
+                    title: "Dropbox",
+                    subtitle: "OAuth2 sync folders",
+                    action: QuickAction::Add("dropbox", ""),
+                },
+                QuickProviderCard {
+                    icon: "🔒",
+                    title: "Crypt Wrapper",
+                    subtitle: "Encrypt names & files",
+                    action: QuickAction::Crypt,
+                },
+                QuickProviderCard {
+                    icon: "📄",
+                    title: "Import rclone.conf",
+                    subtitle: "Migrate existing sections",
+                    action: QuickAction::ImportConf,
+                },
+            ];
+
+            let q_cols = if avail_w >= 860.0 {
+                4usize
+            } else if avail_w >= 540.0 {
+                2usize
+            } else {
+                1usize
+            };
+            let q_card_w = ((avail_w - gap * (q_cols.saturating_sub(1) as f32)) / q_cols as f32)
+                .max(170.0);
+
+            for q_chunk in providers.chunks(q_cols) {
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
+                    for item in q_chunk {
+                        let (clicked, _) = ui
+                            .allocate_ui_with_layout(
+                                Vec2::new(q_card_w, 54.0),
+                                Layout::top_down(Align::Min),
+                                |ui| {
+                                    let frame_resp = egui::Frame::new()
+                                        .fill(palette.bg_surface)
+                                        .stroke(Stroke::new(1.0_f32, palette.border_subtle))
+                                        .corner_radius(CornerRadius::same(8))
+                                        .inner_margin(egui::Margin::symmetric(10, 8))
+                                        .show(ui, |ui| {
+                                            ui.set_width((q_card_w - 22.0).max(120.0));
+                                            ui.horizontal(|ui| {
+                                                ui.label(RichText::new(item.icon).size(16.0));
+                                                ui.vertical(|ui| {
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(item.title)
+                                                                .size(crate::theme::FONT_ROW_TITLE - 0.5)
+                                                                .strong(),
+                                                        )
+                                                        .truncate(),
+                                                    );
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(item.subtitle)
+                                                                .size(crate::theme::FONT_ROW_META)
+                                                                .color(palette.text_muted),
+                                                        )
+                                                        .truncate(),
+                                                    );
+                                                });
+                                            });
+                                        })
+                                        .response
+                                        .interact(egui::Sense::click());
+                                    frame_resp.clicked()
+                                },
+                            )
+                            .inner
+                            .then_some((true, ()))
+                            .unwrap_or((false, ()));
+                        if clicked {
+                            match item.action {
+                                QuickAction::Add(btype, prov) => {
+                                    dialogs.open_add_remote_with(btype, prov, state);
+                                }
+                                QuickAction::Crypt => dialogs.open_crypt_wizard(state),
+                                QuickAction::ImportConf => {
+                                    dialogs.import_merge = true;
+                                    dialogs.show_import_conf = true;
+                                }
+                            }
+                        }
+                    }
+                });
+                ui.add_space(6.0);
+            }
+        });
 
     // Modals
     render_add_edit_remote_modal(ctx, state, dialogs);

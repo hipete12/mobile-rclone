@@ -44,6 +44,16 @@ enum class SortOrder { NAME_ASC, NAME_DESC, SIZE_DESC, MODIFIED_DESC }
 
 enum class ExplorerViewMode { LIST, GRID }
 
+data class SessionNavSnapshot(
+    val activeTab: AppTab = AppTab.EXPLORER,
+    val currentRemote: String = "local",
+    val currentPath: String = "",
+    val viewMode: ExplorerViewMode = ExplorerViewMode.LIST,
+    val isGridFullScreen: Boolean = false,
+    val sortOrder: SortOrder = SortOrder.NAME_ASC,
+    val searchQuery: String = ""
+)
+
 sealed class ProgressDetailTarget {
     data class Batch(val batchId: String) : ProgressDetailTarget()
     data class Job(val jobId: String) : ProgressDetailTarget()
@@ -134,39 +144,38 @@ data class MainUiState(
     val statusMessage: String? = null,
     val errorMessage: String? = null
 ) {
-    val visibleEntries: List<FileEntry>
-        get() {
-            val nonHidden = if (mediaCacheConfig.showHiddenCacheFolders) {
-                entries
-            } else {
-                entries.filterNot { RcloneConfigHelper.isHiddenMediaCacheFolder(it) }
-            }
-            val filtered = if (searchQuery.isBlank()) {
-                nonHidden
-            } else {
-                val q = searchQuery.trim().lowercase()
-                nonHidden.filter { it.name.lowercase().contains(q) }
-            }
-            val cmp: Comparator<FileEntry> = when (sortOrder) {
-                SortOrder.NAME_ASC -> compareBy(String.CASE_INSENSITIVE_ORDER) { it.name }
-                SortOrder.NAME_DESC -> compareByDescending(String.CASE_INSENSITIVE_ORDER) { it.name }
-                SortOrder.SIZE_DESC -> compareByDescending<FileEntry> { it.size }.thenBy(String.CASE_INSENSITIVE_ORDER) { it.name }
-                SortOrder.MODIFIED_DESC -> compareByDescending<FileEntry> { it.modTimeMillis }.thenBy(String.CASE_INSENSITIVE_ORDER) { it.name }
-            }
-            return if (viewMode == ExplorerViewMode.GRID) {
-                val pictures = filtered.filter { !it.isDir && RcloneConfigHelper.isImageEntry(it) }.sortedWith(cmp)
-                val videos = filtered.filter { !it.isDir && RcloneConfigHelper.isVideoEntry(it) }.sortedWith(cmp)
-                val dirs = filtered.filter { it.isDir }.sortedWith(cmp)
-                val otherFiles = filtered.filter {
-                    !it.isDir && !RcloneConfigHelper.isImageEntry(it) && !RcloneConfigHelper.isVideoEntry(it)
-                }.sortedWith(cmp)
-                pictures + videos + dirs + otherFiles
-            } else {
-                val dirs = filtered.filter { it.isDir }
-                val files = filtered.filterNot { it.isDir }
-                dirs.sortedWith(cmp) + files.sortedWith(cmp)
-            }
+    val visibleEntries: List<FileEntry> by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        val nonHidden = if (mediaCacheConfig.showHiddenCacheFolders) {
+            entries
+        } else {
+            entries.filterNot { RcloneConfigHelper.isHiddenMediaCacheFolder(it) }
         }
+        val filtered = if (searchQuery.isBlank()) {
+            nonHidden
+        } else {
+            val q = searchQuery.trim().lowercase()
+            nonHidden.filter { it.name.lowercase().contains(q) }
+        }
+        val cmp: Comparator<FileEntry> = when (sortOrder) {
+            SortOrder.NAME_ASC -> compareBy(String.CASE_INSENSITIVE_ORDER) { it.name }
+            SortOrder.NAME_DESC -> compareByDescending(String.CASE_INSENSITIVE_ORDER) { it.name }
+            SortOrder.SIZE_DESC -> compareByDescending<FileEntry> { it.size }.thenBy(String.CASE_INSENSITIVE_ORDER) { it.name }
+            SortOrder.MODIFIED_DESC -> compareByDescending<FileEntry> { it.modTimeMillis }.thenBy(String.CASE_INSENSITIVE_ORDER) { it.name }
+        }
+        if (viewMode == ExplorerViewMode.GRID) {
+            val pictures = filtered.filter { !it.isDir && RcloneConfigHelper.isImageEntry(it) }.sortedWith(cmp)
+            val videos = filtered.filter { !it.isDir && RcloneConfigHelper.isVideoEntry(it) }.sortedWith(cmp)
+            val dirs = filtered.filter { it.isDir }.sortedWith(cmp)
+            val otherFiles = filtered.filter {
+                !it.isDir && !RcloneConfigHelper.isImageEntry(it) && !RcloneConfigHelper.isVideoEntry(it)
+            }.sortedWith(cmp)
+            pictures + videos + dirs + otherFiles
+        } else {
+            val dirs = filtered.filter { it.isDir }
+            val files = filtered.filterNot { it.isDir }
+            dirs.sortedWith(cmp) + files.sortedWith(cmp)
+        }
+    }
 }
 
 sealed class UiEvent {
@@ -269,7 +278,20 @@ class MainController(
         }
     }
 
-    fun start() {
+    fun captureNavSnapshot(): SessionNavSnapshot {
+        val cur = _state.value
+        return SessionNavSnapshot(
+            activeTab = cur.activeTab,
+            currentRemote = cur.currentRemote,
+            currentPath = cur.currentPath,
+            viewMode = cur.viewMode,
+            isGridFullScreen = cur.isGridFullScreen,
+            sortOrder = cur.sortOrder,
+            searchQuery = cur.searchQuery
+        )
+    }
+
+    fun start(restoreState: SessionNavSnapshot? = null) {
         scope.launch {
             _state.update { it.copy(isInitializing = true, errorMessage = null) }
             runCatching {
@@ -277,20 +299,33 @@ class MainController(
                 val sec = backend.securityInfo()
                 val templates = backend.supportedBackends()
                 val remotes = backend.listRemotes()
-                val initialRemote = remotes.firstOrNull { it.isDefaultLocal }?.name
+                val restoredValidRemote = restoreState?.currentRemote
+                    ?.takeIf { target -> remotes.any { it.name == target } }
+                val initialRemote = restoredValidRemote
+                    ?: remotes.firstOrNull { it.isDefaultLocal }?.name
                     ?: remotes.firstOrNull()?.name
                     ?: "local"
+                val initialPath = if (restoredValidRemote != null) restoreState.currentPath else ""
                 _state.update {
                     it.copy(
                         isInitializing = false,
                         security = sec,
                         templates = templates,
                         remotes = remotes,
-                        currentRemote = initialRemote
+                        activeTab = restoreState?.activeTab ?: AppTab.EXPLORER,
+                        currentRemote = initialRemote,
+                        currentPath = initialPath,
+                        viewMode = restoreState?.viewMode ?: ExplorerViewMode.LIST,
+                        isGridFullScreen = restoreState?.isGridFullScreen ?: false,
+                        sortOrder = restoreState?.sortOrder ?: SortOrder.NAME_ASC,
+                        searchQuery = restoreState?.searchQuery ?: ""
                     )
                 }
                 if (remotes.isNotEmpty()) {
-                    loadDirectoryInternal(initialRemote, "")
+                    val ok = loadDirectoryInternal(initialRemote, initialPath)
+                    if (!ok && restoreState != null && initialPath.isNotEmpty()) {
+                        loadDirectoryInternal(initialRemote, "")
+                    }
                 }
                 refreshTransfersInternal()
             }.onFailure { err ->
@@ -504,7 +539,7 @@ class MainController(
         remote: String,
         path: String,
         skipAutoCacheSync: Boolean = false
-    ) {
+    ): Boolean {
         _state.update {
             it.copy(
                 isLoadingFiles = true,
@@ -513,31 +548,35 @@ class MainController(
                 currentFolderCacheManifest = MediaCacheManifest()
             )
         }
-        runCatching { backend.list(remote, path) }
-            .onSuccess { items ->
-                val fastManifest = mediaCacheManager?.loadExistingManifestFast(remote, path, items)
-                    ?: MediaCacheManifest()
-                _state.update {
-                    it.copy(
-                        currentRemote = remote,
-                        currentPath = path,
-                        entries = items,
-                        currentFolderCacheManifest = fastManifest,
-                        isLoadingFiles = false
-                    )
+        return runCatching { backend.list(remote, path) }
+            .fold(
+                onSuccess = { items ->
+                    val fastManifest = mediaCacheManager?.loadExistingManifestFast(remote, path, items)
+                        ?: MediaCacheManifest()
+                    _state.update {
+                        it.copy(
+                            currentRemote = remote,
+                            currentPath = path,
+                            entries = items,
+                            currentFolderCacheManifest = fastManifest,
+                            isLoadingFiles = false
+                        )
+                    }
+                    if (!skipAutoCacheSync) {
+                        triggerFolderCacheSync(remote, path, items)
+                    }
+                    true
+                },
+                onFailure = { err ->
+                    _state.update {
+                        it.copy(
+                            isLoadingFiles = false,
+                            errorMessage = err.message ?: "Failed to list $remote:$path"
+                        )
+                    }
+                    false
                 }
-                if (!skipAutoCacheSync) {
-                    triggerFolderCacheSync(remote, path, items)
-                }
-            }
-            .onFailure { err ->
-                _state.update {
-                    it.copy(
-                        isLoadingFiles = false,
-                        errorMessage = err.message ?: "Failed to list $remote:$path"
-                    )
-                }
-            }
+            )
     }
 
     fun toggleSelection(entry: FileEntry) {

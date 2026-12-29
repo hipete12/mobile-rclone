@@ -221,7 +221,7 @@ fun TransfersScreen(
                 contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                items(filteredBatches, key = { "batch:${it.id}" }) { batch ->
+                items(filteredBatches, key = { "batch:${it.id}" }, contentType = { "batch" }) { batch ->
                     CompactBatchCard(
                         batch = batch,
                         onOpenDetail = { controller.openProgressDetail(ProgressDetailTarget.Batch(batch.id)) },
@@ -232,7 +232,7 @@ fun TransfersScreen(
                     )
                 }
 
-                items(filteredJobs, key = { it.id }) { job ->
+                items(filteredJobs, key = { it.id }, contentType = { "job" }) { job ->
                     CompactTransferJobCard(
                         job = job,
                         onOpenDetail = { controller.openProgressDetail(ProgressDetailTarget.Job(job.id)) },
@@ -280,7 +280,7 @@ private fun CompactBatchCard(
                 Surface(
                     shape = CircleShape,
                     color = MaterialTheme.colorScheme.primary.copy(alpha = 0.14f),
-                    modifier = Modifier.size(30.dp)
+                    modifier = Modifier.size(32.dp)
                 ) {
                     Box(contentAlignment = Alignment.Center) {
                         Icon(
@@ -306,12 +306,13 @@ private fun CompactBatchCard(
                         } else {
                             "To ${batch.dstRemote}:/${batch.remoteRoot}"
                         },
-                        style = MaterialTheme.typography.labelSmall,
+                        style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
                 }
+                Spacer(Modifier.width(6.dp))
                 StatusBadge(label = statusLabel, containerColor = statusBg, contentColor = statusFg)
                 if (batch.isActive) {
                     IconButton(onClick = onPause, modifier = Modifier.size(32.dp)) {
@@ -430,12 +431,13 @@ private fun CompactTransferJobCard(
                     )
                     Text(
                         text = "${job.srcRemote}:${job.srcPath} → ${job.dstRemote}:${job.dstPath}",
-                        style = MaterialTheme.typography.labelSmall,
+                        style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
                 }
+                Spacer(Modifier.width(6.dp))
                 StatusBadge(label = job.status.uppercase(), containerColor = statusBg, contentColor = statusFg)
                 if (job.status == "running" || job.status == "pending") {
                     IconButton(onClick = onCancel, modifier = Modifier.size(32.dp)) {
@@ -505,6 +507,8 @@ private fun StatusBadge(
             color = contentColor,
             style = MaterialTheme.typography.labelSmall,
             fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+            softWrap = false,
             modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
         )
     }

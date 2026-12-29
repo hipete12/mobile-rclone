@@ -1098,4 +1098,99 @@ class MainControllerTest {
             workRoot.deleteRecursively()
         }
     }
+
+    @Test
+    fun startWithSessionNavSnapshotRestoresLocationAndSettings() = runTest {
+        val fake = FakeRcloneBackend()
+        fake.configs["cloud"] = linkedMapOf("type" to "s3", "endpoint" to "https://s3.example.com")
+        fake.files["cloud"] = linkedMapOf(
+            "Photos" to null,
+            "Photos/2026" to null,
+            "Photos/2026/b_sunset.jpg" to ByteArray(64) { 1 },
+            "Photos/2026/a_sunrise.png" to ByteArray(64) { 2 }
+        )
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val controller = MainController(backend = fake, dispatcher = dispatcher)
+
+        controller.start(
+            SessionNavSnapshot(
+                activeTab = AppTab.REMOTES,
+                currentRemote = "cloud",
+                currentPath = "Photos/2026",
+                viewMode = ExplorerViewMode.GRID,
+                isGridFullScreen = false,
+                sortOrder = SortOrder.NAME_DESC,
+                searchQuery = "sun"
+            )
+        )
+        advanceUntilIdle()
+
+        val s = controller.state.value
+        assertFalse(s.isInitializing)
+        assertEquals(AppTab.REMOTES, s.activeTab)
+        assertEquals("cloud", s.currentRemote)
+        assertEquals("Photos/2026", s.currentPath)
+        assertEquals(ExplorerViewMode.GRID, s.viewMode)
+        assertEquals(SortOrder.NAME_DESC, s.sortOrder)
+        assertEquals("sun", s.searchQuery)
+        assertEquals(listOf("b_sunset.jpg", "a_sunrise.png"), s.visibleEntries.map { it.name })
+
+        // Verify captureNavSnapshot round-trips accurately
+        val snap = controller.captureNavSnapshot()
+        assertEquals(AppTab.REMOTES, snap.activeTab)
+        assertEquals("cloud", snap.currentRemote)
+        assertEquals("Photos/2026", snap.currentPath)
+        assertEquals(ExplorerViewMode.GRID, snap.viewMode)
+        controller.dispose()
+    }
+
+    @Test
+    fun startWithMissingRestoredFolderFallsBackToRootCleanly() = runTest {
+        val fake = FakeRcloneBackend()
+        val failingBackend = object : RcloneBackend by fake {
+            override suspend fun list(remote: String, path: String): List<FileEntry> {
+                if (path == "NoSuchFolder/Nested") throw RcloneException("directory not found")
+                return fake.list(remote, path)
+            }
+        }
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val controller = MainController(backend = failingBackend, dispatcher = dispatcher)
+
+        controller.start(
+            SessionNavSnapshot(
+                activeTab = AppTab.EXPLORER,
+                currentRemote = "local",
+                currentPath = "NoSuchFolder/Nested",
+                viewMode = ExplorerViewMode.LIST
+            )
+        )
+        advanceUntilIdle()
+
+        val s = controller.state.value
+        assertFalse(s.isInitializing)
+        assertEquals("local", s.currentRemote)
+        assertEquals("", s.currentPath)
+        assertNull(s.errorMessage)
+        assertTrue(s.entries.any { it.name == "Documents" })
+        controller.dispose()
+    }
+
+    @Test
+    fun startWithoutSnapshotStartsFreshAtDefaultLocalExplorer() = runTest {
+        val fake = FakeRcloneBackend()
+        fake.configs["cloud"] = linkedMapOf("type" to "s3")
+        fake.files["cloud"] = linkedMapOf()
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val controller = MainController(backend = fake, dispatcher = dispatcher)
+
+        controller.start(restoreState = null)
+        advanceUntilIdle()
+
+        val s = controller.state.value
+        assertEquals(AppTab.EXPLORER, s.activeTab)
+        assertEquals("local", s.currentRemote)
+        assertEquals("", s.currentPath)
+        assertEquals(ExplorerViewMode.LIST, s.viewMode)
+        controller.dispose()
+    }
 }

@@ -2,12 +2,14 @@ package com.mobilerclone.ui
 
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -18,32 +20,42 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Cloud
+import androidx.compose.material.icons.filled.CloudQueue
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Dns
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.EnhancedEncryption
 import androidx.compose.material.icons.filled.FileOpen
+import androidx.compose.material.icons.filled.FolderOpen
+import androidx.compose.material.icons.filled.Http
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.NetworkCheck
 import androidx.compose.material.icons.filled.PhoneAndroid
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.filled.Storage
 import androidx.compose.material.icons.filled.VerifiedUser
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExposedDropdownMenuBox
 import androidx.compose.material3.ExposedDropdownMenuDefaults
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -54,10 +66,10 @@ import androidx.compose.material3.MenuAnchorType
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -68,6 +80,9 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -82,6 +97,13 @@ import com.mobilerclone.rclone.RcloneConfigHelper
 import com.mobilerclone.rclone.RemoteInfo
 import com.mobilerclone.rclone.ValidationResult
 import kotlinx.coroutines.launch
+
+private data class QuickProviderTile(
+    val title: String,
+    val subtitle: String,
+    val icon: ImageVector,
+    val onClick: () -> Unit
+)
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
@@ -104,6 +126,9 @@ fun RemotesScreen(
     val configuredRemoteNames = remember(state.remotes) {
         state.remotes.map { it.name.lowercase() }.toSet()
     }
+    val cryptCount = remember(state.remotes) {
+        state.remotes.count { it.isCrypt }
+    }
 
     LaunchedEffect(importedConfText) {
         if (!importedConfText.isNullOrBlank()) {
@@ -112,93 +137,195 @@ fun RemotesScreen(
     }
 
     Scaffold(
-        contentWindowInsets = androidx.compose.foundation.layout.WindowInsets(0, 0, 0, 0),
+        contentWindowInsets = WindowInsets(0, 0, 0, 0),
         topBar = {
-            TopAppBar(
-                windowInsets = androidx.compose.foundation.layout.WindowInsets(0, 0, 0, 0),
-                title = { Text("Remotes & Vault") },
-                actions = {
-                    IconButton(onClick = { showSecurityDialog = true }) {
-                        Icon(Icons.Default.Security, contentDescription = "Post-Quantum Security Info")
+            Surface(
+                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                tonalElevation = 1.dp
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .padding(start = 14.dp, end = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Remotes",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        val subtitle = buildString {
+                            append("${state.remotes.size} configured")
+                            if (cryptCount > 0) append(" • $cryptCount crypt")
+                            append(" • PQ Vault")
+                        }
+                        Text(
+                            text = subtitle,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
                     }
-                    IconButton(onClick = { showImportConfDialog = true }) {
-                        Icon(Icons.Default.FileOpen, contentDescription = "Import rclone.conf")
+                    IconButton(onClick = { showSecurityDialog = true }, modifier = Modifier.size(38.dp)) {
+                        Icon(Icons.Default.Security, contentDescription = "Post-Quantum Security Info", modifier = Modifier.size(20.dp))
                     }
-                    IconButton(onClick = { showExportVaultDialog = true }) {
-                        Icon(Icons.Default.Share, contentDescription = "Export / PQ Vault")
+                    IconButton(onClick = { showImportConfDialog = true }, modifier = Modifier.size(38.dp)) {
+                        Icon(Icons.Default.FileOpen, contentDescription = "Import rclone.conf", modifier = Modifier.size(20.dp))
                     }
+                    IconButton(onClick = { showExportVaultDialog = true }, modifier = Modifier.size(38.dp)) {
+                        Icon(Icons.Default.Share, contentDescription = "Export / PQ Vault", modifier = Modifier.size(20.dp))
+                    }
+                }
+            }
+        }
+    ) { padding ->
+        val quickTiles = remember(state.remotes) {
+            val defaultBase = state.remotes.firstOrNull { !it.isCrypt }?.name ?: "local"
+            listOf(
+                QuickProviderTile("S3 / R2 / MinIO", "Object storage & custom endpoint", Icons.Default.Storage) {
+                    editRemoteTarget = null to mapOf("type" to "s3")
+                },
+                QuickProviderTile("WebDAV / Nextcloud", "HTTPS self-hosted server", Icons.Default.Http) {
+                    editRemoteTarget = null to mapOf("type" to "webdav")
+                },
+                QuickProviderTile("Google Drive", "OAuth cloud storage", Icons.Default.CloudQueue) {
+                    editRemoteTarget = null to mapOf("type" to "drive")
+                },
+                QuickProviderTile("Crypt Wrapper", "Zero-knowledge layer on remote", Icons.Default.EnhancedEncryption) {
+                    showCryptDialog = defaultBase
+                },
+                QuickProviderTile("SFTP / SSH", "Private key or password server", Icons.Default.Dns) {
+                    editRemoteTarget = null to mapOf("type" to "sftp")
+                },
+                QuickProviderTile("Import rclone.conf", "Paste or pick config file", Icons.Default.FileOpen) {
+                    showImportConfDialog = true
                 }
             )
         }
-    ) { padding ->
+
         LazyColumn(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding),
-            contentPadding = PaddingValues(12.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
+            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            // Post-quantum vault summary card
-            item {
-                Card(
+            // Compact Post-Quantum Hybrid Vault status strip
+            item(key = "pq_vault_strip", contentType = "vault_banner") {
+                Surface(
                     onClick = { showSecurityDialog = true },
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer),
+                    color = MaterialTheme.colorScheme.secondaryContainer,
+                    shape = RoundedCornerShape(12.dp),
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Row(
-                        modifier = Modifier.padding(14.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 9.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Icon(
-                            Icons.Default.VerifiedUser,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.onSecondaryContainer
-                        )
-                        Spacer(Modifier.width(12.dp))
+                        Surface(
+                            shape = CircleShape,
+                            color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.12f),
+                            modifier = Modifier.size(30.dp)
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    imageVector = Icons.Default.VerifiedUser,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
+                        }
+                        Spacer(Modifier.width(10.dp))
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                "Post-Quantum Hybrid Config Vault Active",
+                                text = "Post-Quantum Hybrid Config Vault",
+                                style = MaterialTheme.typography.titleSmall,
                                 fontWeight = FontWeight.SemiBold,
-                                color = MaterialTheme.colorScheme.onSecondaryContainer
+                                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
                             Text(
-                                "ML-KEM-1024 + X25519 + XChaCha20-Poly1305 • Keystore AES-256-GCM • Zero plaintext on disk",
+                                text = "ML-KEM-1024 + X25519 • Zero plaintext on disk",
                                 style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSecondaryContainer
+                                color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.85f),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
                         }
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            text = "Details",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onSecondaryContainer,
+                            maxLines = 1,
+                            softWrap = false
+                        )
                     }
                 }
             }
 
-            // Quick action buttons
-            item {
-                FlowRow(
+            // Compact single-row quick action buttons
+            item(key = "remote_actions_row", contentType = "actions_row") {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Button(onClick = { editRemoteTarget = null to emptyMap() }) {
-                        Icon(Icons.Default.Add, null)
-                        Spacer(Modifier.width(6.dp))
-                        Text("Add Remote")
+                    Button(
+                        onClick = { editRemoteTarget = null to emptyMap() },
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(38.dp)
+                    ) {
+                        Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(17.dp))
+                        Spacer(Modifier.width(5.dp))
+                        Text("Add Remote", style = MaterialTheme.typography.labelLarge, maxLines = 1, softWrap = false)
                     }
-                    OutlinedButton(onClick = {
-                        val defaultBase = state.remotes.firstOrNull { !it.isCrypt }?.name ?: "local"
-                        showCryptDialog = defaultBase
-                    }) {
-                        Icon(Icons.Default.EnhancedEncryption, null)
-                        Spacer(Modifier.width(6.dp))
-                        Text("Setup Crypt")
+                    OutlinedButton(
+                        onClick = {
+                            val defaultBase = state.remotes.firstOrNull { !it.isCrypt }?.name ?: "local"
+                            showCryptDialog = defaultBase
+                        },
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                        modifier = Modifier.height(38.dp)
+                    ) {
+                        Icon(Icons.Default.EnhancedEncryption, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(5.dp))
+                        Text("Crypt", style = MaterialTheme.typography.labelLarge, maxLines = 1, softWrap = false)
                     }
-                    OutlinedButton(onClick = { showImportConfDialog = true }) {
-                        Icon(Icons.Default.FileOpen, null)
-                        Spacer(Modifier.width(6.dp))
-                        Text("Import rclone.conf")
+                    OutlinedButton(
+                        onClick = { showImportConfDialog = true },
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                        modifier = Modifier.height(38.dp)
+                    ) {
+                        Icon(Icons.Default.FileOpen, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(5.dp))
+                        Text("Import", style = MaterialTheme.typography.labelLarge, maxLines = 1, softWrap = false)
                     }
                 }
             }
 
-            items(state.remotes, key = { it.name }) { remote ->
+            item(key = "configured_header", contentType = "section_header") {
+                Text(
+                    text = "Configured Remotes (${state.remotes.size})",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(top = 2.dp, start = 2.dp)
+                )
+            }
+
+            items(state.remotes, key = { it.name }, contentType = { "remote_card" }) { remote ->
                 val missingBaseRemote = remember(remote, configuredRemoteNames) {
                     if (remote.isCrypt && remote.targetRemote.contains(':')) {
                         val base = remote.targetRemote.substringBefore(':').trim()
@@ -207,94 +334,252 @@ fun RemotesScreen(
                         } else null
                     } else null
                 }
+                var showMenu by remember(remote.name) { mutableStateOf(false) }
 
-                Card(modifier = Modifier.fillMaxWidth()) {
-                    Column(modifier = Modifier.padding(14.dp)) {
+                val (iconBg, iconFg) = when {
+                    remote.isDefaultLocal -> MaterialTheme.colorScheme.tertiaryContainer to MaterialTheme.colorScheme.onTertiaryContainer
+                    remote.isCrypt -> MaterialTheme.colorScheme.secondaryContainer to MaterialTheme.colorScheme.onSecondaryContainer
+                    else -> MaterialTheme.colorScheme.primaryContainer to MaterialTheme.colorScheme.onPrimaryContainer
+                }
+                val kindTag = when {
+                    remote.isDefaultLocal -> "LOCAL"
+                    remote.isCrypt -> "CRYPT"
+                    else -> remote.type.uppercase()
+                }
+                val subtitleText = buildString {
+                    append(remote.type.uppercase())
+                    if (remote.targetRemote.isNotBlank()) append(" → ${remote.targetRemote}")
+                    if (remote.endpoint.isNotBlank()) append(" • ${remote.endpoint}")
+                }
+
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .clickable { controller.openRemote(remote.name, "") }
+                ) {
+                    Column(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Icon(
-                                imageVector = when {
-                                    remote.isDefaultLocal -> Icons.Default.PhoneAndroid
-                                    remote.isCrypt -> Icons.Default.Lock
-                                    else -> Icons.Default.Cloud
-                                },
-                                contentDescription = null,
-                                tint = if (remote.isCrypt) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.primary
-                            )
+                            Surface(
+                                shape = CircleShape,
+                                color = iconBg,
+                                modifier = Modifier.size(34.dp)
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(
+                                        imageVector = when {
+                                            remote.isDefaultLocal -> Icons.Default.PhoneAndroid
+                                            remote.isCrypt -> Icons.Default.Lock
+                                            else -> Icons.Default.Cloud
+                                        },
+                                        contentDescription = null,
+                                        tint = iconFg,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                            }
                             Spacer(Modifier.width(10.dp))
                             Column(modifier = Modifier.weight(1f)) {
-                                Text(remote.name, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Text(
+                                        text = remote.name,
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f, fill = false)
+                                    )
+                                    Spacer(Modifier.width(6.dp))
+                                    Surface(
+                                        color = iconBg.copy(alpha = 0.7f),
+                                        shape = RoundedCornerShape(5.dp)
+                                    ) {
+                                        Text(
+                                            text = kindTag,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = iconFg,
+                                            maxLines = 1,
+                                            softWrap = false,
+                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp)
+                                        )
+                                    }
+                                }
                                 Text(
-                                    text = buildString {
-                                        append(remote.type.uppercase())
-                                        if (remote.targetRemote.isNotBlank()) append(" → ${remote.targetRemote}")
-                                        if (remote.endpoint.isNotBlank()) append(" • ${remote.endpoint}")
-                                    },
+                                    text = subtitleText,
                                     style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
                                 )
+                            }
+                            Spacer(Modifier.width(6.dp))
+                            FilledTonalButton(
+                                onClick = { controller.openRemote(remote.name, "") },
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                                modifier = Modifier.height(32.dp)
+                            ) {
+                                Icon(Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(15.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Browse", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold, maxLines = 1, softWrap = false)
+                            }
+                            Box {
+                                IconButton(
+                                    onClick = { showMenu = true },
+                                    modifier = Modifier.size(34.dp)
+                                ) {
+                                    Icon(Icons.Default.MoreVert, contentDescription = "Remote actions", modifier = Modifier.size(19.dp))
+                                }
+                                DropdownMenu(
+                                    expanded = showMenu,
+                                    onDismissRequest = { showMenu = false }
+                                ) {
+                                    DropdownMenuItem(
+                                        leadingIcon = { Icon(Icons.Default.NetworkCheck, null, modifier = Modifier.size(18.dp)) },
+                                        text = { Text("Test Connection") },
+                                        onClick = {
+                                            showMenu = false
+                                            controller.testRemote(remote.name)
+                                        }
+                                    )
+                                    DropdownMenuItem(
+                                        leadingIcon = { Icon(Icons.Default.Edit, null, modifier = Modifier.size(18.dp)) },
+                                        text = { Text("Edit Configuration") },
+                                        onClick = {
+                                            showMenu = false
+                                            scope.launch {
+                                                val cfg = runCatching { controller.backend.getRemoteConfig(remote.name, true) }
+                                                    .getOrDefault(emptyMap())
+                                                editRemoteTarget = remote.name to cfg
+                                            }
+                                        }
+                                    )
+                                    if (!remote.isCrypt) {
+                                        DropdownMenuItem(
+                                            leadingIcon = { Icon(Icons.Default.Lock, null, modifier = Modifier.size(18.dp)) },
+                                            text = { Text("Encrypt with Crypt") },
+                                            onClick = {
+                                                showMenu = false
+                                                showCryptDialog = remote.name
+                                            }
+                                        )
+                                    }
+                                    if (!remote.isDefaultLocal) {
+                                        HorizontalDivider()
+                                        DropdownMenuItem(
+                                            leadingIcon = {
+                                                Icon(
+                                                    Icons.Default.Delete,
+                                                    null,
+                                                    tint = MaterialTheme.colorScheme.error,
+                                                    modifier = Modifier.size(18.dp)
+                                                )
+                                            },
+                                            text = { Text("Remove Remote", color = MaterialTheme.colorScheme.error) },
+                                            onClick = {
+                                                showMenu = false
+                                                deleteConfirmRemote = remote
+                                            }
+                                        )
+                                    }
+                                }
                             }
                         }
 
                         if (missingBaseRemote != null) {
-                            Spacer(Modifier.height(6.dp))
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Icon(
                                     Icons.Default.Warning,
                                     contentDescription = null,
                                     tint = MaterialTheme.colorScheme.error,
-                                    modifier = Modifier.size(16.dp)
+                                    modifier = Modifier.size(15.dp)
                                 )
                                 Spacer(Modifier.width(6.dp))
                                 Text(
-                                    text = "Target remote \"$missingBaseRemote\" not found in config — tap Edit to fix",
+                                    text = "Target remote \"$missingBaseRemote\" missing — tap menu → Edit to fix",
                                     style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.error
+                                    color = MaterialTheme.colorScheme.error,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
                                 )
                             }
                         }
+                    }
+                }
+            }
 
-                        Spacer(Modifier.height(10.dp))
-                        FlowRow(
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp)
+            // Structured Quick Connect Provider grid to remove unused whitespace and speed up setup
+            item(key = "quick_connect_header", contentType = "section_header") {
+                Text(
+                    text = "Quick Connect Provider",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(top = 6.dp, start = 2.dp)
+                )
+            }
+
+            val tilePairs = quickTiles.chunked(2)
+            items(tilePairs, key = { pair -> pair.joinToString("_") { it.title } }, contentType = { "quick_pair" }) { pair ->
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    pair.forEach { tile ->
+                        Card(
+                            onClick = tile.onClick,
+                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.weight(1f)
                         ) {
-                            AssistChip(
-                                onClick = { controller.openRemote(remote.name, "") },
-                                label = { Text("Browse") }
-                            )
-                            AssistChip(
-                                onClick = { controller.testRemote(remote.name) },
-                                label = { Text("Test") }
-                            )
-                            AssistChip(
-                                onClick = {
-                                    scope.launch {
-                                        val cfg = runCatching { controller.backend.getRemoteConfig(remote.name, true) }
-                                            .getOrDefault(emptyMap())
-                                        editRemoteTarget = remote.name to cfg
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 10.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Surface(
+                                    shape = CircleShape,
+                                    color = MaterialTheme.colorScheme.primary.copy(alpha = 0.12f),
+                                    modifier = Modifier.size(30.dp)
+                                ) {
+                                    Box(contentAlignment = Alignment.Center) {
+                                        Icon(
+                                            imageVector = tile.icon,
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.primary,
+                                            modifier = Modifier.size(16.dp)
+                                        )
                                     }
-                                },
-                                leadingIcon = { Icon(Icons.Default.Edit, null) },
-                                label = { Text("Edit") }
-                            )
-                            if (!remote.isCrypt) {
-                                AssistChip(
-                                    onClick = { showCryptDialog = remote.name },
-                                    leadingIcon = { Icon(Icons.Default.Lock, null) },
-                                    label = { Text("Encrypt (Crypt)") }
-                                )
-                            }
-                            if (!remote.isDefaultLocal) {
-                                AssistChip(
-                                    onClick = { deleteConfirmRemote = remote },
-                                    leadingIcon = { Icon(Icons.Default.Delete, null) },
-                                    label = { Text("Remove") }
-                                )
+                                }
+                                Spacer(Modifier.width(8.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = tile.title,
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.Medium,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = tile.subtitle,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
                             }
                         }
+                    }
+                    if (pair.size == 1) {
+                        Spacer(Modifier.weight(1f))
                     }
                 }
             }

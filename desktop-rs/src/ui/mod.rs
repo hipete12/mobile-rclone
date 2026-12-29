@@ -119,36 +119,87 @@ impl DesktopApp {
     }
 
     fn sync_textures(&mut self, ctx: &egui::Context) {
-        for (key, thumb_opt) in &self.state.decoded_thumbs {
-            if self.textures.contains_key(key) {
-                continue;
+        if self.state.clear_viewer_textures {
+            self.state.clear_viewer_textures = false;
+            self.viewer_textures.clear();
+        }
+        // Handle incremental uploads from async worker notifications (O(1) steady frames)
+        if !self.state.pending_thumb_uploads.is_empty() {
+            let pending: Vec<String> = self.state.pending_thumb_uploads.drain(..).collect();
+            for key in pending {
+                if self.textures.contains_key(&key) {
+                    continue;
+                }
+                if let Some(Some(thumb)) = self.state.decoded_thumbs.get(&key) {
+                    let color_img =
+                        ColorImage::from_rgba_unmultiplied([thumb.width, thumb.height], &thumb.rgba);
+                    let handle = ctx.load_texture(
+                        format!("thumb_{}", key),
+                        color_img,
+                        TextureOptions::LINEAR,
+                    );
+                    self.textures.insert(key, (handle, thumb.aspect_ratio()));
+                }
             }
-            if let Some(thumb) = thumb_opt {
-                let color_img =
-                    ColorImage::from_rgba_unmultiplied([thumb.width, thumb.height], &thumb.rgba);
-                let handle = ctx.load_texture(
-                    format!("thumb_{}", key),
-                    color_img,
-                    TextureOptions::LINEAR,
-                );
-                self.textures
-                    .insert(key.clone(), (handle, thumb.aspect_ratio()));
+            if self.textures.len() > 600 {
+                let to_drop: Vec<String> = self
+                    .textures
+                    .keys()
+                    .filter(|k| !self.state.decoded_thumbs.contains_key(*k))
+                    .cloned()
+                    .collect();
+                for k in to_drop {
+                    self.textures.remove(&k);
+                }
+            }
+        } else if self.textures.len() < self.state.decoded_thumbs.values().filter(|v| v.is_some()).count() {
+            // Fallback sync when tests or direct helpers populate decoded_thumbs without queue
+            for (key, thumb_opt) in &self.state.decoded_thumbs {
+                if self.textures.contains_key(key) {
+                    continue;
+                }
+                if let Some(thumb) = thumb_opt {
+                    let color_img =
+                        ColorImage::from_rgba_unmultiplied([thumb.width, thumb.height], &thumb.rgba);
+                    let handle = ctx.load_texture(
+                        format!("thumb_{}", key),
+                        color_img,
+                        TextureOptions::LINEAR,
+                    );
+                    self.textures
+                        .insert(key.clone(), (handle, thumb.aspect_ratio()));
+                }
             }
         }
-        for (key, img_opt) in &self.state.viewer_images {
-            if self.viewer_textures.contains_key(key) {
-                continue;
+
+        if !self.state.pending_viewer_uploads.is_empty() {
+            let pending: Vec<String> = self.state.pending_viewer_uploads.drain(..).collect();
+            for key in pending {
+                if self.viewer_textures.contains_key(&key) {
+                    continue;
+                }
+                if let Some(Some(img)) = self.state.viewer_images.get(&key) {
+                    let color_img =
+                        ColorImage::from_rgba_unmultiplied([img.width, img.height], &img.rgba);
+                    let handle = ctx.load_texture(
+                        format!("viewer_{}", key),
+                        color_img,
+                        TextureOptions::LINEAR,
+                    );
+                    self.viewer_textures.insert(key, (handle, img.aspect_ratio()));
+                }
             }
-            if let Some(img) = img_opt {
-                let color_img =
-                    ColorImage::from_rgba_unmultiplied([img.width, img.height], &img.rgba);
-                let handle = ctx.load_texture(
-                    format!("viewer_{}", key),
-                    color_img,
-                    TextureOptions::LINEAR,
-                );
-                self.viewer_textures
-                    .insert(key.clone(), (handle, img.aspect_ratio()));
+            // Evict GPU viewer textures whose backing image was already trimmed from state
+            if self.viewer_textures.len() > 8 {
+                let stale: Vec<String> = self
+                    .viewer_textures
+                    .keys()
+                    .filter(|k| !self.state.viewer_images.contains_key(*k))
+                    .cloned()
+                    .collect();
+                for k in stale {
+                    self.viewer_textures.remove(&k);
+                }
             }
         }
     }
@@ -502,11 +553,15 @@ impl eframe::App for DesktopApp {
                         if let Some(icon) = &self.brand_icon {
                             ui.add(egui::Image::new(icon).fit_to_exact_size(Vec2::splat(24.0)));
                         }
-                        ui.label(RichText::new("mobile-rclone").strong().size(15.0));
+                        ui.label(
+                            RichText::new("mobile-rclone")
+                                .strong()
+                                .size(crate::theme::FONT_HEADER),
+                        );
                     });
                     ui.label(
                         RichText::new("Desktop • PQ Vault")
-                            .small()
+                            .size(crate::theme::FONT_HEADER_SUB)
                             .color(palette.accent_teal),
                     );
                     ui.add_space(10.0);
@@ -531,12 +586,15 @@ impl eframe::App for DesktopApp {
                             Color32::TRANSPARENT
                         };
                         let text = if active {
-                            RichText::new(label).strong().color(Color32::WHITE)
-                        } else {
                             RichText::new(label)
+                                .size(crate::theme::FONT_ROW_TITLE - 0.5)
+                                .strong()
+                                .color(Color32::WHITE)
+                        } else {
+                            RichText::new(label).size(crate::theme::FONT_ROW_TITLE - 0.5)
                         };
                         ui.add_sized(
-                            Vec2::new(ui.available_width(), 32.0),
+                            Vec2::new(ui.available_width(), 30.0),
                             egui::Button::new(text).fill(fill),
                         )
                     };

@@ -246,8 +246,9 @@ fun ExplorerScreen(
                                             text = state.currentRemote,
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis,
-                                            style = MaterialTheme.typography.titleSmall,
-                                            fontWeight = FontWeight.SemiBold
+                                            style = MaterialTheme.typography.titleMedium,
+                                            fontWeight = FontWeight.SemiBold,
+                                            modifier = Modifier.weight(1f, fill = false)
                                         )
                                         Icon(
                                             imageVector = Icons.Default.ArrowDropDown,
@@ -280,6 +281,9 @@ fun ExplorerScreen(
                                         text = {
                                             Text(
                                                 text = remote.name,
+                                                style = MaterialTheme.typography.bodyMedium,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
                                                 fontWeight = if (remote.name == state.currentRemote) FontWeight.Bold else FontWeight.Normal
                                             )
                                         },
@@ -904,11 +908,20 @@ fun ExplorerScreen(
                     LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
                 }
 
-                val visible = state.visibleEntries
+                val visible = remember(
+                    state.entries,
+                    state.searchQuery,
+                    state.sortOrder,
+                    state.viewMode,
+                    state.mediaCacheConfig.showHiddenCacheFolders
+                ) {
+                    state.visibleEntries
+                }
                 if (!state.isLoadingFiles && visible.isEmpty()) {
                     Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                         Text(
                             text = if (state.searchQuery.isNotBlank()) "No matching files" else "Folder is empty",
+                            style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
@@ -931,7 +944,11 @@ fun ExplorerScreen(
                     )
                 } else {
                     LazyColumn(modifier = Modifier.fillMaxSize()) {
-                        items(visible, key = { "${state.currentRemote}:${it.path}" }) { entry ->
+                        items(
+                            items = visible,
+                            key = { "${state.currentRemote}:${it.path}" },
+                            contentType = { if (it.isDir) "dir" else "file" }
+                        ) { entry ->
                             val isSelected = entry.path in state.selectedPaths
                             val cachedRec = state.currentFolderCacheManifest.entries[entry.name]
                             val cachedThumbPath = cachedRec?.preferredThumbnailFileName()
@@ -1010,6 +1027,8 @@ fun ExplorerScreen(
                                 headlineContent = {
                                     Text(
                                         text = entry.name,
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.Medium,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis
                                     )
@@ -1023,6 +1042,7 @@ fun ExplorerScreen(
                                             "${RcloneConfigHelper.formatBytes(entry.size)} • ${entry.mimeType}$cachedTag"
                                         },
                                         style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis
                                     )
@@ -1635,7 +1655,8 @@ private fun ExplorerGridView(
         if (pictureEntries.isNotEmpty()) {
             staggeredItems(
                 items = pictureEntries,
-                key = { "$remote:${it.path}" }
+                key = { "$remote:${it.path}" },
+                contentType = { "grid_img" }
             ) { entry ->
                 val cachedRecord = cacheManifest.entries[entry.name]
                 val cachedThumbPath = cachedRecord?.preferredThumbnailFileName()
@@ -1678,7 +1699,8 @@ private fun ExplorerGridView(
         if (otherEntries.isNotEmpty()) {
             staggeredItems(
                 items = otherEntries,
-                key = { "$remote:${it.path}" }
+                key = { "$remote:${it.path}" },
+                contentType = { if (it.isDir) "grid_dir" else "grid_other" }
             ) { entry ->
                 val cachedRecord = cacheManifest.entries[entry.name]
                 val cachedThumbPath = cachedRecord?.preferredThumbnailFileName()
@@ -1844,14 +1866,14 @@ private fun ExplorerGridTile(
                             Surface(
                                 shape = CircleShape,
                                 color = Color.Black.copy(alpha = 0.55f),
-                                modifier = Modifier.size(if (gridConfig.columns >= 5) 26.dp else 36.dp)
+                                modifier = Modifier.size(if (gridConfig.columns >= 4) 26.dp else 34.dp)
                             ) {
                                 Box(contentAlignment = Alignment.Center) {
                                     Icon(
                                         imageVector = Icons.Default.PlayArrow,
                                         contentDescription = "Video",
                                         tint = Color.White,
-                                        modifier = Modifier.size(if (gridConfig.columns >= 5) 16.dp else 22.dp)
+                                        modifier = Modifier.size(if (gridConfig.columns >= 4) 15.dp else 20.dp)
                                     )
                                 }
                             }
@@ -1929,8 +1951,8 @@ private fun ExplorerGridTile(
                     }
                 }
 
-                // Compact per-tile overflow action button (hidden on dense 6-col photo walls or during selection)
-                if (!inSelectionMode && gridConfig.columns <= 5) {
+                // Compact per-tile overflow action button (hidden on dense 5-6 col photo walls or during selection to prevent overlap)
+                if (!inSelectionMode && gridConfig.columns <= 4) {
                     Box(
                         modifier = Modifier
                             .align(Alignment.TopEnd)
@@ -1940,7 +1962,7 @@ private fun ExplorerGridTile(
                             shape = CircleShape,
                             color = Color.Black.copy(alpha = if (thumbState is ThumbnailLoadState.Loaded) 0.45f else 0.16f),
                             modifier = Modifier
-                                .size(26.dp)
+                                .size(24.dp)
                                 .clip(CircleShape)
                                 .clickable { showMenu = true }
                         ) {
@@ -1949,7 +1971,7 @@ private fun ExplorerGridTile(
                                     imageVector = Icons.Default.MoreVert,
                                     contentDescription = "Actions",
                                     tint = if (thumbState is ThumbnailLoadState.Loaded) Color.White else MaterialTheme.colorScheme.onSurface,
-                                    modifier = Modifier.size(16.dp)
+                                    modifier = Modifier.size(15.dp)
                                 )
                             }
                         }
