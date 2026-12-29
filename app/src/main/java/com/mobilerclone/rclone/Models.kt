@@ -130,6 +130,15 @@ data class StreamRegistration(
 )
 
 @Serializable
+data class StreamStatus(
+    /** False once the stream was stopped. */
+    val known: Boolean = false,
+    @SerialName("active_requests") val activeRequests: Int = 0,
+    /** No player seems to use the stream any more. */
+    val ended: Boolean = false
+)
+
+@Serializable
 data class HandleInfo(
     @SerialName("handle_id") val handleId: Long,
     val size: Long,
@@ -154,6 +163,8 @@ data class TransferJob(
     @SerialName("finished_at_millis") val finishedAtMillis: Long = 0,
     val error: String = ""
 ) {
+    val isUnfinished: Boolean get() = status == "running" || status == "pending"
+
     val progressFraction: Float?
         get() = if (totalBytes > 0L) {
             (transferredBytes.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f)

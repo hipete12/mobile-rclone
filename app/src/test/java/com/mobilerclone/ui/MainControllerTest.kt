@@ -825,6 +825,53 @@ class MainControllerTest {
     }
 
     @Test
+    fun `leaving a streamed video stops the stream and deletes its download`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val openCache = java.nio.file.Files.createTempDirectory("open_cache").toFile()
+        val fake = FakeRcloneBackend()
+        var stopped = 0
+        val controller = MainController(
+            fake, dispatcher = dispatcher, openCacheDir = openCache, onStreamStopped = { stopped++ }
+        )
+        controller.start()
+        advanceUntilIdle()
+        controller.navigateToPath("Movies")
+        advanceUntilIdle()
+        val video = controller.state.value.entries.first { it.name == "demo.mp4" }
+        val remote = controller.state.value.currentRemote
+        val download = java.io.File(openCache, RcloneConfigHelper.cacheKeyFileName(remote, video))
+        val waitForDelete = {
+            val deadline = System.currentTimeMillis() + 5000
+            while (download.exists() && System.currentTimeMillis() < deadline) Thread.sleep(5)
+            assertFalse(download.exists())
+        }
+
+        download.writeText("loaded earlier")
+        controller.openFile(video)
+        advanceUntilIdle()
+        controller.stopActiveStream(silent = true)
+        assertEquals(null, controller.state.value.activeStream)
+        advanceUntilIdle()
+        assertEquals(0, fake.activeStreams.size)
+        assertEquals(1, stopped)
+        waitForDelete()
+
+        // The same when the notification or the player ends the stream.
+        controller.openFile(video)
+        advanceUntilIdle()
+        download.writeText("loaded again")
+        controller.onStreamEnded("another stream")
+        assertEquals(1, stopped)
+        controller.onStreamEnded(controller.state.value.activeStream!!.token)
+        advanceUntilIdle()
+        assertEquals(null, controller.state.value.activeStream)
+        assertEquals(2, stopped)
+        waitForDelete()
+        controller.dispose()
+        openCache.deleteRecursively()
+    }
+
+    @Test
     fun `transfer job reports progress fraction, speed formatting, ETA, and upload operation tag`() = runTest {
         val runningJob = TransferJob(
             id = "tx-up-1",

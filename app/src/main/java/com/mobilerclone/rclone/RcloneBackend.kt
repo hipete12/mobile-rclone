@@ -76,6 +76,9 @@ interface RcloneBackend {
     suspend fun registerStream(remote: String, path: String): StreamRegistration
     suspend fun revokeStream(token: String)
 
+    /** Whether a player still uses the stream. */
+    suspend fun streamStatus(token: String): StreamStatus = StreamStatus(known = true)
+
     suspend fun openHandle(remote: String, path: String): HandleInfo
     fun readHandleBytesSync(handleId: Long, offset: Long, length: Int): ByteArray?
     suspend fun closeHandle(handleId: Long)

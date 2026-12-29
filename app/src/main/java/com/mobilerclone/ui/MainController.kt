@@ -1,6 +1,7 @@
 package com.mobilerclone.ui
 
 import com.mobilerclone.cache.BackgroundCacheStatus
+import com.mobilerclone.cache.CachePause
 import com.mobilerclone.cache.FolderCacheStatus
 import com.mobilerclone.cache.FolderMediaCacheManager
 import com.mobilerclone.cache.MediaCacheConfig
@@ -27,16 +28,22 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 enum class AppTab { EXPLORER, REMOTES, TRANSFERS }
 
@@ -150,8 +157,14 @@ data class MainUiState(
             remotes.any { it.name == currentRemote && it.isLocalStorage }
 
     /** Small copies are made for the open folder. */
-    val cachesCurrentFolder: Boolean
-        get() = !isOnThisDevice && mediaCacheConfig.caches(currentRemote, currentPath)
+    val cachesCurrentFolder: Boolean get() = cachesFolder(currentPath)
+
+    /** Whether small copies are kept in this folder of the current remote. */
+    fun cachesFolder(path: String): Boolean = !isOnThisDevice && mediaCacheConfig.caches(currentRemote, path)
+
+    /** Files are being uploaded, downloaded, copied or moved. */
+    val isTransferring: Boolean
+        get() = uploadBatches.any { it.isActive } || transfers.any { it.isUnfinished }
 
     val visibleEntries: List<FileEntry> by lazy(LazyThreadSafetyMode.PUBLICATION) {
         val nonHidden = if (mediaCacheConfig.showHiddenCacheFolders) {
@@ -208,7 +221,10 @@ class MainController(
     initialUseBuiltinImageViewer: Boolean = true,
     private val onUseBuiltinImageViewerChanged: (Boolean) -> Unit = {},
     initialThemeMode: AppThemeMode = AppThemeMode.SYSTEM,
-    private val onThemeModeChanged: (AppThemeMode) -> Unit = {}
+    private val onThemeModeChanged: (AppThemeMode) -> Unit = {},
+    /** Where files are downloaded to when they are opened in another app. */
+    private val openCacheDir: File? = null,
+    private val onStreamStopped: () -> Unit = {}
 ) {
     private val scope = CoroutineScope(SupervisorJob() + dispatcher)
     private val _state = MutableStateFlow(
@@ -221,6 +237,9 @@ class MainController(
         )
     )
     val state: StateFlow<MainUiState> = _state.asStateFlow()
+
+    /** Where a download of the streamed file would be. */
+    private var streamedFile: File? = null
 
     private val _events = MutableSharedFlow<UiEvent>(extraBufferCapacity = 16)
     val events: SharedFlow<UiEvent> = _events.asSharedFlow()
@@ -253,6 +272,21 @@ class MainController(
             scope.launch {
                 scheduler.backgroundStatus.collect { bgStatus ->
                     _state.update { cur -> cur.copy(backgroundCacheStatus = bgStatus) }
+                }
+            }
+            // The media cache waits while files are transferred or a video plays.
+            scope.launch {
+                _state.map { it.activeStream != null }.distinctUntilChanged()
+                    .collect { scheduler.setPaused(CachePause.PLAYBACK, it) }
+            }
+            scope.launch {
+                _state.map { it.isTransferring }.distinctUntilChanged().collectLatest { transferring ->
+                    scheduler.setPaused(CachePause.TRANSFER, transferring)
+                    // Jobs of the engine don't report when they are done.
+                    while (transferring) {
+                        delay(TRANSFER_POLL_MS)
+                        refreshTransfersInternal()
+                    }
                 }
             }
         }
@@ -427,24 +461,46 @@ class MainController(
 
     fun syncCurrentFolderCacheNow() {
         val s = _state.value
-        if (!s.mediaCacheConfig.enabled) {
-            _state.update { it.copy(statusMessage = "Enable .img media caching first") }
-            return
+        if (canCache(s.currentPath)) {
+            triggerFolderCacheSync(s.currentRemote, s.currentPath, s.entries, forceRetryReadOnly = true)
         }
-        if (!s.cachesCurrentFolder) {
-            val reason = if (s.isOnThisDevice) "Files on this device are never cached" else "This folder is not chosen for caching"
-            _state.update { it.copy(statusMessage = reason) }
-            return
+    }
+
+    /** Makes all copies in a folder of the current remote and everything below it again. */
+    fun refreshFolderCache(path: String) {
+        val scheduler = mediaCacheManager?.backgroundScheduler ?: return
+        if (!canCache(path)) return
+        val remote = _state.value.currentRemote
+        scheduler.refreshFolder(remote, path)
+        val name = path.trim('/').substringAfterLast('/').ifEmpty { remote }
+        _state.update { it.copy(statusMessage = "Refreshing the cached copies in $name") }
+    }
+
+    /** Tells the user why not, when files in this folder are not cached. */
+    private fun canCache(path: String): Boolean {
+        val s = _state.value
+        val problem = when {
+            !s.mediaCacheConfig.enabled -> "Turn the media cache on first"
+            s.isOnThisDevice -> "Files on this device are never cached"
+            !s.cachesFolder(path) -> "This folder is not chosen for caching"
+            else -> return true
         }
-        triggerFolderCacheSync(s.currentRemote, s.currentPath, s.entries, forceRetryReadOnly = true)
+        _state.update { it.copy(statusMessage = problem) }
+        return false
+    }
+
+    /** Keeps the media cache away from [paths] of the storage while [block] moves or deletes them. */
+    private suspend fun changingFiles(paths: List<Pair<String, String>>, block: suspend () -> Unit) {
+        val scheduler = mediaCacheManager?.backgroundScheduler
+        if (scheduler == null) block() else scheduler.duringFileOperation(paths, block)
     }
 
     fun cancelCurrentFolderCacheSync() {
         mediaCacheManager?.backgroundScheduler?.stopAll()
         _state.update { s ->
             s.copy(
-                folderCacheStatus = s.folderCacheStatus?.copy(isSyncing = false, currentFileName = ""),
-                backgroundCacheStatus = s.backgroundCacheStatus.copy(isRunning = false, activeFileName = ""),
+                folderCacheStatus = s.folderCacheStatus?.copy(isSyncing = false),
+                backgroundCacheStatus = BackgroundCacheStatus(),
                 statusMessage = "Stopped .img cache sync"
             )
         }
@@ -455,7 +511,10 @@ class MainController(
         val s = _state.value
         manager.backgroundScheduler.clearFolderState(s.currentRemote, s.currentPath)
         scope.launch {
-            val removed = manager.clearFolderCache(s.currentRemote, s.currentPath)
+            var removed = false
+            changingFiles(listOf(s.currentRemote to s.currentPath)) {
+                removed = manager.clearFolderCache(s.currentRemote, s.currentPath)
+            }
             _state.update {
                 it.copy(
                     folderCacheStatus = null,
@@ -643,7 +702,12 @@ class MainController(
         val dstRemote = s.currentRemote
         val dstDir = s.currentPath
 
-        scope.launch {
+        val paths = cb.items.flatMap { item ->
+            val target = dstRemote to RcloneConfigHelper.joinPath(dstDir, item.entry.name)
+            if (cb.mode == ClipboardMode.CUT) listOf(item.remote to item.entry.path, target) else listOf(target)
+        }
+        val jobIds = mutableListOf<String>()
+        suspend fun startJobs() {
             var started = 0
             var firstError: String? = null
             for (item in cb.items) {
@@ -659,7 +723,7 @@ class MainController(
                         dstRemote = dstRemote,
                         dstPath = dstPath,
                         isDir = item.entry.isDir
-                    )
+                    ).also { jobIds += it.id }
                     started++
                 }.onFailure { err ->
                     if (firstError == null) firstError = err.message
@@ -675,6 +739,23 @@ class MainController(
             if (started > 0) {
                 _events.tryEmit(UiEvent.TransfersStarted(started))
                 refreshTransfersInternal()
+                loadDirectoryInternal(dstRemote, dstDir)
+            }
+        }
+        scope.launch {
+            var waited = false
+            changingFiles(paths) {
+                startJobs()
+                // The jobs run in the engine. The media cache stays away until they are done.
+                for (id in jobIds) {
+                    while (runCatching { backend.getTransfer(id) }.getOrNull()?.isUnfinished == true) {
+                        waited = true
+                        delay(TRANSFER_POLL_MS)
+                    }
+                }
+            }
+            val cur = _state.value
+            if (waited && cur.currentRemote == dstRemote && cur.currentPath == dstDir) {
                 loadDirectoryInternal(dstRemote, dstDir)
             }
         }
@@ -793,12 +874,14 @@ class MainController(
         val s = _state.value
         val newPath = RcloneConfigHelper.joinPath(RcloneConfigHelper.parentPath(entry.path), trimmed)
         scope.launch {
-            runCatching { backend.rename(s.currentRemote, entry.path, newPath, entry.isDir) }
-                .onSuccess {
-                    _state.update { it.copy(statusMessage = "Renamed to $trimmed") }
-                    loadDirectoryInternal(s.currentRemote, s.currentPath)
-                }
-                .onFailure { err -> _state.update { it.copy(errorMessage = err.message) } }
+            changingFiles(listOf(s.currentRemote to entry.path, s.currentRemote to newPath)) {
+                runCatching { backend.rename(s.currentRemote, entry.path, newPath, entry.isDir) }
+                    .onSuccess {
+                        _state.update { it.copy(statusMessage = "Renamed to $trimmed") }
+                        loadDirectoryInternal(s.currentRemote, s.currentPath)
+                    }
+                    .onFailure { err -> _state.update { it.copy(errorMessage = err.message) } }
+            }
         }
     }
 
@@ -808,10 +891,12 @@ class MainController(
         scope.launch {
             var deleted = 0
             var firstError: String? = null
-            for (entry in entries) {
-                runCatching { backend.delete(s.currentRemote, entry.path, entry.isDir) }
-                    .onSuccess { deleted++ }
-                    .onFailure { err -> if (firstError == null) firstError = err.message }
+            changingFiles(entries.map { s.currentRemote to it.path }) {
+                for (entry in entries) {
+                    runCatching { backend.delete(s.currentRemote, entry.path, entry.isDir) }
+                        .onSuccess { deleted++ }
+                        .onFailure { err -> if (firstError == null) firstError = err.message }
+                }
             }
             _state.update {
                 it.copy(
@@ -1133,13 +1218,11 @@ class MainController(
         when (strategy) {
             OpenStrategy.IN_APP_TEXT_EDITOR -> openTextEditor(targetEntry)
             OpenStrategy.HTTP_STREAM -> {
-                val prevStream = _state.value.activeStream
+                stopActiveStream(silent = true)
                 scope.launch {
-                    if (prevStream != null) {
-                        runCatching { backend.revokeStream(prevStream.token) }
-                    }
                     runCatching { backend.registerStream(remote, targetEntry.path) }
                         .onSuccess { reg ->
+                            streamedFile = openCacheDir?.resolve(RcloneConfigHelper.cacheKeyFileName(remote, targetEntry))
                             _state.update { it.copy(activeStream = reg, statusMessage = "Streaming ${reg.fileName}") }
                             _events.tryEmit(UiEvent.OpenStreamUrl(reg, alwaysChoose))
                         }
@@ -1155,17 +1238,27 @@ class MainController(
         }
     }
 
+    /** Ends the stream, removes its notification and deletes a download of the file. */
     fun stopActiveStream(silent: Boolean = false) {
         val active = _state.value.activeStream ?: return
-        scope.launch {
-            runCatching { backend.revokeStream(active.token) }
-            _state.update {
-                it.copy(
-                    activeStream = null,
-                    statusMessage = if (silent) it.statusMessage else "Stream stopped"
-                )
-            }
+        val download = streamedFile
+        streamedFile = null
+        _state.update {
+            it.copy(
+                activeStream = null,
+                statusMessage = if (silent) it.statusMessage else "Stream stopped"
+            )
         }
+        scope.launch(NonCancellable) {
+            runCatching { backend.revokeStream(active.token) }
+            withContext(Dispatchers.IO) { download?.delete() }
+        }
+        onStreamStopped()
+    }
+
+    /** The stream was stopped somewhere else, or its player was closed. */
+    fun onStreamEnded(token: String) {
+        if (_state.value.activeStream?.token == token) stopActiveStream(silent = true)
     }
 
     // --- Remote Management ---
@@ -1372,6 +1465,14 @@ class MainController(
     }
 
     fun dispose() {
+        mediaCacheManager?.backgroundScheduler?.let { scheduler ->
+            scheduler.setPaused(CachePause.PLAYBACK, false)
+            scheduler.setPaused(CachePause.TRANSFER, false)
+        }
         scope.cancel()
+    }
+
+    private companion object {
+        const val TRANSFER_POLL_MS = 1000L
     }
 }

@@ -21,9 +21,12 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * Foreground Service keeping active cross-remote transfers, resumable upload batches,
@@ -66,7 +69,9 @@ class TransferAndStreamService : Service() {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var pollJob: Job? = null
+    @Volatile
     private var activeStreamTitle: String? = null
+    @Volatile
     private var activeStreamToken: String? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -81,40 +86,59 @@ class TransferAndStreamService : Service() {
             ACTION_START_STREAM -> {
                 activeStreamTitle = intent.getStringExtra(EXTRA_STREAM_TITLE) ?: "Media stream"
                 activeStreamToken = intent.getStringExtra(EXTRA_STREAM_TOKEN)?.takeIf { it.isNotBlank() }
-                promoteForeground("Streaming $activeStreamTitle", "Local HTTP range stream active")
+                promoteForeground("Streaming $activeStreamTitle", "Stops when you close the video or come back to the app")
                 startPollingTransfers()
             }
             ACTION_STOP_STREAM -> {
-                val tok = activeStreamToken
-                activeStreamTitle = null
-                activeStreamToken = null
-                if (!tok.isNullOrBlank()) {
-                    val app = application as MobileRcloneApp
-                    scope.launch { runCatching { app.backend.revokeStream(tok) } }
-                }
+                endStream(revoke = true)
                 startPollingTransfers()
             }
-            ACTION_SYNC_TRANSFERS, null -> {
+            ACTION_SYNC_TRANSFERS -> {
                 promoteForeground("Running rclone transfers", "Monitoring background jobs…")
                 startPollingTransfers()
             }
+            // Restarted by the system: shows something only if there still is something to do.
+            null -> startPollingTransfers()
         }
         return START_STICKY
     }
 
+    private fun endStream(revoke: Boolean) {
+        val token = activeStreamToken
+        activeStreamTitle = null
+        activeStreamToken = null
+        if (token == null) return
+        val app = application as MobileRcloneApp
+        app.onStreamEnded(token)
+        if (revoke) scope.launch { runCatching { app.backend.revokeStream(token) } }
+    }
+
+    /** Looks at once, and then every second, until nothing is left to do. */
     private fun startPollingTransfers() {
-        if (pollJob?.isActive == true) return
+        val previous = pollJob
         pollJob = scope.launch {
+            previous?.cancelAndJoin()
             val app = application as MobileRcloneApp
             runCatching { app.ensureEngineInitialized() }
             while (isActive) {
                 val jobs = runCatching { app.backend.listTransfers() }.getOrDefault(emptyList())
-                val running = jobs.filter { it.status == "running" || it.status == "pending" }
+                val running = jobs.filter { it.isUnfinished }
                 val activeBatches = app.uploadQueueManager.batches.value.filter { it.isActive }
+                // The player was closed, or the stream was stopped in the app.
+                activeStreamToken?.let { token ->
+                    val stream = runCatching { app.backend.streamStatus(token) }.getOrNull()
+                    if (stream != null && (!stream.known || stream.ended)) {
+                        withContext(Dispatchers.Main) {
+                            if (activeStreamToken == token) endStream(revoke = stream.known)
+                        }
+                    }
+                }
                 val streamName = activeStreamTitle
 
+                ensureActive()
                 if (running.isEmpty() && activeBatches.isEmpty() && streamName == null) {
                     stopForeground(STOP_FOREGROUND_REMOVE)
+                    getSystemService(NotificationManager::class.java)?.cancel(NOTIFICATION_ID)
                     stopSelf()
                     break
                 }
@@ -157,7 +181,7 @@ class TransferAndStreamService : Service() {
                     running.isNotEmpty() -> running.first().let {
                         "${it.operation.uppercase()}: ${it.srcRemote}:${it.srcPath} → ${it.dstRemote}:${it.dstPath}"
                     }
-                    else -> "Localhost range server active — returns stop automatically"
+                    else -> "Stops when you close the video or come back to the app"
                 }
 
                 updateNotification(title, detail)

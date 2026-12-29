@@ -146,7 +146,9 @@ class MainActivity : ComponentActivity() {
                 initialThemeMode = savedThemeMode,
                 onThemeModeChanged = { mode ->
                     prefs.edit().putString(KEY_THEME_MODE, mode.name).apply()
-                }
+                },
+                openCacheDir = app.openCacheDir,
+                onStreamStopped = { TransferAndStreamService.stopStream(app) }
             )
         }
         controller = sessionController
@@ -171,13 +173,14 @@ class MainActivity : ComponentActivity() {
                     requestAllFilesPermission = { openAllFilesAccessSettings() },
                     onOpenExternalStream = { url, mimeType, fileName, token, alwaysChoose ->
                         TransferAndStreamService.notifyStreamActive(this, fileName, token)
-                        launchViewIntent(
+                        val opened = launchViewIntent(
                             uri = Uri.parse(url),
                             mimeType = mimeType,
                             chooserTitle = "Stream $fileName with…",
                             grantRead = false,
                             forceChooser = alwaysChoose
                         )
+                        if (!opened) controller.stopActiveStream(silent = true)
                     },
                     onOpenProxyContent = { remote, entry, alwaysChoose ->
                         val uri = RcloneStreamContentProvider.buildUri(this, remote, entry.path, entry.name)
@@ -234,11 +237,12 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    override fun onStop() {
+    // Also reached when the list of players is closed without choosing one.
+    override fun onPause() {
         if (::controller.isInitialized && controller.state.value.activeStream != null) {
             leftActivityWhileStreaming = true
         }
-        super.onStop()
+        super.onPause()
     }
 
     override fun onResume() {
@@ -246,7 +250,6 @@ class MainActivity : ComponentActivity() {
         if (::controller.isInitialized && leftActivityWhileStreaming) {
             leftActivityWhileStreaming = false
             controller.stopActiveStream(silent = true)
-            TransferAndStreamService.stopStream(this)
         }
     }
 
@@ -295,7 +298,7 @@ class MainActivity : ComponentActivity() {
         chooserTitle: String,
         grantRead: Boolean = false,
         forceChooser: Boolean = false
-    ) {
+    ): Boolean {
         val intent = Intent(Intent.ACTION_VIEW).apply {
             setDataAndType(uri, mimeType.ifBlank { "*/*" })
             if (grantRead) {
@@ -308,11 +311,13 @@ class MainActivity : ComponentActivity() {
             } else {
                 startActivity(intent)
             }
+            return true
         } catch (_: ActivityNotFoundException) {
             controller.postError("No installed app found to open $mimeType")
         } catch (err: Exception) {
             controller.postError(err.message ?: "Unable to open file with external app")
         }
+        return false
     }
 
     private fun downloadAndOpenExternal(
@@ -321,7 +326,7 @@ class MainActivity : ComponentActivity() {
         entry: FileEntry,
         alwaysChoose: Boolean
     ) {
-        val cacheDir = File(cacheDir, "open_cache").apply { mkdirs() }
+        val cacheDir = app.openCacheDir.apply { mkdirs() }
         val destFile = File(cacheDir, RcloneConfigHelper.cacheKeyFileName(remote, entry))
 
         activityScope.launch {

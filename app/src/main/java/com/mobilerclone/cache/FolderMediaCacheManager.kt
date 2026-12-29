@@ -4,21 +4,119 @@ import com.mobilerclone.rclone.FileEntry
 import com.mobilerclone.rclone.RcloneBackend
 import com.mobilerclone.rclone.RcloneConfigHelper
 import com.mobilerclone.ui.ThumbnailCacheCore
+import java.io.File
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
-import java.io.File
-import java.util.UUID
-import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.atomic.AtomicBoolean
+
+/** The file or its folder was moved or deleted meanwhile. */
+private class SourceGoneException : Exception("the file is gone")
+
+/** The file can't be converted. Trying again would not help. */
+private class BrokenSourceException(message: String) : Exception(message)
+
+/** What [FolderMediaCacheManager.planFolder] found. */
+sealed class Planned {
+    /** Nothing to convert. */
+    data class Done(val status: FolderCacheStatus) : Planned()
+    data class Work(val plan: FolderPlan) : Planned()
+}
+
+/** The work to do in one folder. */
+class FolderPlan internal constructor(
+    val remote: String,
+    val path: String,
+    internal val diff: FolderCacheDiff,
+    internal val refreshBefore: Long?,
+    internal val firstMedia: FileEntry,
+    internal val existingFiles: Set<String>,
+    /** Records known when the plan was made. */
+    internal val known: Map<String, CachedMediaEntry>
+) {
+    val files: Int get() = diff.toProcess.size
+}
+
+data class RunOutcome(
+    val status: FolderCacheStatus,
+    /** Files that were not looked at because the work was stopped. */
+    val left: Int,
+    /** A file operation took the folder away. */
+    val moved: Boolean
+)
+
+/** Paths that are being moved, renamed or deleted. */
+class FileOperation internal constructor(private val paths: List<Pair<String, String>>) {
+    fun affects(remote: String, path: String): Boolean =
+        paths.any { (r, p) -> r == remote && CacheLocation(r, p).contains(remote, path) }
+}
+
+/** Limits how many files are converted at once. The limit can change at any time. */
+private class JobLimiter(limit: Int) {
+    private data class Jobs(val limit: Int, val active: Int)
+
+    private val jobs = MutableStateFlow(Jobs(limit, 0))
+
+    fun setLimit(limit: Int) = jobs.update { it.copy(limit = limit.coerceAtLeast(1)) }
+
+    suspend fun acquire() {
+        while (true) {
+            val free = jobs.first { it.active < it.limit }
+            if (jobs.compareAndSet(free, free.copy(active = free.active + 1))) return
+        }
+    }
+
+    fun release() = jobs.update { it.copy(active = it.active - 1) }
+}
+
+/** Work that is going on in one folder. Guarded by the manager, except for reading [revoked]. */
+private class ActiveRun(val remote: String, val path: String) {
+    /** Set for good once the folder is being moved or deleted. */
+    @Volatile
+    var revoked = false
+        private set
+    private var writes = 0
+    private var idle: CompletableDeferred<Unit>? = null
+
+    fun beginWrite(): Boolean {
+        if (!revoked) writes++
+        return !revoked
+    }
+
+    fun endWrite() {
+        writes--
+        if (writes == 0) idle?.complete(Unit)
+    }
+
+    /** Returns what to wait for while something is still being written. */
+    fun revoke(): CompletableDeferred<Unit>? {
+        revoked = true
+        if (writes > 0 && idle == null) idle = CompletableDeferred()
+        return idle
+    }
+}
+
+/** A folder while its files are being converted. */
+private class OpenFolder(val run: ActiveRun) {
+    val cacheDir = RcloneConfigHelper.mediaCacheDirPath(run.path)
+    val creating = Mutex()
+    var created = false
+}
 
 /**
  * Manages per-folder `.img` compressed media caches on any rclone remote (local, S3, WebDAV,
@@ -50,12 +148,25 @@ class FolderMediaCacheManager(
         prettyPrint = false
     }
 
-    private val workDir = File(workRootDir, "media_cache_work").apply { mkdirs() }
+    private val workDir = File(workRootDir, "media_cache_work").apply {
+        mkdirs()
+        // Left over when the app was ended in the middle of a conversion.
+        val yesterday = System.currentTimeMillis() - 24 * 60 * 60 * 1000L
+        listFiles { file -> file.lastModified() < yesterday }?.forEach { it.delete() }
+    }
     private val openCacheDir = File(workRootDir, "open_cache")
     private val folderMutexes = ConcurrentHashMap<String, Mutex>()
     private val manifestMutexes = ConcurrentHashMap<String, Mutex>()
     private val manifestsByFolder = ConcurrentHashMap<String, MediaCacheManifest>()
     private val readOnlyRemotes = ConcurrentHashMap.newKeySet<String>()
+
+    /** Files that could not be converted. They are not tried again until the user asks for it. */
+    private val broken = ConcurrentHashMap.newKeySet<String>()
+    private val jobs = JobLimiter(MediaCacheConfig.DEFAULT_PARALLEL_JOBS)
+
+    private val access = Any()
+    private val runs = mutableListOf<ActiveRun>()
+    private val operations = mutableListOf<FileOperation>()
 
     val backgroundScheduler: PriorityMediaCacheScheduler by lazy {
         PriorityMediaCacheScheduler(
@@ -123,7 +234,7 @@ class FolderMediaCacheManager(
      */
     fun peekFolderStats(remote: String, folderPath: String): FolderCacheStatus {
         val manifest = manifestsByFolder[folderKey(remote, folderPath)]
-        return buildStatusFromManifest(remote, folderPath, manifest, isSyncing = false)
+        return statusOf(remote, folderPath, manifest)
     }
 
     /**
@@ -187,57 +298,224 @@ class FolderMediaCacheManager(
     }
 
     /**
-     * Synchronizes `<folderPath>/.img` on [remote] against [folderEntries] using [config].
-     * Safe to invoke automatically whenever a folder is opened; serializes per folder and
-     * respects coroutine cancellation.
+     * Looks at a folder and its `.img` and lists what has to be converted. Reads only, except that
+     * a left-over `.img` is deleted when the folder has no pictures or videos any more.
+     *
+     * Copies are valid whatever settings made them. With [refreshBefore], copies made before that
+     * time are made again.
      */
+    suspend fun planFolder(
+        remote: String,
+        folderPath: String,
+        folderEntries: List<FileEntry>,
+        config: MediaCacheConfig,
+        retry: Boolean = false,
+        refreshBefore: Long? = null,
+        onManifestUpdated: (MediaCacheManifest) -> Unit = {}
+    ): Planned = withContext(ioDispatcher) {
+        val cfg = config.normalized()
+        val path = folderPath.trim().trim('/')
+        val nothing = FolderCacheStatus(remote = remote, folderPath = path)
+        if (!mayCache(remote, path, cfg)) return@withContext Planned.Done(nothing)
+        val key = folderKey(remote, path)
+        if (retry) {
+            readOnlyRemotes.remove(remote)
+            val prefix = folderKey(remote, path) + if (path.isEmpty()) "" else "/"
+            broken.removeIf { it.startsWith(prefix) }
+        }
+        if (remote in readOnlyRemotes) {
+            loadManifestIfPresent(remote, path, folderEntries)
+            return@withContext Planned.Done(
+                statusOf(remote, path, manifestsByFolder[key]).copy(readOnlySkipped = true)
+            )
+        }
+        val run = registerRun(remote, path) ?: return@withContext Planned.Done(nothing)
+        try {
+            folderMutexes.computeIfAbsent(key) { Mutex() }.withLock {
+                plan(run, folderEntries, cfg, refreshBefore, onManifestUpdated)
+            }
+        } finally {
+            unregisterRun(run)
+        }
+    }
+
+    private suspend fun plan(
+        run: ActiveRun,
+        folderEntries: List<FileEntry>,
+        cfg: MediaCacheConfig,
+        refreshBefore: Long?,
+        onManifestUpdated: (MediaCacheManifest) -> Unit
+    ): Planned {
+        val remote = run.remote
+        val path = run.path
+        val key = folderKey(remote, path)
+        val cacheDir = RcloneConfigHelper.mediaCacheDirPath(path)
+
+        // No media in the folder: never create `.img`, and delete one that is left over.
+        if (folderEntries.none { RcloneConfigHelper.isCacheableMediaEntry(it) }) {
+            if (folderEntries.any { RcloneConfigHelper.isHiddenMediaCacheFolder(it) }) {
+                writing(run) { ignoringErrors { backend.delete(remote, cacheDir, isDir = true) } }
+                manifestsByFolder.remove(key)
+                onManifestUpdated(MediaCacheManifest())
+            }
+            return Planned.Done(FolderCacheStatus(remote = remote, folderPath = path))
+        }
+
+        val existingFiles = ignoringErrors { backend.list(remote, cacheDir) }.orEmpty().filterNot { it.isDir }
+        val manifest = if (existingFiles.any { it.name == RcloneConfigHelper.MEDIA_CACHE_MANIFEST_NAME }) {
+            readManifest(remote, cacheDir)
+        } else {
+            MediaCacheManifest()
+        }
+        val found = computeFolderDiff(folderEntries, manifest, existingFiles, cfg, refreshBefore)
+        val diff = found.copy(toProcess = found.toProcess.filter { sourceKey(remote, it) !in broken })
+        // Files that are waiting for a new copy keep showing the old one.
+        val known = manifest.copy(entries = manifest.entries - diff.removedSourceNames.toSet() + diff.upToDate)
+        if (known.entries.isEmpty()) {
+            manifestsByFolder.remove(key)
+        } else {
+            manifestsByFolder[key] = known
+            onManifestUpdated(known)
+        }
+
+        if (!diff.hasWork) return Planned.Done(statusOf(remote, path, known))
+        return Planned.Work(
+            FolderPlan(
+                remote = remote,
+                path = path,
+                diff = diff,
+                refreshBefore = refreshBefore,
+                firstMedia = folderEntries.first { RcloneConfigHelper.isCacheableMediaEntry(it) },
+                existingFiles = existingFiles.mapTo(HashSet()) { it.name },
+                known = known.entries
+            )
+        )
+    }
+
+    /**
+     * Converts the files of a plan, several at a time. [stop] ends the work after the files that
+     * are being converted; everything finished is kept. [onFile] is called for every file done.
+     */
+    suspend fun runPlan(
+        plan: FolderPlan,
+        config: MediaCacheConfig,
+        stop: AtomicBoolean,
+        onManifestUpdated: (MediaCacheManifest) -> Unit = {},
+        onProgress: (FolderCacheStatus) -> Unit = {},
+        onFile: () -> Unit = {}
+    ): RunOutcome = withContext(ioDispatcher) {
+        val cfg = config.normalized()
+        val total = plan.diff.toProcess.size
+        val key = folderKey(plan.remote, plan.path)
+        folderMutexes.computeIfAbsent(key) { Mutex() }.withLock {
+            val run = registerRun(plan.remote, plan.path)
+                ?: return@withLock RunOutcome(FolderCacheStatus(plan.remote, plan.path), left = total, moved = true)
+            try {
+                val folder = OpenFolder(run)
+                for (orphan in plan.diff.orphanCacheFiles) {
+                    if (stop.get()) break
+                    val file = RcloneConfigHelper.joinPath(folder.cacheDir, orphan)
+                    writing(run) { ignoringErrors { backend.delete(plan.remote, file, isDir = false) } }
+                }
+
+                val removed = plan.diff.removedSourceNames
+                var unsaved = if (removed.isNotEmpty() || plan.diff.adopted > 0) 1 else 0
+                var processed = 0
+                var lastError: String? = null
+                var witness = plan.firstMedia
+                // Before anything is downloaded, to notice a read-only storage.
+                try {
+                    writing(run) { createCacheDir(folder, plan.firstMedia) }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    val message = e.message ?: "Unable to create .img cache folder"
+                    lastError = message
+                    if (isLikelyReadOnlyError(message)) readOnlyRemotes += plan.remote
+                }
+                fun status(syncing: Boolean) = statusOf(plan.remote, plan.path, manifestsByFolder[key]).copy(
+                    isSyncing = syncing, processedCount = processed, totalToProcess = total, lastError = lastError
+                )
+                onProgress(status(syncing = true))
+
+                val results = Mutex()
+                fun mustStop() = stop.get() || run.revoked || plan.remote in readOnlyRemotes
+                coroutineScope {
+                    for (entry in plan.diff.toProcess) {
+                        jobs.acquire()
+                        if (mustStop()) {
+                            jobs.release()
+                            break
+                        }
+                        launch {
+                            val record = try {
+                                Result.success(convert(folder, plan, entry, cfg))
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (e: Exception) {
+                                Result.failure(e)
+                            } finally {
+                                jobs.release()
+                            }
+                            results.withLock {
+                                record.getOrNull()?.let {
+                                    deleteReplaced(folder, plan, entry, it)
+                                    onManifestUpdated(remember(key, entry.name, it))
+                                    witness = entry
+                                    unsaved++
+                                }
+                                when (val error = record.exceptionOrNull()) {
+                                    null, is SourceGoneException -> Unit
+                                    else -> {
+                                        val message = error.message ?: "conversion failed"
+                                        lastError = "${entry.name}: $message"
+                                        if (error is BrokenSourceException) {
+                                            broken += sourceKey(plan.remote, entry)
+                                        } else if (isLikelyReadOnlyError(message)) {
+                                            readOnlyRemotes += plan.remote
+                                        }
+                                    }
+                                }
+                                processed++
+                                onFile()
+                                onProgress(status(syncing = true))
+                                if (unsaved >= SAVE_EVERY) {
+                                    saveManifest(folder, removed, witness)
+                                    unsaved = 0
+                                }
+                            }
+                        }
+                    }
+                }
+                if (unsaved > 0) saveManifest(folder, removed, witness)
+
+                if (run.revoked) manifestsByFolder.remove(key)
+                val status = status(syncing = false).copy(readOnlySkipped = plan.remote in readOnlyRemotes)
+                onProgress(status)
+                RunOutcome(status, left = total - processed, moved = run.revoked)
+            } finally {
+                unregisterRun(run)
+            }
+        }
+    }
+
+    /** Brings `.img` of one folder up to date: plans the work and does it. */
     suspend fun syncFolder(
         remote: String,
         folderPath: String,
         folderEntries: List<FileEntry>,
         config: MediaCacheConfig,
         forceRetryReadOnly: Boolean = false,
-        preemptFlag: AtomicBoolean? = null,
         onManifestUpdated: (MediaCacheManifest) -> Unit = {},
         onProgress: (FolderCacheStatus) -> Unit = {}
     ): FolderCacheStatus {
-        val normalizedConfig = config.normalized()
-        val cleanPath = folderPath.trim().trim('/')
-        if (!mayCache(remote, cleanPath, normalizedConfig)) {
-            return FolderCacheStatus(remote = remote, folderPath = cleanPath)
-        }
-
-        if (forceRetryReadOnly) {
-            readOnlyRemotes.remove(remote)
-        }
-        if (remote in readOnlyRemotes) {
-            loadManifestIfPresent(remote, cleanPath, folderEntries)
-            val status = buildStatusFromManifest(
-                remote = remote,
-                folderPath = cleanPath,
-                manifest = manifestsByFolder[folderKey(remote, cleanPath)],
-                isSyncing = false,
-                readOnlySkipped = true
-            )
-            onProgress(status)
-            return status
-        }
-
-        val key = folderKey(remote, cleanPath)
-        val mutex = folderMutexes.computeIfAbsent(key) { Mutex() }
-
-        return mutex.withLock {
-            withContext(ioDispatcher) {
-                syncFolderLocked(
-                    remote = remote,
-                    folderPath = cleanPath,
-                    folderEntries = folderEntries,
-                    config = normalizedConfig,
-                    preemptFlag = preemptFlag,
-                    onManifestUpdated = onManifestUpdated,
-                    onProgress = onProgress
-                )
-            }
+        val planned = planFolder(
+            remote, folderPath, folderEntries, config, forceRetryReadOnly, onManifestUpdated = onManifestUpdated
+        )
+        return when (planned) {
+            is Planned.Done -> planned.status.also(onProgress)
+            is Planned.Work ->
+                runPlan(planned.plan, config, AtomicBoolean(false), onManifestUpdated, onProgress).status
         }
     }
 
@@ -260,244 +538,9 @@ class FolderMediaCacheManager(
         }
     }
 
-    private suspend fun syncFolderLocked(
-        remote: String,
-        folderPath: String,
-        folderEntries: List<FileEntry>,
-        config: MediaCacheConfig,
-        preemptFlag: AtomicBoolean?,
-        onManifestUpdated: (MediaCacheManifest) -> Unit,
-        onProgress: (FolderCacheStatus) -> Unit
-    ): FolderCacheStatus {
-        val key = folderKey(remote, folderPath)
-        val cacheDirPath = RcloneConfigHelper.mediaCacheDirPath(folderPath)
-        val manifestPath = RcloneConfigHelper.joinPath(cacheDirPath, RcloneConfigHelper.MEDIA_CACHE_MANIFEST_NAME)
-        val hasCacheDir = folderEntries.any { RcloneConfigHelper.isHiddenMediaCacheFolder(it) }
-        val mediaEntries = folderEntries.filter { RcloneConfigHelper.isCacheableMediaEntry(it) }
-
-        // No images or videos in this folder.
-        if (mediaEntries.isEmpty()) {
-            if (hasCacheDir) {
-                // Clean up stale .img directory when all images/videos were removed from the folder.
-                runCatching { backend.delete(remote, cacheDirPath, isDir = true) }
-                manifestsByFolder.remove(key)
-                onManifestUpdated(MediaCacheManifest())
-            }
-            val emptyStatus = FolderCacheStatus(remote = remote, folderPath = folderPath)
-            onProgress(emptyStatus)
-            return emptyStatus
-        }
-
-        // Always probe remote `.img` directly (even if caller's folderEntries snapshot predated `.img` creation
-        // or caching was toggled off/on without refreshing) so existing cached files are never re-encoded.
-        val listResult = runCatching { backend.list(remote, cacheDirPath) }
-        val existingCacheEntries: List<FileEntry> = listResult.getOrDefault(emptyList())
-        val dirAlreadyExists = hasCacheDir || existingCacheEntries.isNotEmpty()
-        val existingCacheFiles = existingCacheEntries.filterNot { it.isDir }.map { it.name }.toSet()
-
-        val existingManifest: MediaCacheManifest = if (RcloneConfigHelper.MEDIA_CACHE_MANIFEST_NAME in existingCacheFiles) {
-            runCatching {
-                val raw = backend.readText(remote, manifestPath, maxBytes = 4L * 1024 * 1024)
-                json.decodeFromString<MediaCacheManifest>(raw)
-            }.getOrDefault(MediaCacheManifest())
-        } else {
-            MediaCacheManifest()
-        }
-
-        // Publish existing manifest right away so up-to-date thumbnails paint immediately!
-        if (existingManifest.entries.isNotEmpty()) {
-            manifestsByFolder[key] = existingManifest
-            onManifestUpdated(existingManifest)
-        }
-
-        val diff = computeFolderDiff(
-            folderEntries = folderEntries,
-            existingManifest = existingManifest,
-            existingCacheFiles = existingCacheFiles,
-            config = config
-        )
-
-        if (!diff.hasWork) {
-            val doneStatus = buildStatusFromManifest(remote, folderPath, existingManifest, isSyncing = false)
-            onProgress(doneStatus)
-            return doneStatus
-        }
-
-        // Ensure .img directory exists on remote; detect read-only remotes cleanly.
-        if (!dirAlreadyExists) {
-            val mkdirResult = runCatching { backend.mkdir(remote, cacheDirPath) }
-            if (mkdirResult.isFailure) {
-                val errMsg = mkdirResult.exceptionOrNull()?.message.orEmpty()
-                if (isLikelyReadOnlyError(errMsg)) {
-                    readOnlyRemotes.add(remote)
-                }
-                val failedStatus = buildStatusFromManifest(
-                    remote = remote,
-                    folderPath = folderPath,
-                    manifest = existingManifest,
-                    isSyncing = false,
-                    readOnlySkipped = isLikelyReadOnlyError(errMsg),
-                    lastError = errMsg.ifBlank { "Unable to create .img cache folder" }
-                )
-                onProgress(failedStatus)
-                return failedStatus
-            }
-        }
-
-        val workingEntries = LinkedHashMap(diff.upToDate)
-        var dirtyManifest = diff.removedSourceNames.isNotEmpty() || diff.orphanCacheFiles.isNotEmpty()
-        var processed = 0
-        var lastError: String? = null
-
-        onProgress(
-            buildStatusFromManifest(
-                remote = remote,
-                folderPath = folderPath,
-                manifest = MediaCacheManifest(entries = workingEntries),
-                isSyncing = true,
-                processedCount = 0,
-                totalToProcess = diff.toProcess.size
-            )
-        )
-
-        // Delete orphaned cache files from deleted/renamed/algorithm-changed sources.
-        for (orphanName in diff.orphanCacheFiles) {
-            currentCoroutineContext().ensureActive()
-            val orphanPath = RcloneConfigHelper.joinPath(cacheDirPath, orphanName)
-            runCatching { backend.delete(remote, orphanPath, isDir = false) }
-        }
-
-        val manifestMutex = manifestMutexes.computeIfAbsent(key) { Mutex() }
-
-        try {
-            for (entry in diff.toProcess) {
-                currentCoroutineContext().ensureActive()
-                if (preemptFlag?.get() == true) break
-
-                // If another path (e.g. Image Viewer sequential strip) already cached this file while
-                // this folder sync was running, reuse it instead of re-downloading/re-compressing.
-                val expectedFp = if (RcloneConfigHelper.isImageEntry(entry)) {
-                    config.imageSettingsFingerprint()
-                } else {
-                    config.videoSettingsFingerprint()
-                }
-                val concurrentRecord = manifestsByFolder[key]?.entries?.get(entry.name)
-                if (concurrentRecord != null && concurrentRecord.matchesSource(entry, expectedFp)) {
-                    workingEntries[entry.name] = concurrentRecord
-                    processed++
-                    continue
-                }
-
-                onProgress(
-                    buildStatusFromManifest(
-                        remote = remote,
-                        folderPath = folderPath,
-                        manifest = MediaCacheManifest(entries = workingEntries),
-                        isSyncing = true,
-                        processedCount = processed,
-                        totalToProcess = diff.toProcess.size,
-                        currentFileName = entry.name
-                    )
-                )
-
-                val cachedResult = runCatching {
-                    processSingleMediaEntry(
-                        remote = remote,
-                        cacheDirPath = cacheDirPath,
-                        entry = entry,
-                        config = config
-                    )
-                }
-
-                cachedResult.onSuccess { record ->
-                    if (record != null) {
-                        val snapshot = manifestMutex.withLock {
-                            workingEntries[entry.name] = record
-                            val merged = LinkedHashMap(manifestsByFolder[key]?.entries ?: emptyMap())
-                            merged.putAll(workingEntries)
-                            MediaCacheManifest(
-                                schemaVersion = MediaCacheManifest.CURRENT_SCHEMA_VERSION,
-                                updatedAtMillis = nowMillis(),
-                                entries = merged
-                            ).also { manifestsByFolder[key] = it }
-                        }
-                        dirtyManifest = true
-                        onManifestUpdated(snapshot)
-                    }
-                }.onFailure { err ->
-                    if (err is CancellationException) throw err
-                    lastError = "${entry.name}: ${err.message ?: "compression failed"}"
-                    if (isLikelyReadOnlyError(err.message.orEmpty())) {
-                        readOnlyRemotes.add(remote)
-                    }
-                }
-
-                processed++
-
-                // Save manifest incrementally every 3 files so partial work survives preemption/interruption.
-                if (dirtyManifest && processed % 3 == 0) {
-                    manifestMutex.withLock {
-                        val merged = LinkedHashMap(manifestsByFolder[key]?.entries ?: emptyMap())
-                        merged.putAll(workingEntries)
-                        persistManifest(remote, manifestPath, merged)
-                    }
-                    dirtyManifest = false
-                }
-
-                if (remote in readOnlyRemotes || preemptFlag?.get() == true) break
-            }
-        } finally {
-            // Always persist any completed entries even if preempted or cancelled mid-folder.
-            if (dirtyManifest) {
-                withContext(NonCancellable) {
-                    manifestMutex.withLock {
-                        val merged = LinkedHashMap(manifestsByFolder[key]?.entries ?: emptyMap())
-                        for (rm in diff.removedSourceNames) merged.remove(rm)
-                        merged.putAll(workingEntries)
-                        val finalManifest = MediaCacheManifest(
-                            schemaVersion = MediaCacheManifest.CURRENT_SCHEMA_VERSION,
-                            updatedAtMillis = nowMillis(),
-                            entries = merged
-                        )
-                        manifestsByFolder[key] = finalManifest
-                        runCatching {
-                            backend.writeText(remote, manifestPath, json.encodeToString(finalManifest))
-                        }
-                    }
-                }
-            }
-        }
-
-        val finalManifest = manifestMutex.withLock {
-            val merged = LinkedHashMap(manifestsByFolder[key]?.entries ?: emptyMap())
-            for (rm in diff.removedSourceNames) merged.remove(rm)
-            merged.putAll(workingEntries)
-            MediaCacheManifest(
-                schemaVersion = MediaCacheManifest.CURRENT_SCHEMA_VERSION,
-                updatedAtMillis = nowMillis(),
-                entries = merged
-            ).also { manifestsByFolder[key] = it }
-        }
-        onManifestUpdated(finalManifest)
-
-        val finalStatus = buildStatusFromManifest(
-            remote = remote,
-            folderPath = folderPath,
-            manifest = finalManifest,
-            isSyncing = false,
-            processedCount = processed,
-            totalToProcess = diff.toProcess.size,
-            readOnlySkipped = remote in readOnlyRemotes,
-            lastError = lastError
-        )
-        onProgress(finalStatus)
-        return finalStatus
-    }
-
     /**
-     * Caches a single image into `<folderPath>/.img` on demand (used by the built-in image viewer's
-     * sequential thumbnail loader when `.img` caching is turned on). Reuses existing valid `.img`
-     * entries without re-encoding and skips read-only remotes safely.
+     * Caches one picture right away, for the image viewer. Returns the copy, also when it was there
+     * already.
      */
     suspend fun cacheSingleImageIfNeeded(
         remote: String,
@@ -508,278 +551,350 @@ class FolderMediaCacheManager(
         onManifestUpdated: (MediaCacheManifest) -> Unit = {}
     ): CachedMediaEntry? = withContext(ioDispatcher) {
         val cfg = config.normalized()
-        val cleanPath = folderPath.trim().trim('/')
+        val path = folderPath.trim().trim('/')
         if (entry.isDir ||
             !RcloneConfigHelper.isImageEntry(entry) ||
             remote in readOnlyRemotes ||
-            !mayCache(remote, cleanPath, cfg)
+            !mayCache(remote, path, cfg)
         ) {
             return@withContext null
         }
 
-        val key = folderKey(remote, cleanPath)
-        val expectedFp = cfg.imageSettingsFingerprint()
-        val cacheDirPath = RcloneConfigHelper.mediaCacheDirPath(cleanPath)
-        val manifestPath = RcloneConfigHelper.joinPath(cacheDirPath, RcloneConfigHelper.MEDIA_CACHE_MANIFEST_NAME)
-        val manifestMutex = manifestMutexes.computeIfAbsent(key) { Mutex() }
-
-        // Check in-memory or remote `.img/.manifest.json` before touching files.
-        var cachedRecord = manifestsByFolder[key]?.entries?.get(entry.name)
-        if (cachedRecord == null) {
-            val remoteList = runCatching { backend.list(remote, cacheDirPath) }.getOrNull()
-            if (remoteList != null && remoteList.any { !it.isDir && it.name == RcloneConfigHelper.MEDIA_CACHE_MANIFEST_NAME }) {
-                val parsed = runCatching {
-                    val raw = backend.readText(remote, manifestPath, maxBytes = 4L * 1024 * 1024)
-                    json.decodeFromString<MediaCacheManifest>(raw)
-                }.getOrNull()
-                if (parsed != null) {
-                    manifestMutex.withLock {
-                        val merged = LinkedHashMap(parsed.entries)
-                        manifestsByFolder[key]?.entries?.let { merged.putAll(it) }
-                        manifestsByFolder[key] = parsed.copy(entries = merged)
-                    }
-                    cachedRecord = manifestsByFolder[key]?.entries?.get(entry.name)
+        val key = folderKey(remote, path)
+        val cacheDir = RcloneConfigHelper.mediaCacheDirPath(path)
+        if (getCachedEntry(remote, path, entry.name) == null) {
+            val listed = ignoringErrors { backend.list(remote, cacheDir) }.orEmpty()
+            if (listed.any { !it.isDir && it.name == RcloneConfigHelper.MEDIA_CACHE_MANIFEST_NAME }) {
+                val stored = readManifest(remote, cacheDir)
+                manifestsByFolder.compute(key) { _, ours ->
+                    stored.copy(entries = stored.entries + ours?.entries.orEmpty())
                 }
             }
         }
-        if (cachedRecord != null && cachedRecord.matchesSource(entry, expectedFp)) {
-            return@withContext cachedRecord
-        }
+        getCachedEntry(remote, path, entry.name)?.takeIf { it.describes(entry) }
+            ?.let { return@withContext it }
 
-        // Ensure `.img/` directory exists.
-        val mkdirRes = runCatching { backend.mkdir(remote, cacheDirPath) }
-        if (mkdirRes.isFailure) {
-            val msg = mkdirRes.exceptionOrNull()?.message.orEmpty()
-            if (isLikelyReadOnlyError(msg)) {
-                readOnlyRemotes.add(remote)
-            }
-            return@withContext null
-        }
-
-        val recordResult = runCatching {
-            processImageEntry(
-                remote = remote,
-                cacheDirPath = cacheDirPath,
-                entry = entry,
-                config = cfg,
-                providedSourceFile = sourceLocalFile
-            )
-        }
-        val record = recordResult.getOrElse { err ->
-            if (err is CancellationException) throw err
-            if (isLikelyReadOnlyError(err.message.orEmpty())) {
-                readOnlyRemotes.add(remote)
-            }
-            return@withContext null
-        }
-
-        val updatedManifest = manifestMutex.withLock {
-            val merged = LinkedHashMap(manifestsByFolder[key]?.entries ?: emptyMap())
-            merged[entry.name] = record
-            MediaCacheManifest(
-                schemaVersion = MediaCacheManifest.CURRENT_SCHEMA_VERSION,
-                updatedAtMillis = nowMillis(),
-                entries = merged
-            ).also { m ->
-                manifestsByFolder[key] = m
-                runCatching { backend.writeText(remote, manifestPath, json.encodeToString(m)) }
-            }
-        }
-        onManifestUpdated(updatedManifest)
-        record
-    }
-
-    private suspend fun persistManifest(
-        remote: String,
-        manifestPath: String,
-        entries: Map<String, CachedMediaEntry>
-    ) {
-        val manifest = MediaCacheManifest(
-            schemaVersion = MediaCacheManifest.CURRENT_SCHEMA_VERSION,
-            updatedAtMillis = nowMillis(),
-            entries = entries.toMap()
-        )
-        backend.writeText(remote, manifestPath, json.encodeToString(manifest))
-    }
-
-    private suspend fun processSingleMediaEntry(
-        remote: String,
-        cacheDirPath: String,
-        entry: FileEntry,
-        config: MediaCacheConfig
-    ): CachedMediaEntry? {
-        return if (RcloneConfigHelper.isImageEntry(entry)) {
-            processImageEntry(remote, cacheDirPath, entry, config)
-        } else if (RcloneConfigHelper.isVideoEntry(entry)) {
-            processVideoEntry(remote, cacheDirPath, entry, config)
-        } else {
+        val run = registerRun(remote, path) ?: return@withContext null
+        try {
+            val folder = OpenFolder(run)
+            val record = processImageEntry(folder, entry, cfg, sourceLocalFile)
+            onManifestUpdated(remember(key, entry.name, record))
+            saveManifest(folder, emptyList(), entry)
+            record
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            if (e !is BrokenSourceException && isLikelyReadOnlyError(e.message.orEmpty())) readOnlyRemotes += remote
             null
+        } finally {
+            unregisterRun(run)
+        }
+    }
+
+    /** Sets how many files are converted at the same time, over all folders. */
+    fun setParallelJobs(limit: Int) = jobs.setLimit(limit)
+
+    /**
+     * Announces that these files or folders (remote to path) are about to be moved, renamed or
+     * deleted. Work on them loses the right to write, and this returns once no write is under way
+     * any more. New work on them starts only after [endFileOperation].
+     */
+    suspend fun beginFileOperation(paths: List<Pair<String, String>>): FileOperation {
+        val operation = FileOperation(paths)
+        val writes = synchronized(access) {
+            operations += operation
+            runs.filter { operation.affects(it.remote, it.path) }.mapNotNull { it.revoke() }
+        }
+        try {
+            writes.awaitAll()
+        } catch (e: CancellationException) {
+            endFileOperation(operation)
+            throw e
+        }
+        return operation
+    }
+
+    fun endFileOperation(operation: FileOperation) {
+        // What was known about the old places is not true any more.
+        manifestsByFolder.keys.removeIf {
+            operation.affects(it.substringBefore("::"), it.substringAfter("::"))
+        }
+        synchronized(access) { operations -= operation }
+    }
+
+    /** Registers work on a folder. Null while a file operation is changing that folder. */
+    private fun registerRun(remote: String, path: String): ActiveRun? = synchronized(access) {
+        if (operations.any { it.affects(remote, path) }) null else ActiveRun(remote, path).also { runs += it }
+    }
+
+    private fun unregisterRun(run: ActiveRun) {
+        synchronized(access) { runs -= run }
+    }
+
+    /** Every write to the storage goes through here. Null when the folder is being moved or deleted. */
+    private suspend fun <T : Any> writing(run: ActiveRun, block: suspend () -> T?): T? {
+        if (!synchronized(access) { run.beginWrite() }) return null
+        try {
+            return block()
+        } finally {
+            synchronized(access) { run.endWrite() }
+        }
+    }
+
+    private suspend fun <T> ignoringErrors(block: suspend () -> T): T? = try {
+        block()
+    } catch (e: CancellationException) {
+        throw e
+    } catch (_: Exception) {
+        null
+    }
+
+    private fun sourceKey(remote: String, entry: FileEntry) =
+        "$remote::${entry.path}|${entry.size}|${entry.modTimeMillis}"
+
+    private suspend fun readManifest(remote: String, cacheDir: String): MediaCacheManifest = ignoringErrors {
+        val path = RcloneConfigHelper.joinPath(cacheDir, RcloneConfigHelper.MEDIA_CACHE_MANIFEST_NAME)
+        json.decodeFromString<MediaCacheManifest>(backend.readText(remote, path, maxBytes = 4L * 1024 * 1024))
+    } ?: MediaCacheManifest()
+
+    private fun remember(key: String, name: String, record: CachedMediaEntry): MediaCacheManifest =
+        manifestsByFolder.compute(key) { _, old ->
+            MediaCacheManifest(
+                updatedAtMillis = nowMillis(),
+                entries = old?.entries.orEmpty() + (name to record)
+            )
+        }!!
+
+    /** Writes the manifest. Records that another device or app stored in the meantime are kept. */
+    private suspend fun saveManifest(folder: OpenFolder, removed: List<String>, witness: FileEntry) {
+        val remote = folder.run.remote
+        val key = folderKey(remote, folder.run.path)
+        val stored = readManifest(remote, folder.cacheDir)
+        writing(folder.run) {
+            // Another app may have moved the folder. Writing would bring it back.
+            ignoringErrors { backend.stat(remote, witness.path) } ?: return@writing null
+            val merged = manifestsByFolder.compute(key) { _, old ->
+                val ours = old?.entries.orEmpty()
+                val theirs = stored.entries.filter { (name, record) ->
+                    name !in removed && ours[name].let { it == null || it.updatedAtMillis < record.updatedAtMillis }
+                }
+                MediaCacheManifest(updatedAtMillis = nowMillis(), entries = ours + theirs)
+            }!!
+            val path = RcloneConfigHelper.joinPath(folder.cacheDir, RcloneConfigHelper.MEDIA_CACHE_MANIFEST_NAME)
+            ignoringErrors { backend.writeText(remote, path, json.encodeToString(merged)) }
+        }
+    }
+
+    /** Puts a finished copy into `.img`. */
+    private suspend fun store(folder: OpenFolder, entry: FileEntry, copy: File, name: String) {
+        val remote = folder.run.remote
+        writing(folder.run) {
+            createCacheDir(folder, entry)
+            backend.uploadLocal(copy.absolutePath, remote, RcloneConfigHelper.joinPath(folder.cacheDir, name))
+        } ?: throw SourceGoneException()
+    }
+
+    /**
+     * Makes sure that there is a `.img`. Converting takes a while: when [entry] is gone by now, its
+     * folder may be too, and writing would bring that folder back.
+     */
+    private suspend fun createCacheDir(folder: OpenFolder, entry: FileEntry) {
+        val remote = folder.run.remote
+        ignoringErrors { backend.stat(remote, entry.path) } ?: throw SourceGoneException()
+        folder.creating.withLock {
+            if (!folder.created) backend.mkdir(remote, folder.cacheDir)
+            folder.created = true
+        }
+    }
+
+    /** Deletes older copies of a file that the new one does not overwrite, such as another format. */
+    private suspend fun deleteReplaced(
+        folder: OpenFolder,
+        plan: FolderPlan,
+        entry: FileEntry,
+        record: CachedMediaEntry
+    ) {
+        val before = plan.known[entry.name]
+        val old = possibleCopyNames(entry) + listOfNotNull(before?.cachedFileName, before?.posterFileName)
+        for (name in old.toSet() - record.cachedFileName - record.posterFileName) {
+            if (name !in plan.existingFiles) continue
+            val file = RcloneConfigHelper.joinPath(folder.cacheDir, name)
+            writing(folder.run) { ignoringErrors { backend.delete(plan.remote, file, isDir = false) } }
+        }
+    }
+
+    /** Null when the image viewer cached this file in the meantime. */
+    private suspend fun convert(
+        folder: OpenFolder,
+        plan: FolderPlan,
+        entry: FileEntry,
+        cfg: MediaCacheConfig
+    ): CachedMediaEntry? {
+        val current = getCachedEntry(plan.remote, plan.path, entry.name)
+        if (current != null && current.describes(entry) && current != plan.known[entry.name] &&
+            (plan.refreshBefore == null || current.updatedAtMillis >= plan.refreshBefore)
+        ) {
+            return null
+        }
+        return if (RcloneConfigHelper.isImageEntry(entry)) {
+            processImageEntry(folder, entry, cfg)
+        } else {
+            processVideoEntry(folder, entry, cfg)
+        }
+    }
+
+    /** Failures of the converter are about the file, not about the storage. */
+    private suspend fun <T> converting(block: suspend () -> T): T = try {
+        block()
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        throw BrokenSourceException(e.message ?: "the file can't be converted")
+    }
+
+    private suspend fun <T> withTempFile(prefix: String, extension: String, block: suspend (File) -> T): T {
+        workDir.mkdirs()
+        val file = File(workDir, "${prefix}_${UUID.randomUUID()}.$extension")
+        try {
+            return block(file)
+        } finally {
+            file.delete()
+        }
+    }
+
+    /** Gives [block] the file from this device, or a temporary download of it. */
+    private suspend fun <T> withSourceFile(remote: String, entry: FileEntry, block: suspend (File) -> T): T {
+        resolveExistingLocalOrOpenCacheFile(remote, entry)?.let { return block(it) }
+        val extension = entry.name.substringAfterLast('.', "").take(8).replace(Regex("[^A-Za-z0-9]"), "")
+        return withTempFile("src", extension.ifEmpty { "bin" }) { file ->
+            backend.downloadLocal(remote, entry.path, file.absolutePath)
+            if (!file.exists() || (entry.size > 0 && file.length() == 0L)) {
+                throw IllegalStateException("Downloaded source file is empty")
+            }
+            block(file)
         }
     }
 
     private suspend fun processImageEntry(
-        remote: String,
-        cacheDirPath: String,
+        folder: OpenFolder,
         entry: FileEntry,
         config: MediaCacheConfig,
-        providedSourceFile: File? = null
-    ): CachedMediaEntry {
-        val outFileName = config.cachedImageFileName(entry.name)
-        val tmpOut = File(workDir, "img_out_${UUID.randomUUID()}.${config.imageAlgorithm.fileExtension}")
-        var downloadedTmp: File? = null
-
-        try {
-            val sourceFile = providedSourceFile?.takeIf { it.exists() && it.isFile && it.length() > 0L }
-                ?: resolveOrDownloadSourceFile(remote, entry) { downloadedTmp = it }
-            val compressed = compressor.compressImage(
-                sourceFile = sourceFile,
-                destFile = tmpOut,
-                algorithm = config.imageAlgorithm,
-                qualityPercent = config.imageQualityPercent,
-                maxDimensionPx = config.imageMaxDimensionPx
-            )
-            val remoteDest = RcloneConfigHelper.joinPath(cacheDirPath, outFileName)
-            backend.uploadLocal(compressed.outputFile.absolutePath, remote, remoteDest)
-
-            return CachedMediaEntry(
-                sourceName = entry.name,
-                sourceSize = entry.size,
-                sourceModTimeMillis = entry.modTimeMillis,
-                mediaKind = MediaKind.IMAGE,
-                cachedFileName = outFileName,
-                cachedMimeType = compressed.mimeType,
-                cachedSize = compressed.sizeBytes,
-                settingsFingerprint = config.imageSettingsFingerprint(),
-                updatedAtMillis = nowMillis()
-            )
-        } finally {
-            tmpOut.delete()
-            downloadedTmp?.delete()
+        localSource: File? = null
+    ): CachedMediaEntry = withTempFile("img_out", config.imageAlgorithm.fileExtension) { out ->
+        val compress: suspend (File) -> CompressedOutput = { source ->
+            converting {
+                compressor.compressImage(
+                    sourceFile = source,
+                    destFile = out,
+                    algorithm = config.imageAlgorithm,
+                    qualityPercent = config.imageQualityPercent,
+                    maxDimensionPx = config.imageMaxDimensionPx
+                )
+            }
         }
+        val usable = localSource?.takeIf { it.isFile && it.length() > 0L }
+        val copy = if (usable != null) compress(usable) else withSourceFile(folder.run.remote, entry, compress)
+        val name = config.cachedImageFileName(entry.name)
+        store(folder, entry, copy.outputFile, name)
+        CachedMediaEntry(
+            sourceName = entry.name,
+            sourceSize = entry.size,
+            sourceModTimeMillis = entry.modTimeMillis,
+            mediaKind = MediaKind.IMAGE,
+            cachedFileName = name,
+            cachedMimeType = copy.mimeType,
+            cachedSize = copy.sizeBytes,
+            settingsFingerprint = config.imageSettingsFingerprint(),
+            updatedAtMillis = nowMillis()
+        )
     }
 
     private suspend fun processVideoEntry(
-        remote: String,
-        cacheDirPath: String,
+        folder: OpenFolder,
         entry: FileEntry,
         config: MediaCacheConfig
-    ): CachedMediaEntry? {
-        val shouldTranscodeFull = config.videoAlgorithm.transcodesFullVideo &&
-            entry.size <= config.maxVideoSourceBytes
+    ): CachedMediaEntry {
+        val remote = folder.run.remote
+        val record = CachedMediaEntry(
+            sourceName = entry.name,
+            sourceSize = entry.size,
+            sourceModTimeMillis = entry.modTimeMillis,
+            mediaKind = MediaKind.VIDEO,
+            settingsFingerprint = config.videoSettingsFingerprint(),
+            updatedAtMillis = nowMillis()
+        )
+        if (config.videoAlgorithm.transcodesFullVideo && entry.size <= config.maxVideoSourceBytes) {
+            return withSourceFile(remote, entry) { source ->
+                val withPoster = addPoster(folder, entry, config, record, source.absolutePath, isHttpUrl = false)
+                try {
+                    addConvertedVideo(folder, entry, config, withPoster, source)
+                } catch (e: BrokenSourceException) {
+                    // The poster alone is still useful.
+                    withPoster.takeIf { it.posterFileName.isNotEmpty() } ?: throw e
+                }
+            }
+        }
 
-        val posterFileName = config.cachedVideoPosterFileName(entry.name)
-        val posterExt = posterFileName.substringAfterLast('.', "webp")
-        val tmpPoster = File(workDir, "vid_poster_${UUID.randomUUID()}.$posterExt")
-        val tmpVideoOut = File(workDir, "vid_out_${UUID.randomUUID()}.${config.videoAlgorithm.fileExtension}")
-        var downloadedTmp: File? = null
+        // A video that is not converted is streamed for its poster, without a full download.
+        val local = resolveExistingLocalOrOpenCacheFile(remote, entry)
+        val done = if (local != null) {
+            addPoster(folder, entry, config, record, local.absolutePath, isHttpUrl = false)
+        } else {
+            val stream = backend.registerStream(remote, entry.path)
+            try {
+                addPoster(folder, entry, config, record, stream.url, isHttpUrl = true)
+            } finally {
+                withContext(NonCancellable) { ignoringErrors { backend.revokeStream(stream.token) } }
+            }
+        }
+        if (done.posterFileName.isEmpty()) throw BrokenSourceException("no picture could be read from the video")
+        return done
+    }
 
-        try {
-            var uploadedPosterName = ""
-            var uploadedPosterSize = 0L
-            var uploadedVideoName = ""
-            var uploadedVideoMime = ""
-            var uploadedVideoSize = 0L
-
-            if (shouldTranscodeFull) {
-                val sourceFile = resolveOrDownloadSourceFile(remote, entry) { downloadedTmp = it }
-
-                // 1) Extract fast compressed poster frame from local file
-                val poster = compressor.extractVideoPoster(
-                    sourceFileOrUrl = sourceFile.absolutePath,
-                    isHttpUrl = false,
-                    destFile = tmpPoster,
+    private suspend fun addPoster(
+        folder: OpenFolder,
+        entry: FileEntry,
+        config: MediaCacheConfig,
+        record: CachedMediaEntry,
+        source: String,
+        isHttpUrl: Boolean
+    ): CachedMediaEntry {
+        val name = config.cachedVideoPosterFileName(entry.name)
+        return withTempFile("vid_poster", name.substringAfterLast('.', "webp")) { out ->
+            val poster = ignoringErrors {
+                compressor.extractVideoPoster(
+                    sourceFileOrUrl = source,
+                    isHttpUrl = isHttpUrl,
+                    destFile = out,
                     imageAlgorithm = config.imageAlgorithm,
                     qualityPercent = config.imageQualityPercent,
                     maxDimensionPx = config.imageMaxDimensionPx
                 )
-                if (poster != null && poster.sizeBytes > 0L) {
-                    backend.uploadLocal(
-                        poster.outputFile.absolutePath,
-                        remote,
-                        RcloneConfigHelper.joinPath(cacheDirPath, posterFileName)
-                    )
-                    uploadedPosterName = posterFileName
-                    uploadedPosterSize = poster.sizeBytes
-                }
-
-                // 2) Hardware-transcode compressed video
-                val videoFileName = config.cachedVideoFileName(entry.name)
-                val compressedVideo = compressor.compressVideo(
-                    sourceFile = sourceFile,
-                    destFile = tmpVideoOut,
-                    algorithm = config.videoAlgorithm,
-                    qualityPercent = config.videoQualityPercent,
-                    maxWidthPx = config.videoMaxWidthPx
-                )
-                backend.uploadLocal(
-                    compressedVideo.outputFile.absolutePath,
-                    remote,
-                    RcloneConfigHelper.joinPath(cacheDirPath, videoFileName)
-                )
-                uploadedVideoName = videoFileName
-                uploadedVideoMime = compressedVideo.mimeType
-                uploadedVideoSize = compressedVideo.sizeBytes
-            } else {
-                // Fast Thumbnail-Only mode (or oversized movie > maxVideoSourceSizeMb):
-                // extract poster via direct local file OR localhost HTTP Byte-Range stream without downloading full video!
-                val localFast = resolveExistingLocalOrOpenCacheFile(remote, entry)
-                val poster = if (localFast != null) {
-                    compressor.extractVideoPoster(
-                        sourceFileOrUrl = localFast.absolutePath,
-                        isHttpUrl = false,
-                        destFile = tmpPoster,
-                        imageAlgorithm = config.imageAlgorithm,
-                        qualityPercent = config.imageQualityPercent,
-                        maxDimensionPx = config.imageMaxDimensionPx
-                    )
-                } else {
-                    val reg = backend.registerStream(remote, entry.path)
-                    try {
-                        compressor.extractVideoPoster(
-                            sourceFileOrUrl = reg.url,
-                            isHttpUrl = true,
-                            destFile = tmpPoster,
-                            imageAlgorithm = config.imageAlgorithm,
-                            qualityPercent = config.imageQualityPercent,
-                            maxDimensionPx = config.imageMaxDimensionPx
-                        )
-                    } finally {
-                        runCatching { backend.revokeStream(reg.token) }
-                    }
-                }
-                if (poster != null && poster.sizeBytes > 0L) {
-                    backend.uploadLocal(
-                        poster.outputFile.absolutePath,
-                        remote,
-                        RcloneConfigHelper.joinPath(cacheDirPath, posterFileName)
-                    )
-                    uploadedPosterName = posterFileName
-                    uploadedPosterSize = poster.sizeBytes
-                }
-            }
-
-            if (uploadedPosterName.isEmpty() && uploadedVideoName.isEmpty()) {
-                return null
-            }
-
-            return CachedMediaEntry(
-                sourceName = entry.name,
-                sourceSize = entry.size,
-                sourceModTimeMillis = entry.modTimeMillis,
-                mediaKind = MediaKind.VIDEO,
-                cachedFileName = uploadedVideoName,
-                cachedMimeType = uploadedVideoMime,
-                cachedSize = uploadedVideoSize,
-                posterFileName = uploadedPosterName,
-                posterSize = uploadedPosterSize,
-                settingsFingerprint = config.videoSettingsFingerprint(),
-                updatedAtMillis = nowMillis()
-            )
-        } finally {
-            tmpPoster.delete()
-            tmpVideoOut.delete()
-            downloadedTmp?.delete()
+            }?.takeIf { it.sizeBytes > 0L } ?: return@withTempFile record
+            store(folder, entry, poster.outputFile, name)
+            record.copy(posterFileName = name, posterSize = poster.sizeBytes)
         }
+    }
+
+    private suspend fun addConvertedVideo(
+        folder: OpenFolder,
+        entry: FileEntry,
+        config: MediaCacheConfig,
+        record: CachedMediaEntry,
+        source: File
+    ): CachedMediaEntry = withTempFile("vid_out", config.videoAlgorithm.fileExtension) { out ->
+        val video = converting {
+            compressor.compressVideo(
+                sourceFile = source,
+                destFile = out,
+                algorithm = config.videoAlgorithm,
+                qualityPercent = config.videoQualityPercent,
+                maxWidthPx = config.videoMaxWidthPx
+            )
+        }
+        val name = config.cachedVideoFileName(entry.name)
+        store(folder, entry, video.outputFile, name)
+        record.copy(cachedFileName = name, cachedMimeType = video.mimeType, cachedSize = video.sizeBytes)
     }
 
     private fun resolveExistingLocalOrOpenCacheFile(remote: String, entry: FileEntry): File? {
@@ -796,140 +911,126 @@ class FolderMediaCacheManager(
         return null
     }
 
-    private suspend fun resolveOrDownloadSourceFile(
-        remote: String,
-        entry: FileEntry,
-        onTempCreated: (File) -> Unit
-    ): File {
-        resolveExistingLocalOrOpenCacheFile(remote, entry)?.let { return it }
-        workDir.mkdirs()
-        val ext = entry.name.substringAfterLast('.', "").take(8).replace(Regex("[^A-Za-z0-9]"), "")
-        val suffix = if (ext.isNotEmpty()) ".$ext" else ".bin"
-        val tmp = File(workDir, "src_${UUID.randomUUID()}$suffix")
-        onTempCreated(tmp)
-        backend.downloadLocal(remote, entry.path, tmp.absolutePath)
-        if (!tmp.exists() || (entry.size > 0 && tmp.length() == 0L)) {
-            throw IllegalStateException("Downloaded source file is empty")
-        }
-        return tmp
-    }
-
-    private fun buildStatusFromManifest(
-        remote: String,
-        folderPath: String,
-        manifest: MediaCacheManifest?,
-        isSyncing: Boolean,
-        processedCount: Int = 0,
-        totalToProcess: Int = 0,
-        currentFileName: String = "",
-        readOnlySkipped: Boolean = false,
-        lastError: String? = null
-    ): FolderCacheStatus {
+    private fun statusOf(remote: String, folderPath: String, manifest: MediaCacheManifest?): FolderCacheStatus {
         val entries = manifest?.entries?.values.orEmpty()
         return FolderCacheStatus(
             remote = remote,
             folderPath = folderPath,
-            isSyncing = isSyncing,
-            processedCount = processedCount,
-            totalToProcess = totalToProcess,
             cachedItemCount = entries.size,
             totalOriginalBytes = entries.sumOf { it.sourceSize },
-            totalCachedBytes = entries.sumOf { it.cachedSize + it.posterSize },
-            currentFileName = currentFileName,
-            readOnlySkipped = readOnlySkipped,
-            lastError = lastError
+            totalCachedBytes = entries.sumOf { it.cachedSize + it.posterSize }
         )
     }
 
     companion object {
+        /** The manifest is saved after this many new copies, and at the end. */
+        private const val SAVE_EVERY = 8
+
         /**
-         * Pure diff engine computing exactly which media files need compression/re-compression
-         * and which cached files inside `.img/` are orphaned and should be garbage-collected.
+         * Compares a folder with its manifest and the files in `.img`.
+         *
+         * A copy counts as long as it was made from the file as it is now, with any settings. Copies
+         * that no record mentions, for example because another device wrote its manifest at the same
+         * time, are adopted when they are newer than their file.
          */
         fun computeFolderDiff(
             folderEntries: List<FileEntry>,
             existingManifest: MediaCacheManifest,
-            existingCacheFiles: Set<String>,
-            config: MediaCacheConfig
+            existingCacheFiles: List<FileEntry>,
+            config: MediaCacheConfig,
+            refreshBefore: Long? = null
         ): FolderCacheDiff {
-            val normalized = config.normalized()
+            val files = existingCacheFiles.associateBy { it.name }
             val mediaEntries = folderEntries
                 .filter { RcloneConfigHelper.isCacheableMediaEntry(it) }
                 .sortedWith(
                     compareBy<FileEntry> { !RcloneConfigHelper.isImageEntry(it) }
                         .thenBy(String.CASE_INSENSITIVE_ORDER) { it.name }
                 )
-            val mediaByName = mediaEntries.associateBy { it.name }
-
             val toProcess = mutableListOf<FileEntry>()
             val upToDate = linkedMapOf<String, CachedMediaEntry>()
-            val expectedReferencedFiles = mutableSetOf<String>()
-
+            var adopted = 0
             for (entry in mediaEntries) {
-                val isImage = RcloneConfigHelper.isImageEntry(entry)
-                val expectedFp = if (isImage) {
-                    normalized.imageSettingsFingerprint()
-                } else {
-                    normalized.videoSettingsFingerprint()
-                }
-                val record = existingManifest.entries[entry.name]
-                val isRecordValid = record != null && record.matchesSource(entry, expectedFp) &&
-                    hasRequiredCacheArtifacts(entry, record, existingCacheFiles, normalized)
-
-                if (isRecordValid && record != null) {
-                    upToDate[entry.name] = record
-                    if (record.cachedFileName.isNotBlank()) expectedReferencedFiles += record.cachedFileName
-                    if (record.posterFileName.isNotBlank()) expectedReferencedFiles += record.posterFileName
-                } else {
-                    toProcess += entry
-                    if (isImage) {
-                        expectedReferencedFiles += normalized.cachedImageFileName(entry.name)
-                    } else {
-                        expectedReferencedFiles += normalized.cachedVideoPosterFileName(entry.name)
-                        if (normalized.videoAlgorithm.transcodesFullVideo && entry.size <= normalized.maxVideoSourceBytes) {
-                            expectedReferencedFiles += normalized.cachedVideoFileName(entry.name)
-                        }
+                val recorded = existingManifest.entries[entry.name]
+                val record = if (recorded != null) {
+                    recorded.takeIf {
+                        it.describes(entry) && copiesExist(it, files) &&
+                            (refreshBefore == null || it.updatedAtMillis >= refreshBefore)
                     }
+                } else if (refreshBefore == null) {
+                    adoptCopies(entry, files, config)?.also { adopted++ }
+                } else {
+                    null
                 }
+                if (record != null) upToDate[entry.name] = record else toProcess += entry
             }
 
-            val removedSources = existingManifest.entries.keys.filter { it !in mediaByName }
-            val orphanFiles = existingCacheFiles.filter { name ->
-                name != RcloneConfigHelper.MEDIA_CACHE_MANIFEST_NAME && name !in expectedReferencedFiles
-            }.sorted()
-
+            val names = mediaEntries.mapTo(HashSet()) { it.name }
+            // Copies of files that are still there are never deleted here.
+            val prefixes = names.mapTo(HashSet()) { MediaCacheConfig.sanitizeCachePrefix(it) }
+            fun hasSource(file: String) = file.indices.any { file[it] == '.' && file.substring(0, it) in prefixes }
             return FolderCacheDiff(
                 toProcess = toProcess,
                 upToDate = upToDate,
-                orphanCacheFiles = orphanFiles,
-                removedSourceNames = removedSources
+                adopted = adopted,
+                orphanCacheFiles = files.keys
+                    .filter { it != RcloneConfigHelper.MEDIA_CACHE_MANIFEST_NAME && !hasSource(it) }
+                    .sorted(),
+                removedSourceNames = existingManifest.entries.keys.filter { it !in names }
             )
         }
 
-        private fun hasRequiredCacheArtifacts(
-            entry: FileEntry,
-            record: CachedMediaEntry,
-            existingCacheFiles: Set<String>,
-            config: MediaCacheConfig
-        ): Boolean {
-            return if (record.mediaKind == MediaKind.IMAGE) {
-                record.cachedFileName.isNotBlank() && record.cachedFileName in existingCacheFiles
+        /** The copies a record names are really there. */
+        private fun copiesExist(record: CachedMediaEntry, files: Map<String, FileEntry>): Boolean {
+            val names = listOf(record.cachedFileName, record.posterFileName).filter { it.isNotBlank() }
+            return names.isNotEmpty() && names.all { it in files }
+        }
+
+        /** Every name that a copy of this file can have, whatever the settings. */
+        private fun possibleCopyNames(entry: FileEntry): List<String> {
+            val prefix = MediaCacheConfig.sanitizeCachePrefix(entry.name)
+            val endings = if (RcloneConfigHelper.isImageEntry(entry)) {
+                listOf("webp", "jpg", "png")
             } else {
-                val expectsFullVideo = config.videoAlgorithm.transcodesFullVideo &&
-                    entry.size <= config.maxVideoSourceBytes
-                val videoOk = if (expectsFullVideo) {
-                    record.cachedFileName.isNotBlank() && record.cachedFileName in existingCacheFiles
-                } else {
-                    true
-                }
-                val posterOk = if (record.posterFileName.isNotBlank()) {
-                    record.posterFileName in existingCacheFiles
-                } else {
-                    // For thumbnail-only videos, a poster must exist.
-                    expectsFullVideo
-                }
-                videoOk && posterOk
+                listOf("mp4", "poster.webp", "poster.jpg")
             }
+            return endings.map { "$prefix.$it" }
+        }
+
+        /** Makes a record for copies that no manifest mentions. */
+        private fun adoptCopies(
+            entry: FileEntry,
+            files: Map<String, FileEntry>,
+            config: MediaCacheConfig
+        ): CachedMediaEntry? {
+            val (posters, copies) = possibleCopyNames(entry)
+                .mapNotNull { files[it] }
+                .filter { it.size > 0 && it.modTimeMillis >= entry.modTimeMillis }
+                .partition { !RcloneConfigHelper.isImageEntry(entry) && !it.name.endsWith(".mp4") }
+            val copy = copies.maxByOrNull { it.modTimeMillis }
+            val poster = posters.maxByOrNull { it.modTimeMillis }
+            val isImage = RcloneConfigHelper.isImageEntry(entry)
+            if ((if (isImage) copy else poster) == null) return null
+            return CachedMediaEntry(
+                sourceName = entry.name,
+                sourceSize = entry.size,
+                sourceModTimeMillis = entry.modTimeMillis,
+                mediaKind = if (isImage) MediaKind.IMAGE else MediaKind.VIDEO,
+                cachedFileName = copy?.name.orEmpty(),
+                cachedMimeType = when (copy?.name?.substringAfterLast('.')) {
+                    null -> ""
+                    "webp" -> "image/webp"
+                    "jpg" -> "image/jpeg"
+                    "png" -> "image/png"
+                    else -> "video/mp4"
+                },
+                cachedSize = copy?.size ?: 0L,
+                posterFileName = poster?.name.orEmpty(),
+                posterSize = poster?.size ?: 0L,
+                settingsFingerprint =
+                    if (isImage) config.imageSettingsFingerprint() else config.videoSettingsFingerprint(),
+                updatedAtMillis = listOfNotNull(copy, poster).maxOf { it.modTimeMillis }
+            )
         }
 
         internal fun isLikelyReadOnlyError(message: String): Boolean {

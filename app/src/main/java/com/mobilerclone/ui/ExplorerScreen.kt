@@ -228,6 +228,10 @@ fun ExplorerScreen(
                 showMediaCache = false
                 controller.syncCurrentFolderCacheNow()
             },
+            onRefreshAll = {
+                showMediaCache = false
+                controller.refreshFolderCache(state.currentPath)
+            },
             onClearCurrentFolder = { controller.clearCurrentFolderCache() }
         )
     }

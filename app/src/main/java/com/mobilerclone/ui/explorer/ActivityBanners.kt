@@ -36,6 +36,7 @@ import com.mobilerclone.ui.MainUiState
 import com.mobilerclone.ui.ProgressDetailTarget
 import com.mobilerclone.ui.components.AppCard
 import com.mobilerclone.ui.components.AppIconButton
+import com.mobilerclone.ui.components.AppProgressBar
 import com.mobilerclone.ui.components.Banner
 import com.mobilerclone.ui.components.EqualGrid
 import com.mobilerclone.ui.components.GhostButton
@@ -52,7 +53,8 @@ private class Activity(
     val tone: Tone = Tone.NEUTRAL,
     val onClick: (() -> Unit)? = null,
     val button: Pair<String, () -> Unit>? = null,
-    val iconButton: Triple<ImageVector, String, () -> Unit>? = null
+    val iconButton: Triple<ImageVector, String, () -> Unit>? = null,
+    val progress: Float? = null
 )
 
 /** What is going on right now, one line each: transfer, stream, media cache. Side by side on wide windows. */
@@ -112,39 +114,30 @@ private fun transferActivity(batch: UploadBatch, controller: MainController): Ac
 private fun cacheActivity(state: MainUiState, controller: MainController, onOpenMediaCache: () -> Unit): Activity? {
     if (!state.mediaCacheConfig.enabled) return null
     val open = { controller.openProgressDetail(ProgressDetailTarget.MediaCache) }
-    val status = state.folderCacheStatus
-    if (status != null && (status.isSyncing || status.cachedItemCount > 0 || status.readOnlySkipped)) {
+    val background = state.backgroundCacheStatus
+    if (background.isVisible) {
+        val paused = background.paused
         return Activity(
-            Icons.Outlined.PhotoLibrary,
-            folderCacheText(status),
-            tone = if (status.readOnlySkipped && !status.isSyncing) Tone.WARN else Tone.NEUTRAL,
+            if (paused == null) Icons.Outlined.PhotoLibrary else Icons.Outlined.PauseCircle,
+            if (paused == null) "Previews: ${background.summary}" else "Previews: ${background.summary}. ${paused.label}",
             onClick = open,
-            button = if (status.isSyncing) null else "Options" to onOpenMediaCache,
-            iconButton = if (status.isSyncing) {
-                Triple(Icons.Filled.Stop, "Stop caching") { controller.cancelCurrentFolderCacheSync() }
-            } else {
-                null
-            }
+            iconButton = Triple(Icons.Filled.Stop, "Stop caching") { controller.cancelCurrentFolderCacheSync() },
+            progress = background.fraction
         )
     }
-    val background = state.backgroundCacheStatus
-    if (!background.isRunning) return null
-    val folder = background.activePath.substringAfterLast('/').ifBlank { background.activeRemote }
-    val waiting = if (background.queuedFolders > 0) ", ${background.queuedFolders} waiting" else ""
-    val file = if (background.activeFileName.isBlank()) "" else " – ${background.activeFileName}"
+    // Nothing is being done, so the line tells what the open folder has.
+    val status = state.folderCacheStatus?.takeIf { !it.isSyncing && (it.cachedItemCount > 0 || it.readOnlySkipped) }
+        ?: return null
     return Activity(
         Icons.Outlined.PhotoLibrary,
-        "Caching folder $folder$waiting$file",
+        folderCacheText(status),
+        tone = if (status.readOnlySkipped) Tone.WARN else Tone.NEUTRAL,
         onClick = open,
-        iconButton = Triple(Icons.Filled.Stop, "Stop background caching") { controller.cancelCurrentFolderCacheSync() }
+        button = "Options" to onOpenMediaCache
     )
 }
 
 private fun folderCacheText(status: FolderCacheStatus): String = when {
-    status.isSyncing -> {
-        val file = if (status.currentFileName.isBlank()) "" else " – ${status.currentFileName}"
-        "Caching ${status.processedCount} of ${counted(status.totalToProcess, "file")}$file"
-    }
     status.readOnlySkipped -> "Not cached, this storage is read-only"
     else -> "${counted(status.cachedItemCount, "file")} cached (${RcloneConfigHelper.formatBytes(status.totalCachedBytes)}), " +
         "saves about ${RcloneConfigHelper.formatBytes(status.savedBytes)} per view"
@@ -167,6 +160,7 @@ private fun ActivityBanner(activity: Activity, modifier: Modifier) {
             activity.iconButton?.let { (icon, label, action) -> AppIconButton(icon, label, action) }
             if (activity.iconButton == null && activity.button == null) Spacer(Modifier.width(12.dp))
         }
+        activity.progress?.let { AppProgressBar(it, Modifier.padding(end = 12.dp, bottom = 8.dp)) }
     }
 }
 

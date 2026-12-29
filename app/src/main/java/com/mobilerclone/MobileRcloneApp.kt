@@ -2,6 +2,7 @@ package com.mobilerclone
 
 import android.app.Application
 import android.os.Environment
+import android.webkit.MimeTypeMap
 import com.mobilerclone.cache.AndroidMediaCompressor
 import com.mobilerclone.cache.FolderMediaCacheManager
 import com.mobilerclone.rclone.NativeRcloneBackend
@@ -12,13 +13,17 @@ import com.mobilerclone.service.TransferAndStreamService
 import com.mobilerclone.ui.ImageThumbnailCache
 import com.mobilerclone.upload.AndroidUploadSourceBridge
 import com.mobilerclone.upload.UploadQueueManager
+import java.io.File
+import kotlin.concurrent.thread
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import java.io.File
 
 class MobileRcloneApp : Application() {
     val backend: RcloneBackend by lazy { NativeRcloneBackend() }
+
+    /** Files that were downloaded to open them. */
+    val openCacheDir: File get() = File(cacheDir, "open_cache")
     val thumbnailCache: ImageThumbnailCache by lazy {
         ImageThumbnailCache(
             backend = backend,
@@ -90,6 +95,11 @@ class MobileRcloneApp : Application() {
         }
     }
 
+    /** Tells the open screen that a stream is over. */
+    fun onStreamEnded(token: String) {
+        sessionController?.onStreamEnded(token)
+    }
+
     fun consumeTaskRemoved(): Boolean {
         synchronized(sessionLock) {
             val removed = taskWasRemoved
@@ -108,6 +118,15 @@ class MobileRcloneApp : Application() {
     override fun onCreate() {
         super.onCreate()
         instance = this
+        thread(name = "open-cache-cleanup") { deleteOpenedMedia() }
+    }
+
+    /** Videos and sound files that were loaded for another app are large. Nothing uses them after a restart. */
+    private fun deleteOpenedMedia() {
+        for (file in openCacheDir.listFiles().orEmpty()) {
+            val type = MimeTypeMap.getSingleton().getMimeTypeFromExtension(file.extension.lowercase()).orEmpty()
+            if (type.startsWith("video/") || type.startsWith("audio/")) file.delete()
+        }
     }
 
     override fun onLowMemory() {

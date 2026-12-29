@@ -18,6 +18,7 @@ import androidx.compose.material.icons.outlined.FileDownload
 import androidx.compose.material.icons.outlined.FileOpen
 import androidx.compose.material.icons.outlined.HighQuality
 import androidx.compose.material.icons.outlined.Podcasts
+import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
@@ -182,6 +183,13 @@ internal fun ColumnScope.FileMenuItems(
         { close(); actions.onDownload(entry) },
         icon = Icons.Outlined.FileDownload
     )
+    if (entry.isDir && controller.state.value.cachesFolder(entry.path)) {
+        AppMenuItem(
+            "Refresh cached copies",
+            { close(); controller.refreshFolderCache(entry.path) },
+            icon = Icons.Outlined.Refresh
+        )
+    }
     AppMenuItem(
         "Copy",
         { close(); controller.copySelectionToClipboard(ClipboardMode.COPY, entry) },

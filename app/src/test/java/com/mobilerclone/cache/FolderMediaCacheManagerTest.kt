@@ -8,18 +8,21 @@ import com.mobilerclone.rclone.RemoteInfo
 import com.mobilerclone.rclone.StreamRegistration
 import com.mobilerclone.ui.FakeRcloneBackend
 import com.mobilerclone.ui.ThumbnailCacheCore
+import java.io.File
+import java.nio.file.Files
+import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import java.io.File
-import java.nio.file.Files
-import java.util.concurrent.atomic.AtomicInteger
 
 class FolderMediaCacheManagerTest {
 
@@ -43,10 +46,13 @@ class FolderMediaCacheManagerTest {
             delegate.files.getOrPut(remote) { linkedMapOf() }[path.trim('/')] = null
         }
 
-        override suspend fun list(remote: String, path: String): List<FileEntry> {
+        /** Conversions run at the same time, the maps of the fake are not made for that. */
+        private val gate = Mutex()
+
+        override suspend fun list(remote: String, path: String): List<FileEntry> = gate.withLock {
             val map = delegate.files[remote] ?: throw RcloneException("remote $remote not found")
             val clean = path.trim('/')
-            return map.entries.mapNotNull { (p, data) ->
+            map.entries.mapNotNull { (p, data) ->
                 val parent = RcloneConfigHelper.parentPath(p)
                 if (parent != clean) return@mapNotNull null
                 val name = p.substringAfterLast('/')
@@ -72,12 +78,35 @@ class FolderMediaCacheManagerTest {
 
         override suspend fun mkdir(remote: String, path: String) {
             if (remote == readOnlyRemote) throw RcloneException("403 Permission denied: read-only remote")
-            delegate.mkdir(remote, path)
+            gate.withLock { delegate.mkdir(remote, path) }
+        }
+
+        override suspend fun stat(remote: String, path: String) = gate.withLock { delegate.stat(remote, path) }
+
+        override suspend fun readText(remote: String, path: String, maxBytes: Long) =
+            gate.withLock { delegate.readText(remote, path, maxBytes) }
+
+        override suspend fun writeText(remote: String, path: String, content: String) =
+            gate.withLock { delegate.writeText(remote, path, content) }
+
+        override suspend fun delete(remote: String, path: String, isDir: Boolean) =
+            gate.withLock { delegate.delete(remote, path, isDir) }
+
+        fun paths(remote: String): List<String> = runBlocking {
+            gate.withLock { delegate.files[remote].orEmpty().keys.sorted() }
+        }
+
+        suspend fun moveFolder(remote: String, from: String, to: String) = gate.withLock {
+            val map = delegate.files.getValue(remote)
+            for ((path, data) in map.filterKeys { it == from || it.startsWith("$from/") }) {
+                map.remove(path)
+                map[to + path.removePrefix(from)] = data
+            }
         }
 
         override suspend fun downloadLocal(remote: String, path: String, destLocalPath: String): Long {
             downloadCalls += "$remote:$path"
-            val data = delegate.files[remote]?.get(path.trim('/'))
+            val data = gate.withLock { delegate.files[remote]?.get(path.trim('/')) }
                 ?: throw RcloneException("not found $remote:$path")
             val out = File(destLocalPath)
             out.parentFile?.mkdirs()
@@ -89,7 +118,7 @@ class FolderMediaCacheManagerTest {
             if (remote == readOnlyRemote) throw RcloneException("403 Permission denied: read-only remote")
             uploadCalls += "$remote:$path"
             val bytes = File(localPath).readBytes()
-            putFile(remote, path, bytes)
+            gate.withLock { putFile(remote, path, bytes) }
         }
 
         override suspend fun registerStream(remote: String, path: String): StreamRegistration {
@@ -224,18 +253,14 @@ class FolderMediaCacheManagerTest {
             assertFalse("Deleted photo.png orphan should be removed", "photo.png.webp" in imgFiles3)
             assertTrue("new.jpg.webp" in imgFiles3)
 
-            // 4. Settings drift: switch image algorithm to JPEG at 40% -> re-compresses images & deletes old .webp orphans
+            // 4. Other settings keep the copies that are there
             val jpegCfg = cfg.copy(
                 imageAlgorithm = ImageCompressionAlgorithm.JPEG,
                 imageQualityPercent = 40
             )
             manager.syncFolder("gdrive_crypt", "Vacation", backend.list("gdrive_crypt", "Vacation"), jpegCfg)
-            assertEquals(6, compressor.imageCompressCount.get())
-            val imgFiles4 = backend.list("gdrive_crypt", "Vacation/.img").map { it.name }.toSet()
-            assertTrue("photo.jpg.jpg" in imgFiles4)
-            assertTrue("new.jpg.jpg" in imgFiles4)
-            assertFalse("Old photo.jpg.webp orphan should be cleaned up", "photo.jpg.webp" in imgFiles4)
-            assertFalse("Old new.jpg.webp orphan should be cleaned up", "new.jpg.webp" in imgFiles4)
+            assertEquals(4, compressor.imageCompressCount.get())
+            assertEquals(imgFiles3, backend.list("gdrive_crypt", "Vacation/.img").map { it.name }.toSet())
 
             // 5. Removing all remaining images & videos automatically cleans up the empty .img folder
             backend.delete("gdrive_crypt", "Vacation/photo.jpg", false)
@@ -447,7 +472,7 @@ class FolderMediaCacheManagerTest {
                 val deadline = System.currentTimeMillis() + 5000L
                 while (manager.getCachedEntry("cloud", folder, file) == null) {
                     assertTrue("$folder/$file was not cached", System.currentTimeMillis() < deadline)
-                    kotlinx.coroutines.delay(20)
+                    delay(20)
                 }
             }
             val root = backend.list("cloud", "")
@@ -500,9 +525,9 @@ class FolderMediaCacheManagerTest {
                     if (sourceFile.length() == 4000L) {
                         if (sawFirstSlow.compareAndSet(false, true)) {
                             firstStarted.complete(Unit)
-                            kotlinx.coroutines.delay(60)
+                            delay(60)
                         } else {
-                            kotlinx.coroutines.delay(15)
+                            delay(15)
                         }
                     }
                     destFile.parentFile?.mkdirs()
@@ -549,7 +574,7 @@ class FolderMediaCacheManagerTest {
 
             val manager = FolderMediaCacheManager(backend, slowCompressor, workRoot, ioDispatcher = Dispatchers.IO)
             val completionOrder = java.util.Collections.synchronizedList(mutableListOf<String>())
-            val cfg = MediaCacheConfig(enabled = true, backgroundCrawlEnabled = true)
+            val cfg = MediaCacheConfig(enabled = true, backgroundCrawlEnabled = true, parallelJobs = 1)
             manager.backgroundScheduler.updateConfig(cfg)
 
             val collectJob = launch(Dispatchers.Default) {
@@ -573,7 +598,7 @@ class FolderMediaCacheManagerTest {
 
                 val startMs = System.currentTimeMillis()
                 while (completionOrder.size < 3 && System.currentTimeMillis() - startMs < 5_000L) {
-                    kotlinx.coroutines.delay(25)
+                    delay(25)
                 }
 
                 assertEquals(
@@ -661,5 +686,214 @@ class FolderMediaCacheManagerTest {
         } finally {
             workRoot.deleteRecursively()
         }
+    }
+
+    /** Takes a while for every picture and counts how many run at once. */
+    private class SlowEngine(private val millis: Long) : MediaCompressionEngine {
+        val running = AtomicInteger(0)
+        val most = AtomicInteger(0)
+        val calls = AtomicInteger(0)
+
+        override suspend fun compressImage(
+            sourceFile: File,
+            destFile: File,
+            algorithm: ImageCompressionAlgorithm,
+            qualityPercent: Int,
+            maxDimensionPx: Int
+        ): CompressedOutput {
+            calls.incrementAndGet()
+            val now = running.incrementAndGet()
+            most.updateAndGet { maxOf(it, now) }
+            delay(millis)
+            running.decrementAndGet()
+            destFile.writeText("copy")
+            return CompressedOutput(destFile, 4, algorithm.mimeType)
+        }
+
+        override suspend fun compressVideo(
+            sourceFile: File,
+            destFile: File,
+            algorithm: VideoCompressionAlgorithm,
+            qualityPercent: Int,
+            maxWidthPx: Int
+        ): CompressedOutput = throw IllegalStateException("no videos here")
+
+        override suspend fun extractVideoPoster(
+            sourceFileOrUrl: String,
+            isHttpUrl: Boolean,
+            destFile: File,
+            imageAlgorithm: ImageCompressionAlgorithm,
+            qualityPercent: Int,
+            maxDimensionPx: Int
+        ): CompressedOutput? = null
+    }
+
+    /** A scheduler over a fake remote with [files], pictures all of them. */
+    private class CacheRig(files: List<String>, millis: Long, config: MediaCacheConfig) {
+        val backend = MockMediaBackend()
+        val engine = SlowEngine(millis)
+        private val workRoot = Files.createTempDirectory("cache_rig").toFile()
+        val manager = FolderMediaCacheManager(backend, engine, workRoot, ioDispatcher = Dispatchers.IO)
+        val scheduler = manager.backgroundScheduler
+
+        init {
+            for (file in files) {
+                val folders = file.split('/').dropLast(1).runningReduce { path, name -> "$path/$name" }
+                for (folder in folders) backend.putDir("cloud", folder)
+                backend.putFile("cloud", file, ByteArray(4000), modTimeMillis = 5_000L)
+            }
+            scheduler.updateConfig(config)
+        }
+
+        val paths get() = backend.paths("cloud")
+
+        suspend fun open(folder: String) = scheduler.openFolder("cloud", folder, backend.list("cloud", folder))
+
+        suspend fun waitFor(what: String, done: () -> Boolean) {
+            val deadline = System.currentTimeMillis() + 5000L
+            while (!done()) {
+                assertTrue("Waited too long: $what, ${scheduler.backgroundStatus.value}", System.currentTimeMillis() < deadline)
+                delay(10)
+            }
+        }
+
+        suspend fun waitUntilIdle() = waitFor("idle") {
+            scheduler.backgroundStatus.value.let { !it.isRunning && it.totalFiles > 0 }
+        }
+
+        fun close() {
+            scheduler.shutdown()
+            workRoot.deleteRecursively()
+        }
+    }
+
+    private fun withRig(
+        files: List<String>,
+        millis: Long,
+        config: MediaCacheConfig = MediaCacheConfig(enabled = true),
+        test: suspend CacheRig.() -> Unit
+    ) = runBlocking {
+        val rig = CacheRig(files, millis, config)
+        try {
+            rig.test()
+        } finally {
+            rig.close()
+        }
+    }
+
+    private fun numbered(folder: String, count: Int) = List(count) { "$folder/$it.jpg" }
+
+    @Test
+    fun movingAFolderPausesCachingAndNeverBringsTheFolderBack() =
+        withRig(numbered("trip", 6) + numbered("trip/day 1", 4) + numbered("other", 3), 80) {
+            open("trip")
+            waitFor("first copy") { paths.any { it.startsWith("trip/.img/") } }
+            waitFor("work in flight") { engine.running.get() > 0 }
+
+            scheduler.duringFileOperation(listOf("cloud" to "trip", "cloud" to "old/trip")) {
+                val before = paths
+                // Even a slow move sees no writes, and the viewer can't write either.
+                val entry = backend.list("cloud", "trip")
+                    .first { !it.isDir && manager.getCachedEntry("cloud", "trip", it.name) == null }
+                assertNull(manager.cacheSingleImageIfNeeded("cloud", "trip", entry, MediaCacheConfig(enabled = true)))
+                open("other")
+                delay(250)
+                assertEquals(before, paths)
+                assertEquals(CachePause.FILE_OPERATION, scheduler.backgroundStatus.value.paused)
+                backend.moveFolder("cloud", "trip", "old/trip")
+            }
+            waitUntilIdle()
+            delay(250)
+            assertTrue("$paths", paths.none { it == "trip" || it.startsWith("trip/") })
+            assertTrue("other/.img/.manifest.json" in paths)
+
+            // At its new place the folder is completed.
+            open("old/trip")
+            waitFor("copies at the new place") {
+                paths.count { it.startsWith("old/trip/") && it.endsWith(".webp") } == 10
+            }
+        }
+
+    @Test
+    fun aFolderMovedByAnotherAppIsNotRecreated() = withRig(numbered("trip", 3), 120) {
+        open("trip")
+        waitFor("work in flight") { engine.running.get() > 0 }
+        backend.moveFolder("cloud", "trip", "elsewhere")
+        waitUntilIdle()
+        assertTrue("$paths", paths.none { it.startsWith("trip") })
+    }
+
+    @Test
+    fun copiesMadeWithOtherSettingsStayUntilARefreshOfAllSubfolders() =
+        withRig(numbered("a", 2) + numbered("a/b", 2) + numbered("a/b/c", 1), 1) {
+            open("a")
+            waitUntilIdle()
+            assertEquals(5, engine.calls.get())
+            val first = paths
+
+            // Another client with other settings finds the copies, even without the manifest.
+            val jpeg = MediaCacheConfig(
+                enabled = true, imageAlgorithm = ImageCompressionAlgorithm.JPEG, imageQualityPercent = 30
+            )
+            backend.delete("cloud", "a/.img/.manifest.json", isDir = false)
+            val otherRoot = Files.createTempDirectory("other_client").toFile()
+            val other = FolderMediaCacheManager(backend, engine, otherRoot, ioDispatcher = Dispatchers.IO)
+            for (folder in listOf("a", "a/b", "a/b/c")) {
+                val status = other.syncFolder("cloud", folder, backend.list("cloud", folder), jpeg)
+                assertTrue("$folder: $status", status.cachedItemCount > 0 && status.totalToProcess == 0)
+            }
+            otherRoot.deleteRecursively()
+            assertEquals(5, engine.calls.get())
+            assertEquals("nothing is deleted or added", first, paths)
+
+            // Refreshing makes everything again, in all levels, and removes the old format.
+            scheduler.updateConfig(jpeg)
+            scheduler.refreshFolder("cloud", "a")
+            waitFor("refresh") { paths.count { it.endsWith(".jpg.jpg") } == 5 }
+            waitUntilIdle()
+            assertEquals(10, engine.calls.get())
+            assertTrue("$paths", paths.none { it.endsWith(".webp") })
+
+            // Opening the folder again leaves the new copies alone.
+            open("a")
+            delay(200)
+            assertEquals(10, engine.calls.get())
+        }
+
+    @Test
+    fun convertsSeveralFilesAtOnceAndCountsAllFoldersTogether() {
+        withRig(numbered("a", 9) + numbered("a/b", 5) + numbered("a/c", 4), 25) {
+            open("a")
+            waitUntilIdle()
+            assertEquals("the default", 3, engine.most.get())
+            val status = scheduler.backgroundStatus.value
+            assertEquals(18 to 18, status.processedFiles to status.totalFiles)
+            assertEquals("18 of 18 files", status.summary)
+        }
+        withRig(numbered("a", 5), 20, MediaCacheConfig(enabled = true, parallelJobs = 1)) {
+            open("a")
+            waitUntilIdle()
+            assertEquals(1, engine.most.get())
+        }
+    }
+
+    @Test
+    fun transfersAndVideosPauseTheWorkAndItContinuesAfterwards() = withRig(numbered("a", 12), 20) {
+        scheduler.setPaused(CachePause.TRANSFER, true)
+        open("a")
+        delay(100)
+        assertEquals(0, engine.calls.get())
+        scheduler.setPaused(CachePause.TRANSFER, false)
+        waitFor("start") { engine.calls.get() > 0 }
+
+        scheduler.setPaused(CachePause.PLAYBACK, true)
+        waitFor("files in work to end") { engine.running.get() == 0 }
+        delay(100)
+        assertTrue(engine.calls.get() < 12)
+        assertEquals(CachePause.PLAYBACK, scheduler.backgroundStatus.value.paused)
+        scheduler.setPaused(CachePause.PLAYBACK, false)
+        waitUntilIdle()
+        assertEquals("nothing is converted twice", 12, engine.calls.get())
+        assertEquals(12, scheduler.backgroundStatus.value.totalFiles)
     }
 }
