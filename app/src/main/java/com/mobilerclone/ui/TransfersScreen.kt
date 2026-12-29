@@ -1,44 +1,28 @@
 package com.mobilerclone.ui
 
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
-import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.lazy.staggeredgrid.LazyVerticalStaggeredGrid
+import androidx.compose.foundation.lazy.staggeredgrid.StaggeredGridCells
+import androidx.compose.foundation.lazy.staggeredgrid.StaggeredGridItemSpan
+import androidx.compose.foundation.lazy.staggeredgrid.items
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.DriveFileMove
-import androidx.compose.material.icons.filled.Cancel
-import androidx.compose.material.icons.filled.CleaningServices
-import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.CloudDownload
-import androidx.compose.material.icons.filled.CloudUpload
-import androidx.compose.material.icons.filled.ContentCopy
-import androidx.compose.material.icons.filled.Pause
-import androidx.compose.material.icons.filled.PlayArrow
-import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material.icons.filled.SwapHoriz
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.FilterChip
-import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
-import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material.icons.outlined.CheckCircle
+import androidx.compose.material.icons.outlined.CleaningServices
+import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.ErrorOutline
+import androidx.compose.material.icons.outlined.Pause
+import androidx.compose.material.icons.outlined.PlayArrow
+import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
@@ -51,24 +35,46 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.mobilerclone.rclone.RcloneConfigHelper
-import com.mobilerclone.rclone.TransferJob
-import com.mobilerclone.upload.UploadBatch
+import com.mobilerclone.ui.components.AppCard
+import com.mobilerclone.ui.components.AppIconButton
+import com.mobilerclone.ui.components.AppIcons
+import com.mobilerclone.ui.components.AppProgressBar
+import com.mobilerclone.ui.components.AppTopBar
+import com.mobilerclone.ui.components.BarAction
+import com.mobilerclone.ui.components.ChoiceChips
+import com.mobilerclone.ui.components.EmptyState
+import com.mobilerclone.ui.components.IconTile
+import com.mobilerclone.ui.components.Tone
+import com.mobilerclone.ui.components.color
+import com.mobilerclone.ui.theme.Dimens
+import com.mobilerclone.ui.theme.tabular
+import com.mobilerclone.ui.transfers.ErrorText
+import com.mobilerclone.ui.transfers.RouteLine
+import com.mobilerclone.ui.transfers.StatusBadge
+import com.mobilerclone.ui.transfers.TransferView
+import com.mobilerclone.ui.transfers.toView
 import com.mobilerclone.upload.UploadBatchStatus
-import com.mobilerclone.upload.UploadSourceKind
 import kotlinx.coroutines.delay
-import kotlin.math.roundToInt
 
-private enum class TransferFilter(val label: String) {
-    ALL("All"),
-    ACTIVE("Active"),
-    DONE("Completed"),
-    FAILED("Failed")
+private enum class TransferFilter(
+    val label: String,
+    val emptyIcon: ImageVector,
+    val emptyTitle: String,
+    val emptyText: String
+) {
+    ALL("All", AppIcons.Transfers, "No transfers yet", "Uploads, downloads, copies and moves show up here with their progress and speed."),
+    ACTIVE("Active", AppIcons.Transfers, "Nothing is running", "Transfers that are running, waiting or paused show up here."),
+    DONE("Done", Icons.Outlined.CheckCircle, "No completed transfers", "Finished transfers stay here until you clear them."),
+    FAILED("Failed", Icons.Outlined.ErrorOutline, "No failed transfers", "Transfers that failed, stopped or were cancelled show up here.")
 }
 
 @Composable
@@ -87,17 +93,6 @@ fun TransfersScreen(
             controller.refreshTransfers()
         }
     }
-
-    val activeBatchesCount = state.uploadBatches.count { it.isActive }
-    val activeJobsCount = state.transfers.count { it.status == "running" || it.status == "pending" }
-    val activeTotal = activeBatchesCount + activeJobsCount
-    val doneTotal = state.uploadBatches.count { it.status == UploadBatchStatus.COMPLETED } +
-        state.transfers.count { it.status == "completed" }
-    val failedTotal = state.uploadBatches.count {
-        it.status == UploadBatchStatus.FAILED || it.status == UploadBatchStatus.INTERRUPTED
-    } + state.transfers.count { it.status == "failed" }
-    val totalLiveSpeed = state.uploadBatches.filter { it.isActive }.sumOf { it.speedBytesPerSec } +
-        state.transfers.filter { it.status == "running" }.sumOf { it.speedBytesPerSec }
 
     val filteredBatches = remember(state.uploadBatches, filter) {
         state.uploadBatches.filter { b ->
@@ -122,123 +117,77 @@ fun TransfersScreen(
         }
     }
 
+    val filterChips = @Composable { modifier: Modifier ->
+        ChoiceChips(TransferFilter.entries, filter, { filter = it }, { it.label }, modifier)
+    }
+    // On a low window the filters scroll away with the list.
+    val low = LocalConfiguration.current.screenHeightDp < 480
+
     Scaffold(
         contentWindowInsets = WindowInsets(0, 0, 0, 0),
         topBar = {
-            Surface(
-                color = MaterialTheme.colorScheme.surfaceContainerLow,
-                tonalElevation = 1.dp
-            ) {
-                Column(modifier = Modifier.fillMaxWidth()) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .statusBarsPadding()
-                            .height(48.dp)
-                            .padding(start = 14.dp, end = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "Transfers",
-                                style = MaterialTheme.typography.titleMedium,
-                                fontWeight = FontWeight.SemiBold
-                            )
-                            val speedLabel = RcloneConfigHelper.formatSpeed(totalLiveSpeed)
-                            val subtitle = buildString {
-                                append("$activeTotal active • $doneTotal done")
-                                if (failedTotal > 0) append(" • $failedTotal attention")
-                                if (speedLabel.isNotBlank() && activeTotal > 0) append(" • $speedLabel")
-                            }
-                            Text(
-                                text = subtitle,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = if (activeTotal > 0) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                        IconButton(onClick = { controller.refreshTransfers() }, modifier = Modifier.size(38.dp)) {
-                            Icon(Icons.Default.Refresh, contentDescription = "Refresh", modifier = Modifier.size(20.dp))
-                        }
-                        IconButton(onClick = { controller.clearFinishedTransfers() }, modifier = Modifier.size(38.dp)) {
-                            Icon(Icons.Default.CleaningServices, contentDescription = "Clear finished", modifier = Modifier.size(20.dp))
-                        }
-                    }
-
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState())
-                            .padding(horizontal = 12.dp, vertical = 4.dp),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        TransferFilter.entries.forEach { entry ->
-                            FilterChip(
-                                selected = filter == entry,
-                                onClick = { filter = entry },
-                                label = { Text(entry.label, style = MaterialTheme.typography.labelMedium) },
-                                modifier = Modifier.height(30.dp)
-                            )
-                        }
-                    }
+            Surface(color = MaterialTheme.colorScheme.surface) {
+                Column {
+                    AppTopBar(
+                        title = "Transfers",
+                        subtitle = transfersSummary(state),
+                        actions = listOf(
+                            BarAction(Icons.Outlined.Refresh, "Refresh", { controller.refreshTransfers() }),
+                            BarAction(Icons.Outlined.CleaningServices, "Clear finished", { controller.clearFinishedTransfers() })
+                        )
+                    )
+                    if (!low) filterChips(Modifier.padding(start = Dimens.gutter, end = Dimens.gutter, bottom = 4.dp))
                 }
             }
         }
     ) { padding ->
         if (filteredBatches.isEmpty() && filteredJobs.isEmpty()) {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(padding),
-                contentAlignment = Alignment.Center
-            ) {
-                Column(
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    modifier = Modifier.padding(28.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.SwapHoriz,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f),
-                        modifier = Modifier.size(44.dp)
-                    )
-                    Spacer(Modifier.height(8.dp))
-                    Text(
-                        text = if (state.uploadBatches.isEmpty() && state.transfers.isEmpty()) {
-                            "No transfers yet. Uploads, folder downloads, copies, and moves appear here."
-                        } else {
-                            "No ${filter.label.lowercase()} transfers."
-                        },
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
+            Column(Modifier.fillMaxSize().padding(padding)) {
+                if (low) filterChips(Modifier.padding(start = Dimens.gutter, end = Dimens.gutter, top = 8.dp))
+                EmptyState(filter.emptyIcon, filter.emptyTitle, filter.emptyText, Modifier.weight(1f))
             }
         } else {
-            LazyColumn(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(padding),
-                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
+            LazyVerticalStaggeredGrid(
+                columns = StaggeredGridCells.Adaptive(300.dp),
+                modifier = Modifier.fillMaxSize().padding(padding),
+                contentPadding = PaddingValues(
+                    start = Dimens.gutter, end = Dimens.gutter, top = if (low) 8.dp else 16.dp, bottom = 16.dp
+                ),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalItemSpacing = 8.dp
             ) {
-                items(filteredBatches, key = { "batch:${it.id}" }, contentType = { "batch" }) { batch ->
-                    CompactBatchCard(
-                        batch = batch,
-                        onOpenDetail = { controller.openProgressDetail(ProgressDetailTarget.Batch(batch.id)) },
-                        onPause = { controller.pauseUploadBatch(batch.id) },
-                        onResume = { controller.resumeUploadBatch(batch.id) },
-                        onCancel = { controller.cancelUploadBatch(batch.id) },
-                        onRemove = { controller.removeUploadBatch(batch.id) }
-                    )
+                if (low) item(key = "filters", span = StaggeredGridItemSpan.FullLine) { filterChips(Modifier) }
+
+                items(filteredBatches, key = { "batch:${it.id}" }, contentType = { "transfer" }) { batch ->
+                    TransferCard(
+                        view = batch.toView(),
+                        onOpenDetail = { controller.openProgressDetail(ProgressDetailTarget.Batch(batch.id)) }
+                    ) {
+                        when {
+                            batch.isActive -> {
+                                AppIconButton(Icons.Outlined.Pause, "Pause", { controller.pauseUploadBatch(batch.id) })
+                                AppIconButton(Icons.Outlined.Close, "Cancel", { controller.cancelUploadBatch(batch.id) })
+                            }
+                            batch.canResume -> {
+                                AppIconButton(
+                                    Icons.Outlined.PlayArrow, "Resume", { controller.resumeUploadBatch(batch.id) },
+                                    tint = MaterialTheme.colorScheme.primary
+                                )
+                                AppIconButton(Icons.Outlined.Close, "Cancel", { controller.cancelUploadBatch(batch.id) })
+                            }
+                            else -> AppIconButton(Icons.Outlined.Close, "Dismiss", { controller.removeUploadBatch(batch.id) })
+                        }
+                    }
                 }
 
-                items(filteredJobs, key = { it.id }, contentType = { "job" }) { job ->
-                    CompactTransferJobCard(
-                        job = job,
+                items(filteredJobs, key = { it.id }, contentType = { "transfer" }) { job ->
+                    val active = job.status == "running" || job.status == "pending"
+                    TransferCard(
+                        view = job.toView(),
                         onOpenDetail = { controller.openProgressDetail(ProgressDetailTarget.Job(job.id)) },
-                        onCancel = { controller.cancelTransfer(job.id) }
+                        actions = if (!active) null else {
+                            { AppIconButton(Icons.Outlined.Close, "Cancel", { controller.cancelTransfer(job.id) }) }
+                        }
                     )
                 }
             }
@@ -246,272 +195,120 @@ fun TransfersScreen(
     }
 }
 
+/** "3 active, 3.7 MB/s, 2 failed, 3 done": what matters most comes first, as the line may be cut. */
+private fun transfersSummary(state: MainUiState): String {
+    val active = state.uploadBatches.count { it.isActive } +
+        state.transfers.count { it.status == "running" || it.status == "pending" }
+    val done = state.uploadBatches.count { it.status == UploadBatchStatus.COMPLETED } +
+        state.transfers.count { it.status == "completed" }
+    val failed = state.uploadBatches.count {
+        it.status == UploadBatchStatus.FAILED || it.status == UploadBatchStatus.INTERRUPTED
+    } + state.transfers.count { it.status == "failed" }
+    val speed = RcloneConfigHelper.formatSpeed(
+        state.uploadBatches.filter { it.isActive }.sumOf { it.speedBytesPerSec } +
+            state.transfers.filter { it.status == "running" }.sumOf { it.speedBytesPerSec }
+    )
+    return buildList {
+        add(if (active > 0) "$active active" else "Nothing running")
+        if (speed.isNotBlank() && active > 0) add(speed)
+        if (failed > 0) add("$failed failed")
+        if (done > 0) add("$done done")
+    }.joinToString(", ")
+}
+
+/** One transfer: what goes where, how far it is, and its status beside the buttons. */
 @Composable
-private fun CompactBatchCard(
-    batch: UploadBatch,
+private fun TransferCard(
+    view: TransferView,
     onOpenDetail: () -> Unit,
-    onPause: () -> Unit,
-    onResume: () -> Unit,
-    onCancel: () -> Unit,
-    onRemove: () -> Unit
+    actions: (@Composable () -> Unit)?
 ) {
-    val (statusLabel, statusBg, statusFg) = when (batch.status) {
-        UploadBatchStatus.COMPLETED -> Triple("DONE", MaterialTheme.colorScheme.secondaryContainer, MaterialTheme.colorScheme.onSecondaryContainer)
-        UploadBatchStatus.UPLOADING,
-        UploadBatchStatus.PREPARING,
-        UploadBatchStatus.QUEUED -> Triple(batch.status.name, MaterialTheme.colorScheme.primaryContainer, MaterialTheme.colorScheme.onPrimaryContainer)
-        UploadBatchStatus.FAILED,
-        UploadBatchStatus.INTERRUPTED -> Triple(batch.status.name, MaterialTheme.colorScheme.errorContainer, MaterialTheme.colorScheme.onErrorContainer)
-        else -> Triple(batch.status.name, MaterialTheme.colorScheme.surfaceContainerHighest, MaterialTheme.colorScheme.onSurfaceVariant)
-    }
-    val kindTag = when {
-        batch.isDownload -> "Download"
-        batch.sourceKind == UploadSourceKind.SAF_TREE -> "Folder"
-        else -> "Upload"
-    }
-
-    Card(
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(12.dp))
-            .clickable(onClick = onOpenDetail)
+    val unfinished = view.active || view.status.tone == Tone.WARN || view.status.tone == Tone.DANGER
+    AppCard(
+        onClick = onOpenDetail,
+        contentPadding = PaddingValues(top = 12.dp),
+        modifier = Modifier.semantics { onClick(label = "Show details", action = null) }
     ) {
-        Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
-            Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                Surface(
-                    shape = CircleShape,
-                    color = MaterialTheme.colorScheme.primary.copy(alpha = 0.14f),
-                    modifier = Modifier.size(32.dp)
-                ) {
-                    Box(contentAlignment = Alignment.Center) {
-                        Icon(
-                            imageVector = if (batch.isDownload) Icons.Default.CloudDownload else Icons.Default.CloudUpload,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.size(16.dp)
-                        )
-                    }
-                }
-                Spacer(Modifier.width(8.dp))
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = "$kindTag • ${batch.title}",
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    Text(
-                        text = if (batch.isDownload) {
-                            "${batch.srcRemote}:/${batch.srcDir} → ${batch.dstDir}"
-                        } else {
-                            "To ${batch.dstRemote}:/${batch.remoteRoot}"
-                        },
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-                Spacer(Modifier.width(6.dp))
-                StatusBadge(label = statusLabel, containerColor = statusBg, contentColor = statusFg)
-                if (batch.isActive) {
-                    IconButton(onClick = onPause, modifier = Modifier.size(32.dp)) {
-                        Icon(Icons.Default.Pause, contentDescription = "Pause", modifier = Modifier.size(17.dp))
-                    }
-                    IconButton(onClick = onCancel, modifier = Modifier.size(32.dp)) {
-                        Icon(Icons.Default.Cancel, contentDescription = "Cancel", modifier = Modifier.size(17.dp))
-                    }
-                } else if (batch.canResume) {
-                    IconButton(onClick = onResume, modifier = Modifier.size(32.dp)) {
-                        Icon(Icons.Default.PlayArrow, contentDescription = "Resume", modifier = Modifier.size(17.dp))
-                    }
-                    IconButton(onClick = onCancel, modifier = Modifier.size(32.dp)) {
-                        Icon(Icons.Default.Cancel, contentDescription = "Cancel", modifier = Modifier.size(17.dp))
-                    }
-                } else {
-                    IconButton(onClick = onRemove, modifier = Modifier.size(32.dp)) {
-                        Icon(Icons.Default.Close, contentDescription = "Dismiss", modifier = Modifier.size(17.dp))
-                    }
-                }
-            }
-
-            val frac = batch.progressFraction
-            val speedText = RcloneConfigHelper.formatSpeed(batch.speedBytesPerSec)
-            val etaText = batch.etaSeconds?.let { "~${RcloneConfigHelper.formatDuration(it)}" }
-            val metricsLine = buildList {
-                if (batch.totalFiles > 0) {
-                    add("${batch.completedFiles}/${batch.totalFiles} files")
-                }
-                if (batch.totalBytes > 0L) {
-                    val pct = frac?.let { " (${(it * 100f).roundToInt()}%)" }.orEmpty()
-                    add("${RcloneConfigHelper.formatBytes(batch.aggregateTransferredBytes)} / ${RcloneConfigHelper.formatBytes(batch.totalBytes)}$pct")
-                } else if (batch.aggregateTransferredBytes > 0L) {
-                    add(RcloneConfigHelper.formatBytes(batch.aggregateTransferredBytes))
-                }
-                if (speedText.isNotEmpty()) add(speedText)
-                if (etaText != null) add(etaText)
-            }.joinToString(" • ")
-
-            if (metricsLine.isNotBlank()) {
+        val side = Modifier.padding(horizontal = 12.dp)
+        Row(side, verticalAlignment = Alignment.CenterVertically) {
+            IconTile(view.icon, contentDescription = view.verb)
+            Column(Modifier.weight(1f).padding(start = 12.dp)) {
                 Text(
-                    text = metricsLine,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = if (batch.isActive) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                    view.title,
+                    style = MaterialTheme.typography.titleMedium,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
+                RouteLine(view.from, view.to, Modifier.padding(top = 2.dp))
             }
+        }
 
-            if (batch.isActive || batch.status == UploadBatchStatus.PAUSED || batch.status == UploadBatchStatus.INTERRUPTED) {
-                if (frac != null && (batch.status != UploadBatchStatus.PREPARING || batch.totalFiles > 0)) {
-                    LinearProgressIndicator(progress = { frac }, modifier = Modifier.fillMaxWidth().height(5.dp))
-                } else {
-                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth().height(5.dp))
-                }
+        if (unfinished) {
+            AppProgressBar(
+                // A transfer that rests has no moving bar, even if its size is not known.
+                progress = view.fraction ?: if (view.active) null else 0f,
+                modifier = side.padding(top = 12.dp),
+                color = view.status.tone.color()
+            )
+            Column(side.padding(top = 8.dp)) {
+                StatPair(view.percent, view.amount, view.speed.ifEmpty { null })
+                StatPair(null, view.files, view.timeLeft?.let { "$it left" })
             }
+        }
+        if (view.error.isNotBlank()) ErrorText(view.error, side.padding(top = 8.dp), maxLines = 4)
 
-            if (batch.lastError.isNotBlank()) {
-                Text(
-                    text = batch.lastError,
-                    color = MaterialTheme.colorScheme.error,
-                    style = MaterialTheme.typography.labelSmall,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
+        Row(
+            Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(start = 12.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            FinishedFacts(view, showFacts = !unfinished, Modifier.weight(1f).padding(vertical = 8.dp))
+            actions?.invoke()
         }
     }
 }
 
+/** Progress on the left, speed or time on the right. What does not fit moves to a line of its own. */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun CompactTransferJobCard(
-    job: TransferJob,
-    onOpenDetail: () -> Unit,
-    onCancel: () -> Unit
-) {
-    val (statusBg, statusFg) = when (job.status) {
-        "completed" -> MaterialTheme.colorScheme.secondaryContainer to MaterialTheme.colorScheme.onSecondaryContainer
-        "running", "pending" -> MaterialTheme.colorScheme.primaryContainer to MaterialTheme.colorScheme.onPrimaryContainer
-        "failed" -> MaterialTheme.colorScheme.errorContainer to MaterialTheme.colorScheme.onErrorContainer
-        else -> MaterialTheme.colorScheme.surfaceContainerHighest to MaterialTheme.colorScheme.onSurfaceVariant
-    }
-    val opIcon = when (job.operation.lowercase()) {
-        "download" -> Icons.Default.CloudDownload
-        "upload" -> Icons.Default.CloudUpload
-        "move" -> Icons.AutoMirrored.Filled.DriveFileMove
-        else -> Icons.Default.ContentCopy
-    }
-
-    Card(
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(12.dp))
-            .clickable(onClick = onOpenDetail)
-    ) {
-        Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
-            Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                Surface(
-                    shape = CircleShape,
-                    color = MaterialTheme.colorScheme.primary.copy(alpha = 0.14f),
-                    modifier = Modifier.size(30.dp)
-                ) {
-                    Box(contentAlignment = Alignment.Center) {
-                        Icon(opIcon, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(16.dp))
-                    }
-                }
-                Spacer(Modifier.width(8.dp))
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = "${job.operation.replaceFirstChar { it.uppercase() }} • ${job.srcPath.substringAfterLast('/').ifBlank { job.srcRemote }}",
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    Text(
-                        text = "${job.srcRemote}:${job.srcPath} → ${job.dstRemote}:${job.dstPath}",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-                Spacer(Modifier.width(6.dp))
-                StatusBadge(label = job.status.uppercase(), containerColor = statusBg, contentColor = statusFg)
-                if (job.status == "running" || job.status == "pending") {
-                    IconButton(onClick = onCancel, modifier = Modifier.size(32.dp)) {
-                        Icon(Icons.Default.Cancel, contentDescription = "Cancel", modifier = Modifier.size(17.dp))
-                    }
-                }
-            }
-
-            val frac = job.progressFraction
-            val speedText = RcloneConfigHelper.formatSpeed(job.speedBytesPerSec)
-            val etaText = job.etaSeconds?.let { "~${RcloneConfigHelper.formatDuration(it)}" }
-            val metricsParts = buildList {
-                if (job.totalBytes > 0L) {
-                    val pct = frac?.let { " (${(it * 100f).roundToInt()}%)" }.orEmpty()
-                    add("${RcloneConfigHelper.formatBytes(job.transferredBytes)} / ${RcloneConfigHelper.formatBytes(job.totalBytes)}$pct")
-                } else if (job.transferredBytes > 0L) {
-                    add(RcloneConfigHelper.formatBytes(job.transferredBytes))
-                }
-                if (speedText.isNotEmpty()) {
-                    add(if (job.status == "completed") "Avg $speedText" else speedText)
-                }
-                if (etaText != null) add(etaText)
-            }
-            if (metricsParts.isNotEmpty()) {
-                Text(
-                    text = metricsParts.joinToString(" • "),
-                    style = MaterialTheme.typography.labelSmall,
-                    color = if (job.status == "running") MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
-
-            if (job.status == "running" || job.status == "pending") {
-                if (frac != null && job.status == "running") {
-                    LinearProgressIndicator(progress = { frac }, modifier = Modifier.fillMaxWidth().height(5.dp))
-                } else {
-                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth().height(5.dp))
-                }
-            }
-
-            if (job.error.isNotBlank()) {
-                Text(
-                    text = job.error,
-                    color = MaterialTheme.colorScheme.error,
-                    style = MaterialTheme.typography.labelSmall,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
+private fun StatPair(strong: String?, start: String?, end: String?) {
+    if (strong == null && start == null && end == null) return
+    FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+        Row(Modifier.padding(end = 12.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (strong != null) StatText(strong, weight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.onSurface)
+            StatText(start.orEmpty())
         }
+        if (end != null) StatText(end)
     }
 }
 
 @Composable
-private fun StatusBadge(
-    label: String,
-    containerColor: Color,
-    contentColor: Color
-) {
-    Surface(
-        color = containerColor,
-        shape = RoundedCornerShape(6.dp)
+private fun StatText(
+    text: String,
+    modifier: Modifier = Modifier,
+    weight: FontWeight = FontWeight.Normal,
+    color: Color = MaterialTheme.colorScheme.onSurfaceVariant
+) = Text(text, style = MaterialTheme.typography.bodySmall.tabular(), fontWeight = weight, color = color, maxLines = 1, modifier = modifier)
+
+/** The status; for a transfer that is over also its size, file count and average speed. */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun FinishedFacts(view: TransferView, showFacts: Boolean, modifier: Modifier) {
+    FlowRow(
+        modifier,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp)
     ) {
-        Text(
-            text = label,
-            color = contentColor,
-            style = MaterialTheme.typography.labelSmall,
-            fontWeight = FontWeight.SemiBold,
-            maxLines = 1,
-            softWrap = false,
-            modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
-        )
+        StatusBadge(view.status)
+        if (showFacts) {
+            val centred = Modifier.align(Alignment.CenterVertically)
+            val amount = if (view.transferred == view.total && view.total > 0L) {
+                RcloneConfigHelper.formatBytes(view.total)
+            } else {
+                view.amount
+            }
+            amount?.let { StatText(it, centred) }
+            view.files?.let { StatText(it, centred) }
+            view.speed.ifEmpty { null }?.let { StatText("$it on average", centred) }
+        }
     }
 }
