@@ -1,0 +1,169 @@
+package com.mobilerclone.screens
+
+import com.mobilerclone.cache.BackgroundCacheStatus
+import com.mobilerclone.cache.FolderCacheStatus
+import com.mobilerclone.cache.MediaCacheConfig
+import com.mobilerclone.rclone.ClipboardEntry
+import com.mobilerclone.rclone.ClipboardMode
+import com.mobilerclone.rclone.ClipboardState
+import com.mobilerclone.rclone.FileEntry
+import com.mobilerclone.rclone.StreamRegistration
+import com.mobilerclone.ui.AppTab
+import com.mobilerclone.ui.EditorDocument
+import com.mobilerclone.ui.ExplorerViewMode
+import com.mobilerclone.ui.GridViewConfig
+import com.mobilerclone.ui.ImageViewerState
+import com.mobilerclone.ui.MainUiState
+import com.mobilerclone.ui.ProgressDetailTarget
+
+/** Every screen, dialog, sheet and menu. The numeric prefix groups the gallery by area. */
+object Scenarios {
+    private fun MainUiState.inAlbum(grid: Boolean = false) = copy(
+        currentRemote = "公司网盘",
+        currentPath = "Camera",
+        entries = DemoData.album,
+        currentFolderCacheManifest = DemoData.albumManifest,
+        viewMode = if (grid) ExplorerViewMode.GRID else ExplorerViewMode.LIST
+    )
+
+    private fun MainUiState.remotes() = copy(activeTab = AppTab.REMOTES)
+
+    private fun MainUiState.transfers() = copy(
+        activeTab = AppTab.TRANSFERS,
+        uploadBatches = DemoData.batches,
+        transfers = DemoData.transfers
+    )
+
+    private val withJobs: DemoBackend.() -> Unit = { jobs = DemoData.transfers }
+
+    private val images = DemoData.album.filter { it.mimeType.startsWith("image/") }
+
+    private fun viewer(index: Int): (MainUiState) -> MainUiState = {
+        it.inAlbum().copy(
+            imageViewer = ImageViewerState("公司网盘", "Camera", images, index),
+            currentFolderCacheManifest = DemoData.albumManifest
+        )
+    }
+
+    private fun editor(isNew: Boolean = false, dirty: Boolean = false, name: String = "会议记录 notes.md"): (MainUiState) -> MainUiState = {
+        val text = if (isNew) "" else DemoData.editorText
+        it.copy(
+            editorDoc = EditorDocument(
+                "公司网盘", "资料/2025/December/$name", name,
+                content = if (dirty) "$text\nchanged" else text, originalContent = text, isNew = isNew
+            )
+        )
+    }
+
+    private fun busyExplorer(s: MainUiState) = s.inAlbum().copy(
+        mediaCacheConfig = MediaCacheConfig(enabled = true),
+        activeStream = StreamRegistration("t", "http://127.0.0.1:1/x", "video/mp4", 1, "Holiday clip 4K 60fps with a very long name.mp4"),
+        clipboard = ClipboardState(ClipboardMode.COPY, listOf(ClipboardEntry("local", DemoData.root[4]))),
+        folderCacheStatus = FolderCacheStatus(
+            "公司网盘", "Camera", isSyncing = true, processedCount = 3, totalToProcess = 9, cachedItemCount = 3,
+            totalOriginalBytes = 40_000_000, totalCachedBytes = 3_000_000, currentFileName = "IMG_20251208_183142_HDR_portrait_original.jpg"
+        ),
+        backgroundCacheStatus = BackgroundCacheStatus(true, "公司网盘", "资料/Holiday pictures/2025", "IMG_001_HDR_original.jpg", 14, 3),
+        uploadBatches = DemoData.batches.take(1)
+    )
+
+    val all: List<Scenario> = listOf(
+        // Shell
+        Scenario("00_loading", initializing = true),
+        Scenario("01_snackbar_error", state = { it.copy(errorMessage = "webdav: 507 Insufficient Storage: quota exceeded for user zhangwei on cloud.example.cn") }),
+
+        // Files
+        Scenario("10_files_root"),
+        Scenario("11_files_folder", state = { it.inAlbum() }, act = { waitForImages() }),
+        Scenario("12_files_deep_path", state = {
+            it.copy(
+                currentRemote = DemoData.LONG_REMOTE,
+                currentPath = "projects/2025/December/A folder with an exceptionally long descriptive name/中文资料库"
+            )
+        }),
+        Scenario("13_files_empty", state = { it.copy(currentPath = "Empty", entries = emptyList()) }),
+        Scenario("14_files_loading", state = { it.copy(entries = emptyList(), isLoadingFiles = true) }),
+        Scenario("15_files_permission", storagePermission = false),
+        Scenario("16_files_all_banners", storagePermission = false, state = ::busyExplorer),
+        Scenario("17_files_banners", state = ::busyExplorer),
+        Scenario("18_files_selection", state = { s -> s.copy(selectedPaths = s.entries.take(5).map(FileEntry::path).toSet()) }),
+        Scenario("19_files_search", act = { tap("Search"); setState { it.copy(searchQuery = "notes") } }),
+        Scenario("19b_files_search_none", act = { tap("Search"); setState { it.copy(searchQuery = "zzz no such file") } }),
+        Scenario("20_menu_remote", act = { tap("Switch remote") }),
+        Scenario("21_menu_more", act = { tap("More options") }),
+        Scenario("22_menu_add", act = { tap("Create or upload") }),
+        Scenario("23_menu_file", state = { it.inAlbum() }, act = { tap("Actions", 2) }),
+        Scenario("24_menu_folder", act = { tap("Actions") }),
+        Scenario("25_dialog_new_folder", act = { tap("Create or upload"); tap("New Folder") }),
+        Scenario("26_dialog_new_file", act = { tap("Create or upload"); tapAny("New Note / Text File", "New text file", "New note or text file") }),
+        Scenario("27_dialog_rename", act = { tap("Actions", 4); tap("Rename") }),
+        Scenario("28_dialog_delete", state = { s -> s.copy(selectedPaths = s.entries.map(FileEntry::path).toSet()) }, act = { tap("Delete") }),
+        Scenario("29_dialog_device_upload", state = { it.inAlbum() }, act = {
+            tap("Create or upload"); tapAny("Upload from Device (Select All)", "Upload from device"); waitForImages()
+        }),
+        Scenario("30_grid", state = { it.inAlbum(grid = true) }, act = { waitForImages() }),
+        Scenario("31_grid_no_labels", state = {
+            it.inAlbum(grid = true).copy(gridConfig = GridViewConfig(4, 2, showLabels = false))
+        }, act = { waitForImages() }),
+        Scenario("32_grid_one_column", state = {
+            it.inAlbum(grid = true).copy(gridConfig = GridViewConfig(1, 16))
+        }, act = { waitForImages() }),
+        Scenario("33_grid_six_columns", state = {
+            it.inAlbum(grid = true).copy(gridConfig = GridViewConfig(6, 4))
+        }, act = { waitForImages() }),
+        Scenario("34_grid_selection", state = {
+            it.inAlbum(grid = true).copy(selectedPaths = DemoData.album.drop(1).take(3).map(FileEntry::path).toSet())
+        }, act = { waitForImages() }),
+        Scenario("35_grid_fullscreen", state = { it.inAlbum(grid = true).copy(isGridFullScreen = true) }, act = { waitForImages() }),
+        Scenario("36_dialog_grid_config", act = { tap("Open grid view") }),
+        Scenario("37_dialog_media_cache", state = ::busyExplorer, act = { tap("Folder media cache (.img) settings") }),
+        Scenario("38_dialog_media_cache_end", state = ::busyExplorer, act = {
+            tap("Folder media cache (.img) settings"); scrollTo("Show hidden .img folders")
+        }),
+
+        // Remotes
+        Scenario("40_remotes", state = { it.remotes() }),
+        Scenario("41_remotes_end", state = { it.remotes() }, act = { swipeUp(); swipeUp(); swipeUp() }),
+        Scenario("42_remotes_only_local", backend = { remotes = DemoData.manyRemotes.take(1) }, state = { it.remotes() }),
+        Scenario("43_menu_remote_actions", state = { it.remotes() }, act = { tap("Remote actions", 1) }),
+        Scenario("44_dialog_security", state = { it.remotes() }, act = { tapAny("Post-Quantum Security Info", "Security details") }),
+        Scenario("45_dialog_add_remote", state = { it.remotes() }, act = { tap("Add Remote") }),
+        Scenario("46_dialog_add_remote_type_menu", state = { it.remotes() }, act = { tap("Add Remote"); tap("Remote Type / Provider") }),
+        Scenario("47_dialog_edit_remote", state = { it.remotes() }, act = { tap("Remote actions", 1); tap("Edit Configuration") }),
+        Scenario("48_dialog_edit_remote_end", state = { it.remotes() }, act = {
+            tap("Remote actions", 1); tap("Edit Configuration"); scrollTo("some_legacy_key")
+        }),
+        Scenario("49_dialog_option_picker", state = { it.remotes() }, act = { tap("Add Remote"); tap("Add Option") }),
+        Scenario("50_dialog_crypt", state = { it.remotes() }, act = { tap("Remote actions", 1); tap("Encrypt with Crypt") }),
+        Scenario("51_dialog_crypt_end", state = { it.remotes() }, act = {
+            tap("Remote actions", 1); tap("Encrypt with Crypt"); scrollTo("Encrypt directory names")
+        }),
+        Scenario("52_dialog_import", state = { it.remotes() }, act = { tap("Import") }),
+        Scenario("53_dialog_export", state = { it.remotes() }, act = { tapAny("Export / PQ Vault", "Export") }),
+        Scenario("54_dialog_remove_remote", state = { it.remotes() }, act = { tap("Remote actions", 3); tap("Remove Remote") }),
+
+        // Transfers
+        Scenario("60_transfers", backend = withJobs, state = { it.transfers() }),
+        Scenario("61_transfers_end", backend = withJobs, state = { it.transfers() }, act = { swipeUp(); swipeUp(); swipeUp() }),
+        Scenario("62_transfers_empty", state = { it.copy(activeTab = AppTab.TRANSFERS) }),
+        Scenario("63_transfers_filter_failed", backend = withJobs, state = { it.transfers() }, act = { tap("Failed") }),
+        Scenario("65_detail_batch", backend = withJobs, state = { it.transfers().copy(progressDetailTarget = ProgressDetailTarget.Batch("b-up")) }),
+        Scenario("66_detail_batch_failed", backend = withJobs, state = { it.transfers().copy(progressDetailTarget = ProgressDetailTarget.Batch("b-fail")) }),
+        Scenario("67_detail_job", backend = withJobs, state = { it.transfers().copy(progressDetailTarget = ProgressDetailTarget.Job("job-7f3a91c2")) }),
+        Scenario("68_detail_job_failed", backend = withJobs, state = { it.transfers().copy(progressDetailTarget = ProgressDetailTarget.Job("job-3")) }),
+        Scenario("69_detail_media_cache", state = { busyExplorer(it).copy(progressDetailTarget = ProgressDetailTarget.MediaCache) }),
+        Scenario("69b_detail_media_cache_idle", state = { it.copy(progressDetailTarget = ProgressDetailTarget.MediaCache) }),
+        Scenario("69c_detail_gone", state = { it.copy(progressDetailTarget = ProgressDetailTarget.Job("nope")) }),
+
+        // Editor
+        Scenario("70_editor", state = editor()),
+        Scenario("71_editor_new", state = editor(isNew = true, name = "a-new-note-with-a-really-long-file-name-that-does-not-fit.md")),
+        Scenario("72_editor_saving", state = { editor(dirty = true)(it).copy(isSavingEditor = true) }),
+        Scenario("73_editor_unsaved", state = editor(dirty = true), act = { tap("Close editor") }),
+
+        // Image viewer
+        Scenario("80_viewer", state = viewer(0), act = { waitForImages() }),
+        Scenario("81_viewer_portrait", state = viewer(1), act = { waitForImages() }),
+        Scenario("82_viewer_error", state = viewer(images.lastIndex), act = { waitForImages() })
+    )
+}

@@ -428,7 +428,7 @@ class MainActivity : ComponentActivity() {
 }
 
 @Composable
-private fun MobileRcloneRoot(
+internal fun MobileRcloneRoot(
     controller: MainController,
     thumbnailCache: ImageThumbnailCache,
     hasAllFilesPermission: () -> Boolean,
