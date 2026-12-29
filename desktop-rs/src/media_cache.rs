@@ -89,7 +89,7 @@ pub trait MediaCompressionEngine: Send + Sync {
 
 /// Starts building an ffmpeg call. On Windows the app has no console of its own, so without
 /// `CREATE_NO_WINDOW` every call would flash a console window.
-fn ffmpeg_command() -> Command {
+pub(crate) fn ffmpeg_command() -> Command {
     #[allow(unused_mut)]
     let mut command = Command::new("ffmpeg");
     #[cfg(windows)]

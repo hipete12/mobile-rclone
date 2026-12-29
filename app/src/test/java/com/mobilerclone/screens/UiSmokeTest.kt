@@ -42,4 +42,7 @@ class UiSmokeTest {
 
     @Test
     fun imageViewer() = render("80_viewer")
+
+    @Test
+    fun videoPlayer() = render("85_video")
 }

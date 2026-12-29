@@ -33,6 +33,7 @@ import androidx.compose.ui.test.performTextReplacement
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipeUp
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.snapshots.ObserverHandle
 import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.ui.semantics.SemanticsActions
@@ -43,6 +44,7 @@ import com.mobilerclone.ui.MainController
 import com.mobilerclone.ui.MainUiState
 import com.mobilerclone.ui.theme.AppThemeMode
 import com.mobilerclone.ui.theme.MobileRcloneTheme
+import com.mobilerclone.ui.video.LocalVideoPlayback
 import kotlinx.coroutines.flow.MutableStateFlow
 import org.robolectric.Robolectric
 import org.robolectric.RuntimeEnvironment
@@ -92,6 +94,10 @@ class Robot(private val rule: ComposeTestRule, val device: Device) {
     lateinit var controller: MainController
         private set
     private lateinit var activity: ComponentActivity
+
+    /** The player on the screen, or the last one. */
+    var playback: FakePlayback? = null
+        private set
     private var writeObserver: ObserverHandle? = null
 
     fun setState(block: (MainUiState) -> MainUiState) {
@@ -112,6 +118,12 @@ class Robot(private val rule: ComposeTestRule, val device: Device) {
     }
 
     fun waitForImages() = settle(25)
+
+    /** Until controls that hide on their own are gone. */
+    fun waitUntilHidden() {
+        rule.mainClock.advanceTimeBy(5_000)
+        settle()
+    }
 
     private fun node(matcher: SemanticsMatcher, index: Int): SemanticsNodeInteraction {
         val all = rule.onAllNodes(matcher)
@@ -206,7 +218,9 @@ class Robot(private val rule: ComposeTestRule, val device: Device) {
             MobileRcloneTheme(darkTheme = theme == AppThemeMode.DARK) {
                 if (scenario.content != null) {
                     scenario.content.invoke()
-                } else {
+                } else CompositionLocalProvider(
+                    LocalVideoPlayback provides { _, url, startMs -> FakePlayback(url, startMs).also { playback = it } }
+                ) {
                     MobileRcloneRoot(
                         controller = controller,
                         thumbnailCache = thumbs,

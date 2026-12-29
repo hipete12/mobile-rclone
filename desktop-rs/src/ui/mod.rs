@@ -9,6 +9,7 @@ mod tour;
 mod tour_gallery;
 pub mod settings;
 pub mod transfers;
+pub mod video_player;
 pub mod widgets;
 
 pub use tour::ScreenshotTourConfig;
@@ -27,6 +28,7 @@ use crate::ui::progress_detail::render_progress_detail_modal;
 use crate::ui::remotes::{render_remotes_screen, RemotesDialogState};
 use crate::ui::settings::{render_settings_screen, SettingsPageState};
 use crate::ui::transfers::render_transfers_screen;
+use crate::ui::video_player::{render_video_player, VideoScreen};
 use crate::ui::widgets::Tone;
 use egui::{
     pos2, ColorImage, Rect, RichText, Sense, TextureHandle, TextureOptions, Vec2,
@@ -45,6 +47,7 @@ pub struct DesktopApp {
     brand_icon: Option<TextureHandle>,
     textures: HashMap<String, (TextureHandle, f32)>,
     viewer_textures: HashMap<String, (TextureHandle, f32)>,
+    video_screen: VideoScreen,
     applied_theme_mode: Option<ThemeMode>,
     last_fullscreen_sent: bool,
     last_transfer_poll: Instant,
@@ -86,6 +89,7 @@ impl DesktopApp {
             brand_icon,
             textures: HashMap::new(),
             viewer_textures: HashMap::new(),
+            video_screen: VideoScreen::default(),
             applied_theme_mode: Some(initial_theme),
             last_fullscreen_sent: false,
             last_transfer_poll: Instant::now(),
@@ -180,6 +184,10 @@ impl DesktopApp {
     }
 
     fn handle_keyboard_shortcuts(&mut self, ctx: &egui::Context) {
+        if self.state.video.is_some() {
+            // The player has its own keys.
+            return;
+        }
         if ctx.input(|i| i.key_pressed(egui::Key::F11))
             && self.state.active_tab == AppTab::Explorer
             && self.state.view_mode == ExplorerViewMode::Grid
@@ -428,8 +436,13 @@ impl eframe::App for DesktopApp {
         self.handle_keyboard_shortcuts(ctx);
 
         // Sync OS window fullscreen state (skipped during fixed-size screenshot tour so window stays predictable)
-        let want_fs = self.state.active_tab == AppTab::Explorer
-            && self.state.viewMode_is_grid_fullscreen();
+        let want_fs = match &self.state.video {
+            Some(video) => video.full_screen,
+            None => {
+                self.state.active_tab == AppTab::Explorer
+                    && self.state.viewMode_is_grid_fullscreen()
+            }
+        };
         if self.tour.is_none() && want_fs != self.last_fullscreen_sent {
             self.last_fullscreen_sent = want_fs;
             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(want_fs));
@@ -457,6 +470,13 @@ impl eframe::App for DesktopApp {
             tour::advance(self, ctx);
             return;
         }
+
+        if self.state.video.is_some() {
+            render_video_player(ctx, &mut self.state, &mut self.video_screen);
+            tour::advance(self, ctx);
+            return;
+        }
+        self.video_screen = VideoScreen::default();
 
         if self.state.image_viewer.is_some() {
             render_image_viewer(ctx, &mut self.state, &self.textures, &self.viewer_textures);

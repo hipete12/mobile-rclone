@@ -267,6 +267,16 @@ fn appearance(ui: &mut Ui, state: &mut DesktopAppState) {
     if builtin != state.use_builtin_image_viewer {
         state.set_use_builtin_image_viewer(builtin);
     }
+    let mut player = state.use_builtin_video_player;
+    switch_row(
+        ui,
+        &mut player,
+        "Use the built-in video player",
+        Some("Needs ffmpeg on this computer. When off, videos open in another app."),
+    );
+    if player != state.use_builtin_video_player {
+        state.set_use_builtin_video_player(player);
+    }
     ui.add_space(SPACE_MD - SPACE_SM);
 }
 

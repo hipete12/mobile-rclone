@@ -32,6 +32,7 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -42,6 +43,7 @@ import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -110,6 +112,26 @@ data class ImageViewerState(
     val currentEntry: FileEntry? get() = entries.getOrNull(currentIndex)
 }
 
+/** The video in the built-in player. */
+data class VideoPlayerState(
+    val remote: String,
+    val entry: FileEntry,
+    /** The small copy in the media cache, if there is one that can be played. */
+    val copy: FileEntry? = null,
+    val showCopy: Boolean = false,
+    /** Null until the stream is ready. */
+    val stream: StreamRegistration? = null,
+    /** Where the player starts. */
+    val startMs: Long = 0,
+    /** Loaded parts of the file, from 0 to 1. */
+    val loaded: List<ClosedFloatingPointRange<Float>> = emptyList(),
+    /** The stream could not be started. */
+    val error: String? = null
+) {
+    /** The file that is played. */
+    val source: FileEntry get() = copy?.takeIf { showCopy } ?: entry
+}
+
 data class MainUiState(
     val isInitializing: Boolean = true,
     val activeTab: AppTab = AppTab.EXPLORER,
@@ -129,6 +151,8 @@ data class MainUiState(
     val isGridFullScreen: Boolean = false,
     val useBuiltinImageViewer: Boolean = true,
     val imageViewer: ImageViewerState? = null,
+    val useBuiltinVideoPlayer: Boolean = true,
+    val videoPlayer: VideoPlayerState? = null,
     val mediaCacheConfig: MediaCacheConfig = MediaCacheConfig(),
     val folderCacheStatus: FolderCacheStatus? = null,
     val backgroundCacheStatus: BackgroundCacheStatus = BackgroundCacheStatus(),
@@ -161,6 +185,18 @@ data class MainUiState(
 
     /** Whether small copies are kept in this folder of the current remote. */
     fun cachesFolder(path: String): Boolean = !isOnThisDevice && mediaCacheConfig.caches(currentRemote, path)
+
+    /** The copy of a picture or video in the media cache of the open folder. */
+    fun cachedCopy(entry: FileEntry): FileEntry? {
+        val record = currentFolderCacheManifest.entries[entry.name]?.takeIf { it.cachedFileName.isNotBlank() } ?: return null
+        return entry.copy(
+            name = record.cachedFileName,
+            path = RcloneConfigHelper.joinPath(RcloneConfigHelper.mediaCacheDirPath(currentPath), record.cachedFileName),
+            size = if (record.cachedSize > 0) record.cachedSize else entry.size,
+            mimeType = record.cachedMimeType.ifBlank { entry.mimeType },
+            modTimeMillis = if (record.updatedAtMillis > 0) record.updatedAtMillis else entry.modTimeMillis
+        )
+    }
 
     /** Files are being uploaded, downloaded, copied or moved. */
     val isTransferring: Boolean
@@ -220,6 +256,8 @@ class MainController(
     private val uploadQueueManager: UploadQueueManager? = null,
     initialUseBuiltinImageViewer: Boolean = true,
     private val onUseBuiltinImageViewerChanged: (Boolean) -> Unit = {},
+    initialUseBuiltinVideoPlayer: Boolean = true,
+    private val onUseBuiltinVideoPlayerChanged: (Boolean) -> Unit = {},
     initialThemeMode: AppThemeMode = AppThemeMode.SYSTEM,
     private val onThemeModeChanged: (AppThemeMode) -> Unit = {},
     /** Where files are downloaded to when they are opened in another app. */
@@ -232,6 +270,7 @@ class MainController(
             themeMode = initialThemeMode,
             gridConfig = initialGridConfig.normalized(),
             useBuiltinImageViewer = initialUseBuiltinImageViewer,
+            useBuiltinVideoPlayer = initialUseBuiltinVideoPlayer,
             mediaCacheConfig = initialMediaCacheConfig.normalized(),
             uploadBatches = uploadQueueManager?.batches?.value ?: emptyList()
         )
@@ -240,6 +279,7 @@ class MainController(
 
     /** Where a download of the streamed file would be. */
     private var streamedFile: File? = null
+    private var videoJob: Job? = null
 
     private val _events = MutableSharedFlow<UiEvent>(extraBufferCapacity = 16)
     val events: SharedFlow<UiEvent> = _events.asSharedFlow()
@@ -276,7 +316,7 @@ class MainController(
             }
             // The media cache waits while files are transferred or a video plays.
             scope.launch {
-                _state.map { it.activeStream != null }.distinctUntilChanged()
+                _state.map { it.activeStream != null || it.videoPlayer != null }.distinctUntilChanged()
                     .collect { scheduler.setPaused(CachePause.PLAYBACK, it) }
             }
             scope.launch {
@@ -1077,6 +1117,75 @@ class MainController(
         onUseBuiltinImageViewerChanged(enabled)
     }
 
+    fun setUseBuiltinVideoPlayer(enabled: Boolean) {
+        _state.update { it.copy(useBuiltinVideoPlayer = enabled) }
+        onUseBuiltinVideoPlayerChanged(enabled)
+    }
+
+    /** Plays a video in the app. The small copy is used where the settings prefer it. */
+    fun openVideoPlayer(entry: FileEntry, forceOriginal: Boolean = false) {
+        val snap = _state.value
+        val copy = snap.cachedCopy(entry)?.takeIf(RcloneConfigHelper::isVideoEntry)
+        val preferCopy = !forceOriginal && snap.mediaCacheConfig.enabled && snap.mediaCacheConfig.preferCachedWhenOpening
+        loadVideo(VideoPlayerState(snap.currentRemote, entry, copy, showCopy = preferCopy && copy != null))
+    }
+
+    /** Goes on with the original instead of the small copy, or the other way round. */
+    fun switchVideoCopy(positionMs: Long) {
+        val video = _state.value.videoPlayer ?: return
+        loadVideo(video.copy(showCopy = !video.showCopy, startMs = positionMs))
+    }
+
+    /** Where to go on should Android build the screen anew. */
+    fun rememberVideoPosition(positionMs: Long) = updateVideo { it.copy(startMs = positionMs) }
+
+    fun retryVideo() {
+        _state.value.videoPlayer?.let(::loadVideo)
+    }
+
+    /** Closes the player, which also ends the stream and drops everything it had loaded. */
+    fun closeVideoPlayer() {
+        if (_state.value.videoPlayer == null) return
+        videoJob?.cancel()
+        _state.update { it.copy(videoPlayer = null) }
+        stopActiveStream(silent = true)
+    }
+
+    private fun loadVideo(video: VideoPlayerState) {
+        videoJob?.cancel()
+        stopActiveStream(silent = true)
+        _state.update { it.copy(videoPlayer = video.copy(stream = null, loaded = emptyList(), error = null)) }
+        videoJob = scope.launch {
+            // Not cancelled half way, or a stream could stay open that nobody knows of.
+            val result = withContext(NonCancellable) {
+                runCatching { backend.registerStream(video.remote, video.source.path) }
+            }
+            val stream = result.getOrElse { err ->
+                ensureActive()
+                updateVideo { it.copy(error = err.message ?: "The file can't be read.") }
+                return@launch
+            }
+            if (!isActive) {
+                withContext(NonCancellable) { runCatching { backend.revokeStream(stream.token) } }
+                return@launch
+            }
+            _state.update { it.copy(activeStream = stream, videoPlayer = it.videoPlayer?.copy(stream = stream)) }
+            while (true) {
+                val status = runCatching { backend.streamStatus(stream.token) }.getOrNull()
+                ensureActive()
+                if (status != null && status.size > 0) {
+                    val parts = status.loaded.filter { it.size == 2 }
+                        .map { (from, to) -> from.toFloat() / status.size..to.toFloat() / status.size }
+                    updateVideo { if (it.loaded == parts) it else it.copy(loaded = parts) }
+                }
+                delay(VIDEO_POLL_MS)
+            }
+        }
+    }
+
+    private fun updateVideo(change: (VideoPlayerState) -> VideoPlayerState) =
+        _state.update { s -> s.videoPlayer?.let { s.copy(videoPlayer = change(it)) } ?: s }
+
     fun openImageViewer(entry: FileEntry, forceOriginal: Boolean = false) {
         val snap = _state.value
         val images = snap.visibleEntries.filter { !it.isDir && RcloneConfigHelper.isImageEntry(it) }
@@ -1189,30 +1298,19 @@ class MainController(
             return
         }
 
-        val remote = stateSnap.currentRemote
-        val targetEntry = if (!forceOriginal &&
-            stateSnap.mediaCacheConfig.enabled &&
-            stateSnap.mediaCacheConfig.preferCachedWhenOpening
+        if (RcloneConfigHelper.isVideoEntry(entry) &&
+            stateSnap.useBuiltinVideoPlayer &&
+            forcedStrategy == null &&
+            !alwaysChoose
         ) {
-            val cachedRecord = stateSnap.currentFolderCacheManifest.entries[entry.name]
-            if (cachedRecord != null && cachedRecord.cachedFileName.isNotBlank()) {
-                val cachedPath = RcloneConfigHelper.joinPath(
-                    RcloneConfigHelper.mediaCacheDirPath(stateSnap.currentPath),
-                    cachedRecord.cachedFileName
-                )
-                entry.copy(
-                    name = cachedRecord.cachedFileName,
-                    path = cachedPath,
-                    size = if (cachedRecord.cachedSize > 0) cachedRecord.cachedSize else entry.size,
-                    mimeType = cachedRecord.cachedMimeType.ifBlank { entry.mimeType },
-                    modTimeMillis = if (cachedRecord.updatedAtMillis > 0) cachedRecord.updatedAtMillis else entry.modTimeMillis
-                )
-            } else {
-                entry
-            }
-        } else {
-            entry
+            openVideoPlayer(entry, forceOriginal)
+            return
         }
+
+        val remote = stateSnap.currentRemote
+        val preferCopy = !forceOriginal && stateSnap.mediaCacheConfig.enabled &&
+            stateSnap.mediaCacheConfig.preferCachedWhenOpening
+        val targetEntry = (if (preferCopy) stateSnap.cachedCopy(entry) else null) ?: entry
 
         val strategy = forcedStrategy ?: RcloneConfigHelper.chooseOpenStrategy(targetEntry)
         when (strategy) {
@@ -1474,5 +1572,6 @@ class MainController(
 
     private companion object {
         const val TRANSFER_POLL_MS = 1000L
+        const val VIDEO_POLL_MS = 500L
     }
 }

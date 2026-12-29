@@ -1,3 +1,4 @@
+pub mod audio_out;
 pub mod backend;
 pub mod cache_scheduler;
 pub mod external_open;
@@ -10,3 +11,4 @@ pub mod theme;
 pub mod thumbnail_cache;
 pub mod ui;
 pub mod vault_seed;
+pub mod video_player;

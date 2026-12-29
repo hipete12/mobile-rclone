@@ -135,7 +135,10 @@ data class StreamStatus(
     val known: Boolean = false,
     @SerialName("active_requests") val activeRequests: Int = 0,
     /** No player seems to use the stream any more. */
-    val ended: Boolean = false
+    val ended: Boolean = false,
+    /** Parts that can be played without waiting, as start and end (exclusive) in bytes. */
+    val loaded: List<List<Long>> = emptyList(),
+    val size: Long = 0
 )
 
 @Serializable

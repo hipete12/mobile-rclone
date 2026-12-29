@@ -1,5 +1,6 @@
 package com.mobilerclone.ui
 
+import com.mobilerclone.cache.MediaCacheConfig
 import com.mobilerclone.rclone.BackendTemplate
 import com.mobilerclone.rclone.ClipboardMode
 import com.mobilerclone.rclone.CryptSetupRequest
@@ -17,12 +18,15 @@ import com.mobilerclone.rclone.RcloneException
 import com.mobilerclone.rclone.RemoteInfo
 import com.mobilerclone.rclone.SecuritySummary
 import com.mobilerclone.rclone.StreamRegistration
+import com.mobilerclone.rclone.StreamStatus
 import com.mobilerclone.rclone.TransferJob
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.advanceUntilIdle
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -267,6 +271,10 @@ class FakeRcloneBackend : RcloneBackend {
         )
     }
 
+    override suspend fun streamStatus(token: String) = StreamStatus(
+        known = token in activeStreams, activeRequests = 1, loaded = listOf(listOf(0, 2)), size = 4
+    )
+
     override suspend fun revokeStream(token: String) {
         activeStreams.remove(token)
     }
@@ -445,7 +453,7 @@ class MainControllerTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
         val collectorDispatcher = kotlinx.coroutines.test.UnconfinedTestDispatcher(testScheduler)
         val fake = FakeRcloneBackend()
-        val controller = MainController(fake, dispatcher = dispatcher)
+        val controller = MainController(fake, dispatcher = dispatcher, initialUseBuiltinVideoPlayer = false)
 
         val receivedEvents = mutableListOf<UiEvent>()
         val collectJob = launch(collectorDispatcher) {
@@ -831,7 +839,8 @@ class MainControllerTest {
         val fake = FakeRcloneBackend()
         var stopped = 0
         val controller = MainController(
-            fake, dispatcher = dispatcher, openCacheDir = openCache, onStreamStopped = { stopped++ }
+            fake, dispatcher = dispatcher, openCacheDir = openCache, onStreamStopped = { stopped++ },
+            initialUseBuiltinVideoPlayer = false
         )
         controller.start()
         advanceUntilIdle()
@@ -869,6 +878,63 @@ class MainControllerTest {
         waitForDelete()
         controller.dispose()
         openCache.deleteRecursively()
+    }
+
+    @Test
+    fun `built-in player streams the original or the small copy and ends each stream`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val fake = FakeRcloneBackend()
+        var saved: Boolean? = null
+        val controller = MainController(
+            fake, dispatcher = dispatcher, onUseBuiltinVideoPlayerChanged = { saved = it },
+            initialMediaCacheConfig = MediaCacheConfig(enabled = true, preferCachedWhenOpening = true)
+        )
+        controller.start()
+        advanceUntilIdle()
+        controller.navigateToPath("Movies")
+        advanceUntilIdle()
+        val video = controller.state.value.entries.first { it.name == "demo.mp4" }
+
+        // Closed before the stream is ready: nothing stays behind.
+        controller.openFile(video)
+        assertEquals(video, controller.state.value.videoPlayer?.source)
+        controller.closeVideoPlayer()
+        advanceUntilIdle()
+        assertEquals(null, controller.state.value.videoPlayer)
+        assertEquals(0, fake.activeStreams.size)
+
+        controller.openFile(video)
+        runCurrent()
+        val stream = controller.state.value.videoPlayer!!.stream!!
+        assertEquals(stream, controller.state.value.activeStream)
+        assertEquals(listOf(stream.token), fake.activeStreams.toList())
+        advanceTimeBy(1_100)
+        assertEquals(listOf(0f..0.5f), controller.state.value.videoPlayer!!.loaded)
+
+        // There is no copy yet, so this only starts over at the same place.
+        controller.switchVideoCopy(positionMs = 42_000)
+        runCurrent()
+        val next = controller.state.value.videoPlayer!!
+        assertEquals(42_000, next.startMs)
+        assertEquals(video, next.source)
+        assertEquals(listOf(next.stream!!.token), fake.activeStreams.toList())
+
+        controller.closeVideoPlayer()
+        advanceUntilIdle()
+        assertEquals(null, controller.state.value.activeStream)
+        assertEquals(0, fake.activeStreams.size)
+
+        // Turned off, or for another app: streamed to that app as before.
+        controller.openFile(video, alwaysChoose = true)
+        advanceUntilIdle()
+        assertEquals(null, controller.state.value.videoPlayer)
+        assertEquals(1, fake.activeStreams.size)
+        controller.setUseBuiltinVideoPlayer(false)
+        assertEquals(false, saved)
+        controller.openFile(video)
+        advanceUntilIdle()
+        assertEquals(null, controller.state.value.videoPlayer)
+        controller.dispose()
     }
 
     @Test

@@ -57,6 +57,7 @@ import com.mobilerclone.ui.TransfersScreen
 import com.mobilerclone.ui.UiEvent
 import com.mobilerclone.ui.theme.AppThemeMode
 import com.mobilerclone.ui.theme.MobileRcloneTheme
+import com.mobilerclone.ui.video.VideoPlayerScreen
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -91,6 +92,7 @@ class MainActivity : ComponentActivity() {
             ?: MediaCacheConfig()
 
         val savedUseBuiltinImageViewer = prefs.getBoolean(KEY_USE_BUILTIN_IMAGE_VIEWER, true)
+        val savedUseBuiltinVideoPlayer = prefs.getBoolean(KEY_USE_BUILTIN_VIDEO_PLAYER, true)
         val savedThemeMode = prefs.getString(KEY_THEME_MODE, null)
             ?.let { raw -> runCatching { AppThemeMode.valueOf(raw) }.getOrNull() }
             ?: AppThemeMode.SYSTEM
@@ -143,6 +145,10 @@ class MainActivity : ComponentActivity() {
                 onUseBuiltinImageViewerChanged = { enabled ->
                     prefs.edit().putBoolean(KEY_USE_BUILTIN_IMAGE_VIEWER, enabled).apply()
                 },
+                initialUseBuiltinVideoPlayer = savedUseBuiltinVideoPlayer,
+                onUseBuiltinVideoPlayerChanged = { enabled ->
+                    prefs.edit().putBoolean(KEY_USE_BUILTIN_VIDEO_PLAYER, enabled).apply()
+                },
                 initialThemeMode = savedThemeMode,
                 onThemeModeChanged = { mode ->
                     prefs.edit().putString(KEY_THEME_MODE, mode.name).apply()
@@ -156,8 +162,8 @@ class MainActivity : ComponentActivity() {
         setContent {
             val state by controller.state.collectAsState()
             val isDark = state.themeMode.resolveDark(isSystemInDarkTheme())
-            // The image viewer is black in both themes, so it always gets light system bar icons.
-            val darkBars = isDark || state.imageViewer != null
+            // Pictures and videos are shown on black in both themes, with light system bar icons.
+            val darkBars = isDark || state.imageViewer != null || state.videoPlayer != null
             LaunchedEffect(darkBars) {
                 val style = SystemBarStyle.auto(Color.TRANSPARENT, Color.TRANSPARENT) { darkBars }
                 enableEdgeToEdge(statusBarStyle = style, navigationBarStyle = style)
@@ -239,7 +245,10 @@ class MainActivity : ComponentActivity() {
 
     // Also reached when the list of players is closed without choosing one.
     override fun onPause() {
-        if (::controller.isInitialized && controller.state.value.activeStream != null) {
+        // The built-in player pauses instead, and keeps its stream.
+        val external = ::controller.isInitialized &&
+            controller.state.value.run { activeStream != null && videoPlayer == null }
+        if (external) {
             leftActivityWhileStreaming = true
         }
         super.onPause()
@@ -257,6 +266,7 @@ class MainActivity : ComponentActivity() {
         activityScope.cancel()
         if (isFinishing && !isChangingConfigurations) {
             if (::controller.isInitialized) {
+                controller.closeVideoPlayer()
                 controller.stopActiveStream(silent = true)
             }
             TransferAndStreamService.stopStream(this)
@@ -391,6 +401,7 @@ class MainActivity : ComponentActivity() {
         private const val KEY_GRID_SHOW_LABELS = "grid_show_labels"
         private const val KEY_MEDIA_CACHE_CONFIG_JSON = "media_cache_config_json"
         private const val KEY_USE_BUILTIN_IMAGE_VIEWER = "use_builtin_image_viewer"
+        private const val KEY_USE_BUILTIN_VIDEO_PLAYER = "use_builtin_video_player"
         private const val KEY_THEME_MODE = "theme_mode"
 
         private const val STATE_ACTIVE_TAB = "state_active_tab"
@@ -511,7 +522,8 @@ internal fun MobileRcloneRoot(
         }
     }
 
-    val isImmersiveGrid = state.activeTab == AppTab.EXPLORER &&
+    val isImmersiveGrid = state.videoPlayer == null &&
+        state.activeTab == AppTab.EXPLORER &&
         state.viewMode == ExplorerViewMode.GRID &&
         state.isGridFullScreen &&
         state.editorDoc == null
@@ -542,12 +554,14 @@ internal fun MobileRcloneRoot(
     BackHandler(
         enabled = state.progressDetailTarget != null ||
             state.imageViewer != null ||
+            state.videoPlayer != null ||
             state.editorDoc != null ||
             isImmersiveGrid ||
             (state.activeTab == AppTab.EXPLORER && state.currentPath.isNotEmpty())
     ) {
         when {
             state.progressDetailTarget != null -> controller.closeProgressDetail()
+            state.videoPlayer != null -> controller.closeVideoPlayer()
             state.imageViewer != null -> controller.closeImageViewer()
             state.editorDoc != null -> controller.closeEditor()
             state.activeTab == AppTab.EXPLORER && state.currentPath.isNotEmpty() -> controller.navigateUp()
@@ -557,6 +571,11 @@ internal fun MobileRcloneRoot(
 
     if (state.isInitializing) {
         LoadingScreen()
+        return
+    }
+
+    state.videoPlayer?.let { video ->
+        VideoPlayerScreen(video, controller)
         return
     }
 

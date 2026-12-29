@@ -5,18 +5,21 @@ use crate::helpers::{
     is_image_entry, is_inside_media_cache_path, is_valid_remote_name, is_video_entry, join_path,
     media_cache_dir_path, parent_path, validate_endpoint_url,
 };
-use crate::media_cache::{FolderMediaCacheManager, PriorityMediaCacheScheduler};
+use crate::media_cache::{
+    FolderMediaCacheManager, MediaCompressionEngine, PriorityMediaCacheScheduler, RustMediaCompressor,
+};
 use crate::models::{
     AppTab, BackendSchema, BackendTemplate, BackgroundCacheStatus, CachePause, ClipboardEntry, ClipboardMode,
     ClipboardState, CryptSetupRequest, DesktopBatchItem, DesktopSettings, DesktopTransferBatch,
     EditorDocument, EntropyEstimate, ExplorerViewMode, FileEntry, FolderCacheStatus,
     GeneratedSecret, GridViewConfig, ImageViewerState, MediaCacheConfig, MediaCacheManifest,
     OpenStrategy, ProgressDetailTarget, RemoteInfo, SecuritySummary, SortOrder,
-    StreamRegistration, ThemeMode, TransferBatchDirection, TransferBatchItemStatus,
+    StreamRegistration, StreamStatus, ThemeMode, TransferBatchDirection, TransferBatchItemStatus,
     TransferBatchStatus, TransferJob, ValidationResult, LOCAL_REMOTE, MAX_PARALLEL_FILES,
 };
 use crate::thumbnail_cache::{decode_sampled_image, DecodedThumb, ThumbnailCache};
 use crate::vault_seed::DesktopPaths;
+use crate::video_player::VideoPlayer;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -110,6 +113,14 @@ pub enum AppMessage {
     StreamEnded {
         token: String,
     },
+    VideoStreamReady {
+        request: u64,
+        result: Result<StreamRegistration, String>,
+    },
+    VideoStreamStatus {
+        token: String,
+        status: StreamStatus,
+    },
     LocalPickerLoaded {
         path: String,
         entries: Result<Vec<FileEntry>, String>,
@@ -160,6 +171,34 @@ impl UndoAction {
             }
             Self::CreatedFolder { remote, path } => vec![(remote.clone(), path.clone())],
         }
+    }
+}
+
+/// The video in the built-in player.
+pub struct OpenVideo {
+    pub remote: String,
+    pub entry: FileEntry,
+    /// The small copy in the media cache, if there is one that can be played.
+    pub copy: Option<FileEntry>,
+    pub show_copy: bool,
+    /// `None` until the stream is ready.
+    pub player: Option<VideoPlayer>,
+    /// Where the next player starts, and whether it plays.
+    position: f64,
+    playing: bool,
+    /// Loaded parts of the file, as start and end in bytes, out of `size`.
+    pub loaded: Vec<[i64; 2]>,
+    pub size: i64,
+    pub full_screen: bool,
+    /// The stream could not be started.
+    pub error: Option<String>,
+    request: u64,
+}
+
+impl OpenVideo {
+    /// The file that is played.
+    pub fn source(&self) -> &FileEntry {
+        self.copy.as_ref().filter(|_| self.show_copy).unwrap_or(&self.entry)
     }
 }
 
@@ -259,6 +298,9 @@ pub struct DesktopAppState {
     pub in_flight_thumbs: HashSet<String>,
     pub pending_thumb_uploads: Vec<String>,
     pub use_builtin_image_viewer: bool,
+    pub use_builtin_video_player: bool,
+    pub video: Option<OpenVideo>,
+    video_requests: u64,
     pub image_viewer: Option<ImageViewerState>,
     pub viewer_images: HashMap<String, Option<Arc<DecodedThumb>>>,
     pub in_flight_viewer_images: HashSet<String>,
@@ -406,6 +448,9 @@ impl DesktopAppState {
             in_flight_thumbs: HashSet::new(),
             pending_thumb_uploads: Vec::new(),
             use_builtin_image_viewer: settings.use_builtin_image_viewer,
+            use_builtin_video_player: settings.use_builtin_video_player,
+            video: None,
+            video_requests: 0,
             image_viewer: None,
             viewer_images: HashMap::new(),
             in_flight_viewer_images: HashSet::new(),
@@ -498,6 +543,7 @@ impl DesktopAppState {
             media_cache_config: self.media_cache_config.normalized(),
             default_apps_by_ext: self.default_apps_by_ext.clone(),
             use_builtin_image_viewer: self.use_builtin_image_viewer,
+            use_builtin_video_player: self.use_builtin_video_player,
             theme_mode: self.theme_mode,
             parallel_uploads: self.parallel_uploads(),
             parallel_downloads: self.parallel_downloads(),
@@ -582,6 +628,8 @@ impl DesktopAppState {
     pub fn start(&mut self) {
         self.is_initializing = true;
         self.error_message = None;
+        // Asks the system once, so that the first video opens without a delay.
+        self.rt.spawn_blocking(|| RustMediaCompressor.handles_videos());
         let backend = Arc::clone(&self.backend);
         let paths = self.paths.clone();
         let tx = self.tx.clone();
@@ -721,6 +769,16 @@ impl DesktopAppState {
                 AppMessage::StreamEnded { token } => {
                     if self.active_stream.as_ref().is_some_and(|s| s.token == token) {
                         self.stop_active_stream_silent();
+                    }
+                }
+                AppMessage::VideoStreamReady { request, result } => {
+                    self.on_video_stream_ready(request, result);
+                }
+                AppMessage::VideoStreamStatus { token, status } => {
+                    let current = self.active_stream.as_ref().is_some_and(|s| s.token == token);
+                    if let Some(video) = self.video.as_mut().filter(|_| current) {
+                        video.loaded = status.loaded;
+                        video.size = status.size;
                     }
                 }
                 AppMessage::StreamRegistered {
@@ -1073,7 +1131,7 @@ impl DesktopAppState {
             || self.transfers.iter().any(|t| matches!(t.status.as_str(), "running" | "pending"));
         self.media_cache_scheduler.set_paused(CachePause::Transfer, transferring);
         self.media_cache_scheduler
-            .set_paused(CachePause::Playback, self.active_stream.is_some());
+            .set_paused(CachePause::Playback, self.active_stream.is_some() || self.video.is_some());
     }
 
     pub fn clear_current_folder_cache(&mut self) {
@@ -2616,6 +2674,133 @@ impl DesktopAppState {
         self.persist_settings();
     }
 
+    pub fn set_use_builtin_video_player(&mut self, enabled: bool) {
+        self.use_builtin_video_player = enabled;
+        self.persist_settings();
+    }
+
+    /// Plays a video in the app. The small copy is used where the settings prefer it.
+    pub fn open_video_player(&mut self, entry: FileEntry, force_original: bool) {
+        self.stop_active_stream_silent();
+        let copy = self.cached_copy(&entry).filter(is_video_entry);
+        let prefer = self.media_cache_config.enabled
+            && self.media_cache_config.prefer_cached_when_opening
+            && !force_original;
+        self.video = Some(OpenVideo {
+            remote: self.current_remote.clone(),
+            show_copy: prefer && copy.is_some(),
+            entry,
+            copy,
+            player: None,
+            position: 0.0,
+            playing: true,
+            loaded: Vec::new(),
+            size: 0,
+            full_screen: false,
+            error: None,
+            request: 0,
+        });
+        self.load_video();
+    }
+
+    /// Starts streaming the original or the small copy, at the position of the player before.
+    pub fn load_video(&mut self) {
+        self.stop_active_stream_silent();
+        self.video_requests += 1;
+        let request = self.video_requests;
+        let Some(video) = &mut self.video else { return };
+        if let Some(player) = video.player.take() {
+            video.position = player.position();
+            video.playing = player.is_playing();
+        }
+        video.request = request;
+        video.error = None;
+        video.loaded.clear();
+        let (remote, path) = (video.remote.clone(), video.source().path.clone());
+        let backend = Arc::clone(&self.backend);
+        let tx = self.tx.clone();
+        let notify = self.on_notify.clone();
+        self.rt.spawn(async move {
+            let result = backend.register_stream(&remote, &path).await.map_err(|e| e.to_string());
+            Self::emit_from(&tx, &notify, AppMessage::VideoStreamReady { request, result });
+        });
+    }
+
+    fn on_video_stream_ready(&mut self, request: u64, result: Result<StreamRegistration, String>) {
+        let Some(video) = self.video.as_mut().filter(|v| v.request == request) else {
+            // The player was closed, or shows something else by now.
+            if let Ok(unused) = result {
+                let backend = Arc::clone(&self.backend);
+                self.rt.spawn(async move {
+                    let _ = backend.revoke_stream(&unused.token).await;
+                });
+            }
+            return;
+        };
+        let registration = match result {
+            Ok(registration) => registration,
+            Err(message) => {
+                video.error = Some(message);
+                return;
+            }
+        };
+        let mut player = VideoPlayer::open(&registration.url, video.position, [1280.0, 720.0]);
+        player.set_playing(video.playing);
+        video.player = Some(player);
+        let token = registration.token.clone();
+        self.active_stream = Some(registration);
+
+        let backend = Arc::clone(&self.backend);
+        let tx = self.tx.clone();
+        let notify = self.on_notify.clone();
+        self.rt.spawn(async move {
+            let mut before = Vec::new();
+            loop {
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                match backend.stream_status(&token).await {
+                    Ok(status) if !status.known => return,
+                    Ok(status) if status.loaded != before => {
+                        before = status.loaded.clone();
+                        let token = token.clone();
+                        Self::emit_from(&tx, &notify, AppMessage::VideoStreamStatus { token, status });
+                    }
+                    _ => {}
+                }
+            }
+        });
+    }
+
+    /// Closes the player, which also ends the stream and drops everything it had loaded.
+    pub fn close_video_player(&mut self) {
+        if self.video.take().is_some() {
+            self.stop_active_stream_silent();
+        }
+    }
+
+    /// The copy of a picture or video in the media cache of the open folder.
+    fn cached_copy(&self, entry: &FileEntry) -> Option<FileEntry> {
+        let rec = self.current_folder_cache_manifest.entries.get(&entry.name)?;
+        if rec.cached_file_name.is_empty() {
+            return None;
+        }
+        Some(FileEntry {
+            name: rec.cached_file_name.clone(),
+            path: join_path(&media_cache_dir_path(&self.current_path), &rec.cached_file_name),
+            size: if rec.cached_size > 0 { rec.cached_size } else { entry.size },
+            mime_type: if rec.cached_mime_type.is_empty() {
+                entry.mime_type.clone()
+            } else {
+                rec.cached_mime_type.clone()
+            },
+            mod_time_millis: if rec.updated_at_millis > 0 {
+                rec.updated_at_millis
+            } else {
+                entry.mod_time_millis
+            },
+            is_dir: false,
+        })
+    }
+
     pub fn viewer_image_key(&self, remote: &str, entry: &FileEntry, cached_path: Option<&str>) -> String {
         let suffix = cached_path.unwrap_or("orig");
         format!(
@@ -3003,45 +3188,22 @@ impl DesktopAppState {
             self.open_image_viewer(entry, false);
             return;
         }
-        let target_entry = if !force_original
-            && self.media_cache_config.enabled
-            && self.media_cache_config.prefer_cached_when_opening
+        if is_video_entry(&entry)
+            && self.use_builtin_video_player
+            && forced_strategy.is_none()
+            && !always_choose
+            // "Always use this app" goes first.
+            && !self.default_apps_by_ext.contains_key(&file_extension_lower(&entry.name))
+            && RustMediaCompressor.handles_videos()
         {
-            if let Some(rec) = self.current_folder_cache_manifest.entries.get(&entry.name) {
-                if !rec.cached_file_name.is_empty() {
-                    let cached_path = join_path(
-                        &media_cache_dir_path(&self.current_path),
-                        &rec.cached_file_name,
-                    );
-                    FileEntry {
-                        name: rec.cached_file_name.clone(),
-                        path: cached_path,
-                        size: if rec.cached_size > 0 {
-                            rec.cached_size
-                        } else {
-                            entry.size
-                        },
-                        mime_type: if rec.cached_mime_type.is_empty() {
-                            entry.mime_type.clone()
-                        } else {
-                            rec.cached_mime_type.clone()
-                        },
-                        mod_time_millis: if rec.updated_at_millis > 0 {
-                            rec.updated_at_millis
-                        } else {
-                            entry.mod_time_millis
-                        },
-                        is_dir: false,
-                    }
-                } else {
-                    entry
-                }
-            } else {
-                entry
-            }
-        } else {
-            entry
-        };
+            self.open_video_player(entry, force_original);
+            return;
+        }
+        let prefer_copy = !force_original
+            && self.media_cache_config.enabled
+            && self.media_cache_config.prefer_cached_when_opening;
+        let copy = if prefer_copy { self.cached_copy(&entry) } else { None };
+        let target_entry = copy.unwrap_or(entry);
 
         let strategy = forced_strategy.unwrap_or_else(|| choose_open_strategy(&target_entry));
         let remote = self.current_remote.clone();

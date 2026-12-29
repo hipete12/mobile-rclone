@@ -217,6 +217,17 @@ pub fn media_cache_dir_path(folder_path: &str) -> String {
     join_path(folder_path, MEDIA_CACHE_DIR_NAME)
 }
 
+/// A time in a video, for example `4:05` or `1:02:03`.
+pub fn format_clock(seconds: f64) -> String {
+    let all = seconds.max(0.0) as u64;
+    let (h, m, s) = (all / 3600, all / 60 % 60, all % 60);
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m}:{s:02}")
+    }
+}
+
 pub fn choose_open_strategy(entry: &FileEntry) -> OpenStrategy {
     if is_text_entry(entry) {
         return OpenStrategy::InAppTextEditor;

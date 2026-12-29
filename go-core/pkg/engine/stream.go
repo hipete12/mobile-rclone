@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"path"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
@@ -39,6 +40,8 @@ type streamTarget struct {
 	ctx      context.Context
 	cancel   context.CancelFunc
 	usage    *streamUsage
+	// Files on this device need no buffer.
+	buffer *streamBuffer
 }
 
 // A player that seeks closes its request and opens the next one right away, so a request that
@@ -99,6 +102,10 @@ type StreamStatus struct {
 	ActiveRequests int  `json:"active_requests"`
 	// Ended is true when no player seems to use the stream any more.
 	Ended bool `json:"ended"`
+	// Loaded lists the parts of the file that can be played without waiting, as start and end
+	// (exclusive) in bytes.
+	Loaded [][2]int64 `json:"loaded,omitempty"`
+	Size   int64      `json:"size"`
 }
 
 // StreamStatus reports whether a player still uses the stream.
@@ -113,7 +120,14 @@ func (e *Engine) StreamStatus(token string) StreamStatus {
 	if !ok {
 		return StreamStatus{Ended: true}
 	}
-	return target.usage.status(time.Now())
+	status := target.usage.status(time.Now())
+	status.Size = target.size
+	if target.buffer != nil {
+		status.Loaded = target.buffer.loaded()
+	} else if target.size > 0 && e.isLocalStorage(target.remote, nil) {
+		status.Loaded = [][2]int64{{0, target.size}}
+	}
+	return status
 }
 
 // StreamServer serves remote files (including crypt remotes) over 127.0.0.1 with full
@@ -173,6 +187,11 @@ func (e *Engine) RegisterStream(ctx context.Context, remote, relPath string) (*S
 
 	streamCtx, streamCancel := context.WithCancel(context.Background())
 
+	var buffer *streamBuffer
+	if obj.Size() > 0 && !e.isLocalStorage(remote, nil) {
+		buffer = newStreamBuffer(streamCtx, obj.Size(), streamBufferBlocks(), e.streamOpener(remote, clean, obj))
+	}
+
 	srv.mu.Lock()
 	srv.targets[token] = streamTarget{
 		remote:   remote,
@@ -184,6 +203,7 @@ func (e *Engine) RegisterStream(ctx context.Context, remote, relPath string) (*S
 		ctx:      streamCtx,
 		cancel:   streamCancel,
 		usage:    &streamUsage{last: time.Now()},
+		buffer:   buffer,
 	}
 	srv.mu.Unlock()
 
@@ -195,6 +215,36 @@ func (e *Engine) RegisterStream(ctx context.Context, remote, relPath string) (*S
 		Size:     obj.Size(),
 		FileName: fileName,
 	}, nil
+}
+
+// streamOpener opens the file at any position. An object of rclone must not be opened twice at the
+// same time, so another one is looked up when all known ones are busy.
+func (e *Engine) streamOpener(
+	remote, relPath string, first fs.Object,
+) func(ctx context.Context, start int64) (io.ReadCloser, error) {
+	size := first.Size()
+	var mu sync.Mutex
+	idle := []fs.Object{first}
+	return func(ctx context.Context, start int64) (io.ReadCloser, error) {
+		var obj fs.Object
+		mu.Lock()
+		if n := len(idle); n > 0 {
+			obj, idle = idle[n-1], idle[:n-1]
+		}
+		mu.Unlock()
+		if obj == nil {
+			var err error
+			if obj, err = e.getObject(ctx, remote, relPath); err != nil {
+				return nil, err
+			}
+		}
+		defer func() {
+			mu.Lock()
+			defer mu.Unlock()
+			idle = append(idle, obj)
+		}()
+		return obj.Open(ctx, &fs.RangeOption{Start: start, End: size - 1})
+	}
 }
 
 // RevokeStream invalidates a streaming token and cancels any active range read for that stream.
@@ -213,6 +263,10 @@ func (e *Engine) RevokeStream(token string) {
 	srv.mu.Unlock()
 	if exists && target.cancel != nil {
 		target.cancel()
+	}
+	if exists && target.buffer != nil {
+		// Give the memory of the buffer back to the system now, not at some later time.
+		time.AfterFunc(time.Second, debug.FreeOSMemory)
 	}
 }
 
@@ -316,13 +370,26 @@ func (s *StreamServer) handleStream(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	obj, err := s.engine.getObject(ctx, target.remote, target.relPath)
-	if err != nil {
-		http.Error(w, fmt.Sprintf("open remote object: %v", err), http.StatusBadGateway)
-		return
+	totalSize := target.size
+	open := func(start, end int64) (io.ReadCloser, error) {
+		return target.buffer.reader(ctx, start, end+1), nil
+	}
+	if target.buffer == nil {
+		// Files on this device can change while they are open.
+		obj, err := s.engine.getObject(ctx, target.remote, target.relPath)
+		if err != nil {
+			http.Error(w, fmt.Sprintf("open remote object: %v", err), http.StatusBadGateway)
+			return
+		}
+		totalSize = obj.Size()
+		open = func(start, end int64) (io.ReadCloser, error) {
+			if totalSize <= 0 {
+				return obj.Open(ctx)
+			}
+			return obj.Open(ctx, &fs.RangeOption{Start: start, End: end})
+		}
 	}
 
-	totalSize := obj.Size()
 	w.Header().Set("Content-Type", target.mimeType)
 	w.Header().Set("Accept-Ranges", "bytes")
 	w.Header().Set("Cache-Control", "no-store")
@@ -338,7 +405,7 @@ func (s *StreamServer) handleStream(w http.ResponseWriter, r *http.Request) {
 			complete = true
 			return
 		}
-		rc, err := obj.Open(ctx)
+		rc, err := open(0, totalSize-1)
 		if err != nil {
 			http.Error(w, fmt.Sprintf("stream open failed: %v", err), http.StatusBadGateway)
 			return
@@ -367,7 +434,7 @@ func (s *StreamServer) handleStream(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Open ONLY the requested byte range directly from rclone (works natively with crypt too!).
-	rc, err := obj.Open(ctx, &fs.RangeOption{Start: start, End: end})
+	rc, err := open(start, end)
 	if err != nil {
 		http.Error(w, fmt.Sprintf("range open failed: %v", err), http.StatusBadGateway)
 		return
