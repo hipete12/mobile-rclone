@@ -17,7 +17,7 @@ import java.io.File
  * Both filters are comma-separated substrings of `<device>-<theme>` and of the scenario name.
  */
 @RunWith(ParameterizedRobolectricTestRunner::class)
-class UiGalleryTest(private val folder: String, private val device: Device, private val theme: AppThemeMode) {
+class UiGalleryTest(private val id: String, private val device: Device, private val theme: AppThemeMode) {
     @get:Rule
     val rule = createEmptyComposeRule()
 
@@ -25,30 +25,38 @@ class UiGalleryTest(private val folder: String, private val device: Device, priv
     fun render() {
         val out = System.getProperty("ui.shots.dir")
         assumeTrue("Pass -PuiShots to render the gallery", !out.isNullOrBlank())
-        assumeTrue(matches(folder, "ui.shots.device"))
-        val failures = Scenarios.all.filter { matches(it.name, "ui.shots.name") }.mapNotNull { scenario ->
-            val robot = Robot(rule, device)
-            runCatching {
-                robot.launch(scenario, theme)
-            }.also {
-                runCatching { robot.capture(File(out, "$folder/${scenario.name}.png")) }.exceptionOrNull()?.printStackTrace()
-                runCatching { robot.close() }
-            }.exceptionOrNull()?.let { "${scenario.name}: ${it.message?.lineSequence()?.first() ?: it}" }
+        val robot = Robot(rule, device)
+        val scenario = Scenarios.all.first { it.name == id.substringAfter('/') }
+        try {
+            robot.launch(scenario, theme)
+        } finally {
+            robot.capture(File(out, "$id.png"))
+            robot.close()
         }
-        if (failures.isNotEmpty()) throw AssertionError("$folder:\n" + failures.joinToString("\n"))
-    }
-
-    private fun matches(value: String, property: String): Boolean {
-        val filters = System.getProperty(property).orEmpty().split(',').filter { it.isNotBlank() }
-        return filters.isEmpty() || filters.any { it.trim() in value }
     }
 
     companion object {
+        private fun matches(value: String, property: String): Boolean {
+            val filters = System.getProperty(property).orEmpty().split(',').filter { it.isNotBlank() }
+            return filters.isEmpty() || filters.any { it.trim() in value }
+        }
+
         @JvmStatic
         @ParameterizedRobolectricTestRunner.Parameters(name = "{0}")
-        fun parameters(): List<Array<Any>> = Device.ALL.flatMap { device ->
-            listOf(AppThemeMode.DARK, AppThemeMode.LIGHT).map { theme ->
-                arrayOf("${device.id}-${theme.name.lowercase()}", device, theme)
+        fun parameters(): List<Array<Any>> {
+            if (System.getProperty("ui.shots.dir").isNullOrBlank()) {
+                return listOf(arrayOf("disabled", Device.PHONE, AppThemeMode.DARK))
+            }
+            return Device.ALL.flatMap { device ->
+                listOf(AppThemeMode.DARK, AppThemeMode.LIGHT).flatMap { theme ->
+                    val folder = "${device.id}-${theme.name.lowercase()}"
+                    if (!matches(folder, "ui.shots.device")) {
+                        emptyList()
+                    } else {
+                        Scenarios.all.filter { matches(it.name, "ui.shots.name") }
+                            .map { arrayOf("$folder/${it.name}", device, theme) }
+                    }
+                }
             }
         }
     }

@@ -4,13 +4,9 @@ import android.content.pm.ActivityInfo
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
-import android.graphics.HardwareRenderer
 import android.graphics.Insets
 import android.graphics.Paint
-import android.graphics.PixelFormat
-import android.graphics.RenderNode
-import android.hardware.HardwareBuffer
-import android.media.ImageReader
+import android.view.Gravity
 import android.view.View
 import android.view.WindowInsets
 import android.view.WindowManager
@@ -98,6 +94,7 @@ class Robot(private val rule: ComposeTestRule, val device: Device) {
     /** Lets IO work (thumbnails) finish, and recomposition and animations run to the end. */
     fun settle(rounds: Int = 3) = repeat(rounds) {
         Thread.sleep(15)
+        Shadows.shadowOf(android.os.Looper.getMainLooper()).idleFor(50, java.util.concurrent.TimeUnit.MILLISECONDS)
         dispatchInsets()
         rule.waitForIdle()
     }
@@ -115,9 +112,7 @@ class Robot(private val rule: ComposeTestRule, val device: Device) {
 
     /** Clicks the control with this text or content description. A negative [index] counts from the end. */
     fun tap(label: String, index: Int = 0) {
-        val clickable = hasClickAction() and
-            (labelled(label) or androidx.compose.ui.test.hasAnyDescendant(labelled(label)))
-        val target = node(clickable, index)
+        val target = node(hasClickAction() and labelled(label), index)
         runCatching { target.performScrollTo() }
         target.performSemanticsAction(SemanticsActions.OnClick)
         settle()
@@ -172,6 +167,7 @@ class Robot(private val rule: ComposeTestRule, val device: Device) {
                 this.theme = app.applicationInfo.theme
             }
         )
+        androidx.test.espresso.IdlingPolicies.setMasterPolicyTimeout(8, java.util.concurrent.TimeUnit.SECONDS)
         val backend = DemoBackend().apply(scenario.backend)
         controller = MainController(backend, initialThemeMode = theme)
         if (!scenario.initializing) controller.start()
@@ -230,54 +226,45 @@ class Robot(private val rule: ComposeTestRule, val device: Device) {
             .setInsets(WindowInsets.Type.navigationBars(), Insets.of(0, 0, 0, px(device.navBarDp)))
             .setVisible(WindowInsets.Type.systemBars(), true)
             .build()
-        windows().filter(::isFullScreenWindow).forEach { it.dispatchApplyWindowInsets(bars) }
+        windows().take(1).forEach { it.dispatchApplyWindowInsets(bars) }
     }
 
     /** Draws every window (activity, dialogs, menus) in order, then the system bars, into a PNG. */
     fun capture(file: File): Bitmap {
         dispatchInsets()
-        rule.waitForIdle()
+        runCatching { rule.waitForIdle() }
         val w = px(device.widthDp)
         val h = px(device.heightDp)
-        val root = RenderNode("screen").apply { setPosition(0, 0, w, h) }
-        val canvas = root.beginRecording()
+        val bitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        // A software canvas: Compose then clips its layers itself. Elevation shadows are not drawn.
+        val canvas = Canvas(bitmap)
         canvas.drawColor(Color.BLACK)
-        val loc = IntArray(2)
         windows().filter { it.visibility == View.VISIBLE }.forEach { v ->
             val lp = v.layoutParams as? WindowManager.LayoutParams
             if (lp != null && lp.flags and WindowManager.LayoutParams.FLAG_DIM_BEHIND != 0) {
                 canvas.drawColor(Color.argb((lp.dimAmount * 255).toInt(), 0, 0, 0))
             }
-            v.getLocationOnScreen(loc)
+            val (x, y) = position(v, lp, w, h)
             canvas.save()
-            canvas.translate(loc[0].toFloat(), loc[1].toFloat())
+            canvas.translate(x, y)
             v.draw(canvas)
             canvas.restore()
         }
         drawSystemBars(canvas, w, h)
-        root.endRecording()
-
-        val bitmap = ImageReader.newInstance(
-            w, h, PixelFormat.RGBA_8888, 1,
-            HardwareBuffer.USAGE_GPU_COLOR_OUTPUT or HardwareBuffer.USAGE_GPU_SAMPLED_IMAGE
-        ).use { reader ->
-            val renderer = HardwareRenderer()
-            renderer.setSurface(reader.surface)
-            renderer.setLightSourceGeometry(w / 2f, 0f, px(600).toFloat(), px(800).toFloat())
-            renderer.setLightSourceAlpha(0.04f, 0.19f)
-            renderer.setContentRoot(root)
-            renderer.createRenderRequest().syncAndDraw()
-            val image = reader.acquireNextImage()
-            val plane = image.planes[0]
-            val bmp = Bitmap.createBitmap(plane.rowStride / plane.pixelStride, h, Bitmap.Config.ARGB_8888)
-            bmp.copyPixelsFromBuffer(plane.buffer)
-            image.close()
-            renderer.destroy()
-            Bitmap.createBitmap(bmp, 0, 0, w, h)
-        }
         file.parentFile?.mkdirs()
         FileOutputStream(file).use { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }
         return bitmap
+    }
+
+    /** Robolectric leaves every window at 0,0; centred ones (dialogs) are moved to where Android puts them. */
+    private fun position(v: View, lp: WindowManager.LayoutParams?, w: Int, h: Int): Pair<Float, Float> {
+        if (lp != null && lp.gravity == Gravity.CENTER && (v.width < w || v.height < h)) {
+            val top = px(device.statusBarDp)
+            val usable = h - top - px(device.navBarDp)
+            return (w - v.width) / 2f to top + maxOf(0f, (usable - v.height) / 2f)
+        }
+        val loc = IntArray(2).also(v::getLocationOnScreen)
+        return loc[0].toFloat() to loc[1].toFloat()
     }
 
     /** A stand-in clock, battery and gesture pill, so that content under the bars is easy to spot. */
