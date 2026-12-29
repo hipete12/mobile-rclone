@@ -41,6 +41,7 @@ rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "t
 
 [target.'cfg(not(target_os = "linux"))'.dependencies]
 rfd = "0.15"
+cpal = "0.15"
 
 [target.'cfg(windows)'.build-dependencies]
 winres = "0.1"

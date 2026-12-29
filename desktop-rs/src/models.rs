@@ -208,6 +208,9 @@ pub struct StreamStatus {
     pub active_requests: usize,
     /// No player seems to use the stream any more.
     pub ended: bool,
+    /// Parts that can be played without waiting, as start and end (exclusive) in bytes.
+    pub loaded: Vec<[i64; 2]>,
+    pub size: i64,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1088,6 +1091,8 @@ pub struct DesktopSettings {
     pub default_apps_by_ext: HashMap<String, String>,
     #[serde(default = "default_true")]
     pub use_builtin_image_viewer: bool,
+    #[serde(default = "default_true")]
+    pub use_builtin_video_player: bool,
     #[serde(default)]
     pub theme_mode: ThemeMode,
     /// Files uploaded at once, counted over all transfers.
@@ -1105,6 +1110,7 @@ impl Default for DesktopSettings {
             media_cache_config: MediaCacheConfig::default(),
             default_apps_by_ext: HashMap::new(),
             use_builtin_image_viewer: true,
+            use_builtin_video_player: true,
             theme_mode: ThemeMode::Dark,
             parallel_uploads: DEFAULT_PARALLEL_FILES,
             parallel_downloads: DEFAULT_PARALLEL_FILES,

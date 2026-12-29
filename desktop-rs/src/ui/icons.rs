@@ -93,6 +93,9 @@ icons! {
     PLAY = PLAY;
     PAUSE = PAUSE;
     STOP = STOP;
+    REPLAY = ARROW_COUNTER_CLOCKWISE;
+    SKIP_BACK = REWIND;
+    SKIP_AHEAD = FAST_FORWARD;
     STREAM = BROADCAST;
     LINK = LINK_SIMPLE;
     /// Test the connection to a remote.

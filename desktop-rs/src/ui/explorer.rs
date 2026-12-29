@@ -821,6 +821,15 @@ fn render_view_controls(
             state.persist_settings();
             ui.close_menu();
         }
+        let builtin = state.use_builtin_video_player;
+        if MenuItem::new(icons::FILE_VIDEO, "Use built-in video player")
+            .selected(builtin)
+            .show(ui)
+            .clicked()
+        {
+            state.set_use_builtin_video_player(!builtin);
+            ui.close_menu();
+        }
         menu_separator(ui);
         render_undo_and_refresh(ui, state);
     });
@@ -1965,6 +1974,12 @@ fn render_entry_action_menu(
             && clicked(ui, MenuItem::new(icons::FILE_IMAGE, "Open in built-in viewer"))
         {
             state.open_image_viewer(entry.clone(), false);
+        }
+        if is_video_entry(entry)
+            && !state.use_builtin_video_player
+            && clicked(ui, MenuItem::new(icons::FILE_VIDEO, "Play in built-in player"))
+        {
+            state.open_video_player(entry.clone(), false);
         }
         if has_cached && clicked(ui, MenuItem::new(icons::FILE, "Open original (full quality)")) {
             state.open_file(entry.clone(), None, false, true);

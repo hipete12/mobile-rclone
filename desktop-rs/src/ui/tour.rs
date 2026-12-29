@@ -303,6 +303,25 @@ const STATE_STEPS: &[Step] = &[
         app.state.status_message = Some("Saved 年度报告 2026 最终版.pdf (2.3 MB) to /home/user/Downloads".into());
         true
     }),
+    Step::new("84_video_playing.png", |app| open_video(app, "holiday_clip.mp4"))
+        .ready(|app| {
+            let player = app.state.video.as_ref().and_then(|v| v.player.as_ref());
+            player.is_some_and(|p| p.position() > 1.0 || p.error().is_some())
+        }),
+    Step::new("85_video_broken.png", |app| open_video(app, "backup-2026-12-28.tar.gz")).ready(|app| {
+        let player = app.state.video.as_ref().and_then(|v| v.player.as_ref());
+        player.is_some_and(|p| p.error().is_some())
+    }),
+    Step::new("86_video_loading.png", |app| {
+        let opened = open_video(app, "holiday_clip.mp4");
+        app.state.video.as_mut().is_some_and(|video| {
+            // Never becomes ready, and there is a small copy to switch to.
+            video.copy = Some(video.entry.clone());
+            opened
+        })
+    })
+    .frames(1)
+    .ready(|_| true),
     Step::new("60_view_options_menu.png", |_| true).click(&[icons::ADJUST]),
     Step::new("61_grid_no_names.png", |app| {
         let config = GridViewConfig { columns: 7, spacing_px: 0, show_labels: false };
@@ -892,12 +911,21 @@ struct Baseline {
     remotes: Vec<RemoteInfo>,
 }
 
+fn open_video(app: &mut DesktopApp, name: &str) -> bool {
+    let Some(entry) = app.state.entries.iter().find(|e| e.name == name).cloned() else {
+        return false;
+    };
+    app.state.open_video_player(entry, false);
+    true
+}
+
 fn reset(app: &mut DesktopApp, baseline: &Baseline) {
     app.explorer_dialogs = Default::default();
     app.remotes_dialogs = Default::default();
     let s = &mut app.state;
     s.close_editor();
     s.close_image_viewer();
+    s.close_video_player();
     s.exit_grid_view();
     s.active_tab = AppTab::Explorer;
     s.view_mode = ExplorerViewMode::List;

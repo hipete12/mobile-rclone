@@ -699,3 +699,112 @@ fn update_uploads_only_new_and_changed_files() {
     assert_eq!(read("sub/new.txt"), "new file");
     assert_eq!(read("only-remote.txt"), "keep me", "an update must never delete");
 }
+
+#[test]
+fn built_in_video_player_uses_the_cached_copy_and_ends_its_stream() {
+    use mobile_rclone_desktop::backend::{FfiRcloneBackend, RcloneBackend};
+    use mobile_rclone_desktop::media_cache::FolderMediaCacheManager;
+    use mobile_rclone_desktop::models::CachedMediaEntry;
+    use mobile_rclone_desktop::state::DesktopAppState;
+    use mobile_rclone_desktop::thumbnail_cache::ThumbnailCache;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    let tmp = TempDir::new().unwrap();
+    let local = TempDir::new().unwrap();
+    std::fs::create_dir(local.path().join(".img")).unwrap();
+    std::fs::write(local.path().join("trip.mp4"), vec![1u8; 5000]).unwrap();
+    std::fs::write(local.path().join(".img/trip_small.mp4"), vec![2u8; 700]).unwrap();
+    let paths = DesktopPaths::resolve(Some(tmp.path()), Some(local.path()));
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let backend: Arc<dyn RcloneBackend> =
+        Arc::new(FfiRcloneBackend::load(None).expect("load FFI bridge"));
+    let root = Some(local.path().to_path_buf());
+    let thumbs = Arc::new(ThumbnailCache::new(
+        Arc::clone(&backend),
+        &paths.cache_dir,
+        root.clone(),
+        2,
+        16,
+        1024 * 1024,
+    ));
+    let cache = Arc::new(FolderMediaCacheManager::new(
+        Arc::clone(&backend),
+        Arc::new(mobile_rclone_desktop::media_cache::RustMediaCompressor),
+        &paths.cache_dir,
+        root,
+    ));
+    let mut app =
+        DesktopAppState::new(Arc::clone(&backend), paths, rt.handle().clone(), thumbs, cache);
+    let wait = |app: &mut DesktopAppState, what: &str, done: &dyn Fn(&DesktopAppState) -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            app.poll_messages();
+            if done(app) {
+                return;
+            }
+            assert!(Instant::now() < deadline, "never happened: {what}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    app.start();
+    wait(&mut app, "the folder is listed", &|a| {
+        !a.is_initializing && a.entries.iter().any(|e| e.name == "trip.mp4")
+    });
+    let trip = app.entries.iter().find(|e| e.name == "trip.mp4").unwrap().clone();
+
+    // Without a copy the original plays, whatever the settings prefer.
+    app.media_cache_config.enabled = true;
+    app.media_cache_config.prefer_cached_when_opening = true;
+    app.open_video_player(trip.clone(), false);
+    let video = app.video.as_ref().unwrap();
+    assert!(video.copy.is_none() && video.source().name == "trip.mp4");
+    wait(&mut app, "the stream is ready", &|a| a.active_stream.is_some());
+    let first = app.active_stream.clone().unwrap();
+    assert_eq!(first.size, 5000);
+    wait(&mut app, "the loaded parts are known", &|a| {
+        a.video.as_ref().is_some_and(|v| v.loaded == [[0, 5000]] && v.size == 5000)
+    });
+    app.close_video_player();
+    assert!(app.video.is_none() && app.active_stream.is_none());
+    wait(&mut app, "the stream has ended", &|_| {
+        !rt.block_on(backend.stream_status(&first.token)).unwrap().known
+    });
+
+    // With a copy it is used, and can be exchanged for the original.
+    app.current_folder_cache_manifest.entries.insert(
+        "trip.mp4".into(),
+        CachedMediaEntry {
+            cached_file_name: "trip_small.mp4".into(),
+            cached_mime_type: "video/mp4".into(),
+            cached_size: 700,
+            ..Default::default()
+        },
+    );
+    app.open_video_player(trip.clone(), false);
+    wait(&mut app, "the copy is streamed", &|a| a.active_stream.is_some());
+    let copy = app.active_stream.clone().unwrap();
+    assert_eq!(copy.size, 700);
+    app.video.as_mut().unwrap().show_copy = false;
+    app.load_video();
+    wait(&mut app, "the original is streamed", &|a| {
+        a.active_stream.as_ref().is_some_and(|s| s.size == 5000)
+    });
+    wait(&mut app, "the other stream has ended", &|_| {
+        !rt.block_on(backend.stream_status(&copy.token)).unwrap().known
+    });
+
+    // Closed before the stream is ready: nothing may stay behind.
+    app.open_video_player(trip.clone(), true);
+    assert!(!app.video.as_ref().unwrap().show_copy);
+    app.close_video_player();
+    let quiet = Instant::now();
+    wait(&mut app, "some time has passed", &|a| {
+        assert!(a.active_stream.is_none());
+        quiet.elapsed() > Duration::from_millis(300)
+    });
+
+    // Turned off, or with an app that was chosen for this kind of file, videos open elsewhere.
+    app.set_use_builtin_video_player(false);
+    assert!(!app.paths.load_settings().use_builtin_video_player);
+}
