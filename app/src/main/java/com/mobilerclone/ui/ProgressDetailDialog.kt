@@ -1,68 +1,80 @@
 package com.mobilerclone.ui
 
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.filled.Cached
-import androidx.compose.material.icons.filled.Cancel
-import androidx.compose.material.icons.filled.CheckCircle
-import androidx.compose.material.icons.filled.ErrorOutline
-import androidx.compose.material.icons.filled.HourglassEmpty
-import androidx.compose.material.icons.filled.Pause
-import androidx.compose.material.icons.filled.PlayArrow
-import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material.icons.filled.Schedule
-import androidx.compose.material.icons.filled.Stop
-import androidx.compose.material.icons.filled.Sync
-import androidx.compose.material3.AssistChip
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material.icons.outlined.CheckCircle
+import androidx.compose.material.icons.outlined.ErrorOutline
+import androidx.compose.material.icons.outlined.Inventory2
+import androidx.compose.material.icons.outlined.Pause
+import androidx.compose.material.icons.outlined.PlayArrow
+import androidx.compose.material.icons.outlined.Refresh
+import androidx.compose.material.icons.outlined.Schedule
+import androidx.compose.material.icons.outlined.Stop
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
+import com.mobilerclone.rclone.FileEntry
 import com.mobilerclone.rclone.RcloneConfigHelper
 import com.mobilerclone.rclone.TransferJob
+import com.mobilerclone.ui.components.AppCard
+import com.mobilerclone.ui.components.AppDialog
+import com.mobilerclone.ui.components.AppIcons
+import com.mobilerclone.ui.components.AppProgressBar
+import com.mobilerclone.ui.components.BackButton
+import com.mobilerclone.ui.components.DetailRow
+import com.mobilerclone.ui.components.DialogText
+import com.mobilerclone.ui.components.EmptyState
+import com.mobilerclone.ui.components.EqualGrid
+import com.mobilerclone.ui.components.FullScreenDialog
+import com.mobilerclone.ui.components.GhostButton
+import com.mobilerclone.ui.components.IconTile
+import com.mobilerclone.ui.components.PrimaryButton
+import com.mobilerclone.ui.components.ProgressRow
+import com.mobilerclone.ui.components.SectionHeader
+import com.mobilerclone.ui.components.StatusBadge
+import com.mobilerclone.ui.components.TonalButton
+import com.mobilerclone.ui.components.Tone
+import com.mobilerclone.ui.components.color
+import com.mobilerclone.ui.components.entryGlyph
+import com.mobilerclone.ui.theme.Dimens
+import com.mobilerclone.ui.theme.appColors
+import com.mobilerclone.ui.theme.tabular
+import com.mobilerclone.ui.transfers.ErrorText
+import com.mobilerclone.ui.transfers.StatusBadge
+import com.mobilerclone.ui.transfers.StatusSpec
+import com.mobilerclone.ui.transfers.TransferView
+import com.mobilerclone.ui.transfers.toView
 import com.mobilerclone.upload.UploadBatch
+import com.mobilerclone.upload.UploadBatchItem
 import com.mobilerclone.upload.UploadBatchStatus
 import com.mobilerclone.upload.UploadItemStatus
-import kotlinx.coroutines.delay
 import java.text.DateFormat
 import java.util.Date
 import kotlin.math.roundToInt
+import kotlinx.coroutines.delay
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ProgressDetailDialog(
     target: ProgressDetailTarget,
@@ -80,578 +92,438 @@ fun ProgressDetailDialog(
         }
     }
 
-    Dialog(
-        onDismissRequest = onDismiss,
-        properties = DialogProperties(usePlatformDefaultWidth = false)
-    ) {
-        Scaffold(
-            topBar = {
-                TopAppBar(
-                    navigationIcon = {
-                        IconButton(onClick = onDismiss) {
-                            Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
-                        }
-                    },
-                    title = {
-                        Text(
-                            text = when (target) {
-                                is ProgressDetailTarget.Batch -> "Batch Progress"
-                                is ProgressDetailTarget.Job -> "Transfer Progress"
-                                is ProgressDetailTarget.MediaCache -> "Media Cache Progress"
-                            },
-                            style = MaterialTheme.typography.titleMedium,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                )
-            }
-        ) { padding ->
-            when (target) {
-                is ProgressDetailTarget.Batch -> {
-                    val batch = state.uploadBatches.firstOrNull { it.id == target.batchId }
-                    if (batch == null) {
-                        EmptyProgressDetail("This transfer batch is no longer available.", padding)
-                    } else {
-                        BatchProgressDetailBody(
-                            batch = batch,
-                            padding = padding,
-                            controller = controller,
-                            onDismiss = onDismiss
-                        )
-                    }
-                }
-                is ProgressDetailTarget.Job -> {
-                    val job = state.transfers.firstOrNull { it.id == target.jobId }
-                    if (job == null) {
-                        EmptyProgressDetail("This transfer job was cleared.", padding)
-                    } else {
-                        JobProgressDetailBody(
-                            job = job,
-                            padding = padding,
-                            onCancel = { controller.cancelTransfer(job.id) }
-                        )
-                    }
-                }
-                is ProgressDetailTarget.MediaCache -> {
-                    MediaCacheProgressDetailBody(
-                        state = state,
-                        padding = padding,
-                        onStop = { controller.cancelCurrentFolderCacheSync() },
-                        onSyncNow = { controller.syncCurrentFolderCacheNow() },
-                        onOpenSettings = {
-                            onDismiss()
-                            onOpenCacheSettings()
-                        }
-                    )
-                }
-            }
+    when (target) {
+        is ProgressDetailTarget.Batch -> {
+            val batch = state.uploadBatches.firstOrNull { it.id == target.batchId }
+            if (batch == null) GoneDetail(onDismiss) else BatchDetail(batch, controller, onDismiss)
         }
+        is ProgressDetailTarget.Job -> {
+            val job = state.transfers.firstOrNull { it.id == target.jobId }
+            if (job == null) GoneDetail(onDismiss) else JobDetail(job, { controller.cancelTransfer(job.id) }, onDismiss)
+        }
+        is ProgressDetailTarget.MediaCache -> MediaCacheDetail(
+            state = state,
+            onStop = { controller.cancelCurrentFolderCacheSync() },
+            onSyncNow = { controller.syncCurrentFolderCacheNow() },
+            onOpenSettings = {
+                onDismiss()
+                onOpenCacheSettings()
+            },
+            onDismiss = onDismiss
+        )
     }
 }
 
 @Composable
-private fun EmptyProgressDetail(message: String, padding: PaddingValues) {
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .padding(padding)
-            .padding(24.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.Center
-    ) {
-        Text(message, color = MaterialTheme.colorScheme.onSurfaceVariant)
+private fun DetailScreen(
+    title: String,
+    onDismiss: () -> Unit,
+    scrollable: Boolean = true,
+    footer: (@Composable () -> Unit)? = null,
+    content: @Composable ColumnScope.() -> Unit
+) = FullScreenDialog(
+    title = title,
+    onDismissRequest = onDismiss,
+    navigationIcon = { BackButton(onDismiss) },
+    scrollable = scrollable,
+    footer = footer,
+    content = content
+)
+
+@Composable
+private fun isWide() = LocalConfiguration.current.screenWidthDp >= Dimens.wideLayout.value
+
+@Composable
+private fun GoneDetail(onDismiss: () -> Unit) {
+    val title = "No longer in the list"
+    val message = "This transfer was cleared or removed."
+    if (isWide()) {
+        AppDialog(title, onDismiss, confirmLabel = null, dismissLabel = "Close") { DialogText(message) }
+    } else {
+        DetailScreen("Transfer details", onDismiss, scrollable = false) {
+            EmptyState(Icons.Outlined.Inventory2, title, message, Modifier.weight(1f), actionLabel = "Close", onAction = onDismiss)
+        }
     }
 }
 
+/** Quiet button at the left end, the main one at the right end. */
 @Composable
-private fun BatchProgressDetailBody(
-    batch: UploadBatch,
-    padding: PaddingValues,
-    controller: MainController,
-    onDismiss: () -> Unit
-) {
-    val frac = batch.progressFraction
-    val pct = frac?.let { (it * 100f).roundToInt() }
-    val speedText = RcloneConfigHelper.formatSpeed(batch.speedBytesPerSec)
-    val etaText = batch.etaSeconds?.let { RcloneConfigHelper.formatDuration(it) }
-    val elapsedSec = ((batch.updatedAtMillis - batch.createdAtMillis) / 1000L).coerceAtLeast(0L)
+private fun DetailFooter(start: @Composable () -> Unit, end: @Composable RowScope.() -> Unit = {}) {
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        start()
+        Spacer(Modifier.weight(1f))
+        end()
+    }
+}
 
-    LazyColumn(
-        modifier = Modifier
-            .fillMaxSize()
-            .padding(padding),
-        contentPadding = PaddingValues(14.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp)
-    ) {
-        item {
-            Card(
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "${if (batch.isDownload) "DOWNLOAD" else "UPLOAD"} • ${batch.title}",
-                                style = MaterialTheme.typography.titleMedium,
-                                fontWeight = FontWeight.SemiBold,
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            Text(
-                                text = if (batch.isDownload) {
-                                    "From ${batch.srcRemote}:/${batch.srcDir} → ${batch.dstDir}"
-                                } else {
-                                    "To ${batch.dstRemote}:/${batch.remoteRoot}"
-                                },
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                        Spacer(Modifier.width(8.dp))
-                        AssistChip(onClick = {}, label = { Text(batch.status.name) })
-                    }
+private val quietAtStart = Modifier.offset(x = (-12).dp)
 
-                    if (frac != null && (batch.status != UploadBatchStatus.PREPARING || batch.totalFiles > 0)) {
-                        LinearProgressIndicator(progress = { frac }, modifier = Modifier.fillMaxWidth().height(8.dp))
-                    } else if (batch.isActive) {
-                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth().height(8.dp))
-                    }
+// ---------------------------------------------------------------------------------------------
+// Pieces
+// ---------------------------------------------------------------------------------------------
 
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Text(
-                            text = "${batch.completedFiles}/${batch.totalFiles} files ${batch.verbPast}" +
-                                if (batch.failedFiles > 0) " • ${batch.failedFiles} failed" else "",
-                            style = MaterialTheme.typography.labelLarge,
-                            color = MaterialTheme.colorScheme.primary
-                        )
-                        if (pct != null) {
-                            Text("$pct%", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold)
-                        }
-                    }
-
-                    HorizontalDivider()
-
-                    MetricGrid(
-                        items = listOf(
-                            "Data" to if (batch.totalBytes > 0L) {
-                                "${RcloneConfigHelper.formatBytes(batch.aggregateTransferredBytes)} / ${RcloneConfigHelper.formatBytes(batch.totalBytes)}"
-                            } else {
-                                RcloneConfigHelper.formatBytes(batch.aggregateTransferredBytes)
-                            },
-                            "Live Speed" to speedText.ifBlank { "—" },
-                            "ETA" to (etaText ?: "—"),
-                            "Elapsed" to RcloneConfigHelper.formatDuration(elapsedSec)
-                        )
-                    )
-
-                    if (batch.activeFileName.isNotBlank() && batch.status == UploadBatchStatus.UPLOADING) {
-                        Surface(
-                            color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                            shape = RoundedCornerShape(8.dp),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                Text(
-                                    text = "Current file: ${batch.activeFileName}",
-                                    style = MaterialTheme.typography.labelMedium,
-                                    maxLines = 2,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                                val itemFrac = if (batch.activeFileTotalBytes > 0L) {
-                                    (batch.activeFileTransferredBytes.toFloat() / batch.activeFileTotalBytes.toFloat()).coerceIn(0f, 1f)
-                                } else null
-                                if (itemFrac != null) {
-                                    LinearProgressIndicator(progress = { itemFrac }, modifier = Modifier.fillMaxWidth())
-                                    Text(
-                                        text = "${RcloneConfigHelper.formatBytes(batch.activeFileTransferredBytes)} / ${RcloneConfigHelper.formatBytes(batch.activeFileTotalBytes)} (${(itemFrac * 100f).roundToInt()}%)",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                }
-                            }
-                        }
-                    }
-
-                    if (batch.statusDetail.isNotBlank()) {
-                        Text(
-                            text = batch.statusDetail,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-
-                    if (batch.lastError.isNotBlank()) {
-                        Text(
-                            text = batch.lastError,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.error
-                        )
-                    }
-
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        if (batch.isActive) {
-                            OutlinedButton(
-                                onClick = { controller.pauseUploadBatch(batch.id) },
-                                modifier = Modifier.weight(1f)
-                            ) {
-                                Icon(Icons.Default.Pause, null, Modifier.size(16.dp))
-                                Spacer(Modifier.width(4.dp))
-                                Text("Pause")
-                            }
-                            Button(
-                                onClick = { controller.cancelUploadBatch(batch.id) },
-                                colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
-                                modifier = Modifier.weight(1f)
-                            ) {
-                                Icon(Icons.Default.Cancel, null, Modifier.size(16.dp))
-                                Spacer(Modifier.width(4.dp))
-                                Text("Cancel")
-                            }
-                        } else if (batch.canResume) {
-                            Button(
-                                onClick = { controller.resumeUploadBatch(batch.id) },
-                                modifier = Modifier.weight(1f)
-                            ) {
-                                Icon(Icons.Default.PlayArrow, null, Modifier.size(16.dp))
-                                Spacer(Modifier.width(4.dp))
-                                Text("Resume")
-                            }
-                            OutlinedButton(
-                                onClick = { controller.cancelUploadBatch(batch.id) },
-                                modifier = Modifier.weight(1f)
-                            ) {
-                                Text("Cancel", color = MaterialTheme.colorScheme.error)
-                            }
-                        } else {
-                            OutlinedButton(
-                                onClick = {
-                                    controller.removeUploadBatch(batch.id)
-                                    onDismiss()
-                                },
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                Text("Dismiss from Queue")
-                            }
-                        }
-                    }
-                }
-            }
+/** Icon and full title, the status, and the bar. */
+@Composable
+private fun Heading(view: TransferView) {
+    Row {
+        IconTile(view.icon)
+        Column(Modifier.weight(1f).padding(start = 12.dp)) {
+            Text(
+                view.title,
+                style = MaterialTheme.typography.titleMedium,
+                maxLines = 3,
+                overflow = TextOverflow.Ellipsis
+            )
+            StatusBadge(view.status, Modifier.padding(top = 6.dp))
         }
+    }
+    AppProgressBar(
+        progress = view.fraction ?: if (view.active) null else 0f,
+        modifier = Modifier.padding(top = 16.dp, bottom = 12.dp),
+        color = view.status.tone.color()
+    )
+}
 
-        if (batch.items.isNotEmpty()) {
-            item {
+/** Tiles of equal size in full rows, each with a label over its value. */
+@Composable
+private fun Metrics(cells: List<Pair<String, String?>>) {
+    // In the dialog of a wide window the surface is already raised, so the tiles are sunk into it.
+    val tile = if (isWide()) MaterialTheme.colorScheme.background else MaterialTheme.colorScheme.surfaceContainer
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        val total = maxWidth
+        val spacing = 8.dp
+        fun cellWidth(columns: Int) = (total - spacing * (columns - 1)) / columns
+        val columns = listOf(6, 4, 3, 2).firstOrNull { cells.size % it == 0 && cellWidth(it) >= 128.dp } ?: 1
+        EqualGrid(cells, minCellWidth = cellWidth(columns) - 1.dp, spacing = spacing) { (label, value), modifier ->
+            AppCard(modifier, containerColor = tile, contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp)) {
+                Text(label, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 2)
                 Text(
-                    text = "Files (${batch.items.size})",
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier.padding(top = 4.dp)
+                    value.orEmpty().ifEmpty { "–" },
+                    style = MaterialTheme.typography.titleMedium.tabular(),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
             }
-            items(batch.items, key = { it.index }) { item ->
-                Surface(
-                    color = MaterialTheme.colorScheme.surfaceContainerLow,
-                    shape = RoundedCornerShape(10.dp),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        val (icon, tint) = when (item.status) {
-                            UploadItemStatus.COMPLETED -> Icons.Default.CheckCircle to MaterialTheme.colorScheme.secondary
-                            UploadItemStatus.UPLOADING -> Icons.Default.Sync to MaterialTheme.colorScheme.primary
-                            UploadItemStatus.FAILED -> Icons.Default.ErrorOutline to MaterialTheme.colorScheme.error
-                            UploadItemStatus.STAGED -> Icons.Default.Schedule to MaterialTheme.colorScheme.tertiary
-                            UploadItemStatus.PENDING -> Icons.Default.HourglassEmpty to MaterialTheme.colorScheme.onSurfaceVariant
-                        }
-                        Icon(icon, contentDescription = item.status.name, tint = tint, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(10.dp))
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = item.relativePath.ifBlank { item.displayName },
-                                style = MaterialTheme.typography.bodySmall,
-                                fontWeight = FontWeight.Medium,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
+        }
+    }
+}
+
+/** The numbers of a transfer; one that is over or rests has no speed and time left to show. */
+private fun transferMetrics(view: TransferView, elapsedSeconds: Long, last: Pair<String, String>) = buildList {
+    add("Progress" to view.percent)
+    add(
+        (if (view.total > 0L) "Done of ${RcloneConfigHelper.formatBytes(view.total)}" else "Transferred") to
+            RcloneConfigHelper.formatBytes(view.transferred)
+    )
+    if (view.active) {
+        add("Speed" to view.speed)
+        add("Time left" to view.timeLeft)
+    }
+    add("Elapsed" to RcloneConfigHelper.formatDuration(elapsedSeconds))
+    add(last)
+}
+
+/** Each label over its full value, as quiet facts below the numbers. */
+@Composable
+private fun Facts(vararg rows: Pair<String, String>) {
+    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        rows.forEach { (label, value) -> DetailRow(label, value) }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Batch
+// ---------------------------------------------------------------------------------------------
+
+@Composable
+private fun BatchDetail(batch: UploadBatch, controller: MainController, onDismiss: () -> Unit) {
+    val view = batch.toView()
+    val elapsed = ((batch.updatedAtMillis - batch.createdAtMillis) / 1000L).coerceAtLeast(0L)
+    DetailScreen(
+        title = "${view.verb} details",
+        onDismiss = onDismiss,
+        scrollable = false,
+        footer = {
+            when {
+                batch.isActive -> DetailFooter(
+                    { GhostButton("Cancel transfer", { controller.cancelUploadBatch(batch.id) }, quietAtStart, danger = true) }
+                ) { TonalButton("Pause", { controller.pauseUploadBatch(batch.id) }, icon = Icons.Outlined.Pause) }
+                batch.canResume -> DetailFooter(
+                    { GhostButton("Cancel transfer", { controller.cancelUploadBatch(batch.id) }, quietAtStart, danger = true) }
+                ) { PrimaryButton("Resume", { controller.resumeUploadBatch(batch.id) }, icon = Icons.Outlined.PlayArrow) }
+                else -> DetailFooter({
+                    GhostButton("Remove from list", {
+                        controller.removeUploadBatch(batch.id)
+                        onDismiss()
+                    }, quietAtStart)
+                })
+            }
+        }
+    ) {
+        LazyColumn(Modifier.weight(1f), contentPadding = PaddingValues(horizontal = Dimens.gutter, vertical = 16.dp)) {
+            item(key = "summary") {
+                Column {
+                    Heading(view)
+                    Metrics(transferMetrics(view, elapsed, "Files done" to "${batch.completedFiles} of ${batch.totalFiles}"))
+                    if (batch.activeFileName.isNotBlank() && batch.status == UploadBatchStatus.UPLOADING) {
+                        Text(
+                            "Current file",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(top = 16.dp)
+                        )
+                        Text(
+                            batch.activeFileName,
+                            style = MaterialTheme.typography.bodyMedium,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(bottom = 8.dp)
+                        )
+                        if (batch.activeFileTotalBytes > 0L) {
+                            val fraction = batch.activeFileTransferredBytes.toFloat() / batch.activeFileTotalBytes.toFloat()
+                            ProgressRow(
+                                progress = fraction,
+                                label = RcloneConfigHelper.formatBytes(batch.activeFileTransferredBytes) +
+                                    " of " + RcloneConfigHelper.formatBytes(batch.activeFileTotalBytes),
+                                value = "${(fraction.coerceIn(0f, 1f) * 100f).roundToInt()}%"
                             )
-                            Text(
-                                text = buildString {
-                                    append(item.status.name.lowercase().replaceFirstChar { it.uppercase() })
-                                    if (item.sizeBytes > 0L) append(" • ${RcloneConfigHelper.formatBytes(item.sizeBytes)}")
-                                    if (item.attempts > 1) append(" • attempt ${item.attempts}")
-                                },
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                            if (item.error.isNotBlank()) {
-                                Text(
-                                    text = item.error,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.error,
-                                    maxLines = 2,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
                         }
                     }
+                    if (batch.statusDetail.isNotBlank()) DialogText(batch.statusDetail, Modifier.padding(top = 12.dp))
+                    if (batch.lastError.isNotBlank()) ErrorText(batch.lastError, Modifier.padding(top = 12.dp))
+                    Spacer(Modifier.padding(top = 16.dp))
+                    Facts("From" to view.from, "To" to view.to)
+                }
+            }
+            if (batch.items.isNotEmpty()) {
+                item(key = "files_header") {
+                    SectionHeader(
+                        "Files (${batch.items.size})",
+                        contentPadding = PaddingValues(top = 24.dp, bottom = 4.dp),
+                        trailing = if (batch.failedFiles == 0) null else {
+                            { StatusBadge("${batch.failedFiles} failed", Tone.DANGER, icon = Icons.Outlined.ErrorOutline) }
+                        }
+                    )
+                }
+                itemsIndexed(batch.items, key = { _, item -> item.index }, contentType = { _, _ -> "file" }) { i, item ->
+                    if (i > 0) HorizontalDivider()
+                    FileRow(item, batch.isDownload)
                 }
             }
         }
     }
 }
 
-@Composable
-private fun JobProgressDetailBody(
-    job: TransferJob,
-    padding: PaddingValues,
-    onCancel: () -> Unit
-) {
-    val frac = job.progressFraction
-    val pct = frac?.let { (it * 100f).roundToInt() } ?: if (job.status == "completed") 100 else null
-    val speedText = RcloneConfigHelper.formatSpeed(job.speedBytesPerSec)
-    val etaText = job.etaSeconds?.let { RcloneConfigHelper.formatDuration(it) }
-    val endMs = if (job.finishedAtMillis > 0L) job.finishedAtMillis else System.currentTimeMillis()
-    val elapsedSec = ((endMs - job.startedAtMillis) / 1000L).coerceAtLeast(0L)
-    val fmt = DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.MEDIUM)
+private fun UploadItemStatus.spec(download: Boolean) = when (this) {
+    UploadItemStatus.COMPLETED -> StatusSpec("Done", Tone.SECURE, Icons.Outlined.CheckCircle)
+    UploadItemStatus.UPLOADING -> StatusSpec(if (download) "Downloading" else "Uploading", Tone.INFO, AppIcons.Transfers)
+    UploadItemStatus.FAILED -> StatusSpec("Failed", Tone.DANGER, Icons.Outlined.ErrorOutline)
+    UploadItemStatus.STAGED -> StatusSpec("Ready", Tone.NEUTRAL, Icons.Outlined.Schedule)
+    UploadItemStatus.PENDING -> StatusSpec("Waiting", Tone.NEUTRAL, Icons.Outlined.Schedule)
+}
 
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .padding(padding)
-            .padding(14.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
-    ) {
-        Card(
-            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
+/** File type and name, below it the status, and the size at the right edge. */
+@Composable
+private fun FileRow(item: UploadBatchItem, download: Boolean) {
+    val scheme = MaterialTheme.colorScheme
+    val path = item.relativePath.ifBlank { item.displayName }
+    val folder = path.substringBeforeLast('/', "")
+    val status = item.status.spec(download)
+    Row(Modifier.fillMaxWidth().padding(vertical = 10.dp)) {
+        Icon(
+            entryGlyph(FileEntry(name = item.displayName, path = path)), null,
+            Modifier.size(Dimens.icon), tint = scheme.onSurfaceVariant
+        )
+        Column(Modifier.weight(1f).padding(start = 12.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    item.displayName.ifBlank { path.substringAfterLast('/') },
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                if (item.sizeBytes > 0L) {
                     Text(
-                        text = "${job.operation.uppercase()} • ${if (job.isDir) "Folder" else "File"}",
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.SemiBold,
+                        RcloneConfigHelper.formatBytes(item.sizeBytes),
+                        style = MaterialTheme.typography.bodySmall.tabular(),
+                        color = scheme.onSurfaceVariant,
+                        maxLines = 1,
+                        modifier = Modifier.padding(start = 12.dp)
+                    )
+                }
+            }
+            Row(Modifier.padding(top = 2.dp), verticalAlignment = Alignment.CenterVertically) {
+                Icon(status.icon, null, Modifier.size(16.dp), tint = status.tone.color())
+                Text(
+                    status.word,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = status.tone.color(),
+                    maxLines = 1,
+                    modifier = Modifier.padding(start = 6.dp)
+                )
+                val extra = listOfNotNull(
+                    "attempt ${item.attempts}".takeIf { item.attempts > 1 },
+                    "in $folder".takeIf { folder.isNotEmpty() }
+                )
+                if (extra.isNotEmpty()) {
+                    Text(
+                        extra.joinToString(prefix = " · ", separator = " · "),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = appColors.textTertiary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f)
                     )
-                    AssistChip(onClick = {}, label = { Text(job.status.uppercase()) })
                 }
-
-                if (job.status == "running" || job.status == "pending") {
-                    if (frac != null && job.status == "running") {
-                        LinearProgressIndicator(progress = { frac }, modifier = Modifier.fillMaxWidth().height(8.dp))
-                    } else {
-                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth().height(8.dp))
-                    }
-                } else if (job.status == "completed") {
-                    LinearProgressIndicator(progress = { 1f }, modifier = Modifier.fillMaxWidth().height(8.dp))
-                }
-
-                MetricGrid(
-                    items = listOf(
-                        "Progress" to (pct?.let { "$it%" } ?: "—"),
-                        "Transferred" to if (job.totalBytes > 0L) {
-                            "${RcloneConfigHelper.formatBytes(job.transferredBytes)} / ${RcloneConfigHelper.formatBytes(job.totalBytes)}"
-                        } else {
-                            RcloneConfigHelper.formatBytes(job.transferredBytes)
-                        },
-                        "Speed" to speedText.ifBlank { "—" },
-                        "ETA" to (etaText ?: "—"),
-                        "Elapsed" to RcloneConfigHelper.formatDuration(elapsedSec),
-                        "Started" to fmt.format(Date(job.startedAtMillis))
-                    )
+            }
+            if (item.error.isNotBlank()) {
+                Text(
+                    item.error,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = scheme.error,
+                    maxLines = 3,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(top = 2.dp)
                 )
-
-                HorizontalDivider()
-                Text("Source", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                Text("${job.srcRemote}:${job.srcPath}", style = MaterialTheme.typography.bodySmall)
-                Text("Destination", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                Text("${job.dstRemote}:${job.dstPath}", style = MaterialTheme.typography.bodySmall)
-                Text("Job ID: ${job.id}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-
-                if (job.error.isNotBlank()) {
-                    Text(
-                        text = job.error,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.error
-                    )
-                }
-
-                if (job.status == "running" || job.status == "pending") {
-                    Button(
-                        onClick = onCancel,
-                        colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Icon(Icons.Default.Cancel, null, Modifier.size(16.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text("Cancel Transfer")
-                    }
-                }
             }
         }
     }
 }
 
+// ---------------------------------------------------------------------------------------------
+// Single transfer
+// ---------------------------------------------------------------------------------------------
+
 @Composable
-private fun MediaCacheProgressDetailBody(
+private fun JobDetail(job: TransferJob, onCancel: () -> Unit, onDismiss: () -> Unit) {
+    val view = job.toView()
+    val endMs = if (job.finishedAtMillis > 0L) job.finishedAtMillis else System.currentTimeMillis()
+    val elapsed = ((endMs - job.startedAtMillis) / 1000L).coerceAtLeast(0L)
+    val started = DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.MEDIUM).format(Date(job.startedAtMillis))
+    val type = if (job.isDir) "Folder" else "File"
+    DetailScreen(
+        title = "${view.verb} details",
+        onDismiss = onDismiss,
+        footer = if (!view.active) null else {
+            { DetailFooter({ GhostButton("Cancel transfer", onCancel, quietAtStart, danger = true) }) }
+        }
+    ) {
+        Column {
+            Heading(view)
+            val average = !view.active && view.speed.isNotEmpty()
+            Metrics(transferMetrics(view, elapsed, if (average) "Average speed" to view.speed else "Type" to type))
+            if (view.error.isNotBlank()) ErrorText(view.error, Modifier.padding(top = 16.dp))
+            Spacer(Modifier.padding(top = 16.dp))
+            Facts("From" to view.from, "To" to view.to, *(if (average) arrayOf("Type" to type) else emptyArray()), "Started" to started, "Job ID" to job.id)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Preview cache
+// ---------------------------------------------------------------------------------------------
+
+@Composable
+private fun MediaCacheDetail(
     state: MainUiState,
-    padding: PaddingValues,
     onStop: () -> Unit,
     onSyncNow: () -> Unit,
-    onOpenSettings: () -> Unit
+    onOpenSettings: () -> Unit,
+    onDismiss: () -> Unit
 ) {
-    val folderStatus = state.folderCacheStatus
-    val bgStatus = state.backgroundCacheStatus
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .padding(padding)
-            .padding(14.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
-    ) {
-        Card(
-            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(Icons.Default.Cached, null, tint = MaterialTheme.colorScheme.primary)
-                    Spacer(Modifier.width(8.dp))
-                    Text(
-                        text = "Open Folder (.img)",
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.SemiBold,
-                        modifier = Modifier.weight(1f)
-                    )
-                }
-                Text(
-                    text = "${state.currentRemote}:/${state.currentPath}",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-
-                if (folderStatus != null) {
-                    if (folderStatus.isSyncing && folderStatus.totalToProcess > 0) {
-                        val frac = (folderStatus.processedCount.toFloat() / folderStatus.totalToProcess.toFloat()).coerceIn(0f, 1f)
-                        LinearProgressIndicator(progress = { frac }, modifier = Modifier.fillMaxWidth().height(8.dp))
-                    } else if (folderStatus.isSyncing) {
-                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth().height(8.dp))
-                    }
-                    MetricGrid(
-                        items = listOf(
-                            "Status" to if (folderStatus.isSyncing) "Syncing ${folderStatus.processedCount}/${folderStatus.totalToProcess}" else "Up to date",
-                            "Items in .img" to "${folderStatus.cachedItemCount}",
-                            ".img Storage Added" to RcloneConfigHelper.formatBytes(folderStatus.totalCachedBytes),
-                            "Savings / View" to "~${RcloneConfigHelper.formatBytes(folderStatus.savedBytes)} (vs ${RcloneConfigHelper.formatBytes(folderStatus.totalOriginalBytes)})"
-                        )
-                    )
-                    if (folderStatus.currentFileName.isNotBlank() && folderStatus.isSyncing) {
-                        Text(
-                            text = "Processing: ${folderStatus.currentFileName}",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.primary
-                        )
-                    }
-                    if (!folderStatus.lastError.isNullOrBlank()) {
-                        Text(
-                            text = folderStatus.lastError,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.error
-                        )
-                    }
+    val folder = state.folderCacheStatus
+    val background = state.backgroundCacheStatus
+    val header = PaddingValues(bottom = 4.dp)
+    DetailScreen(
+        title = "Preview cache",
+        onDismiss = onDismiss,
+        footer = {
+            DetailFooter({ GhostButton("Settings", onOpenSettings, quietAtStart) }) {
+                if (folder?.isSyncing == true || background.isRunning) {
+                    TonalButton("Stop", onStop, icon = Icons.Outlined.Stop)
                 } else {
-                    Text(
-                        text = "No active folder cache sync for this directory.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-
-                HorizontalDivider()
-                Text(
-                    text = "Background Crawler",
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.SemiBold
-                )
-                MetricGrid(
-                    items = listOf(
-                        "State" to if (bgStatus.isRunning) "Running" else "Idle",
-                        "Queued Folders" to "${bgStatus.queuedFolders}",
-                        "Done This Session" to "${bgStatus.completedFolders}",
-                        "Current File" to bgStatus.activeFileName.ifBlank { "—" }
-                    )
-                )
-                if (bgStatus.isRunning) {
-                    Text(
-                        text = "Folder: ${bgStatus.activeRemote}:/${bgStatus.activePath}",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    if (folderStatus?.isSyncing == true || bgStatus.isRunning) {
-                        Button(
-                            onClick = onStop,
-                            colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            Icon(Icons.Default.Stop, null, Modifier.size(16.dp))
-                            Spacer(Modifier.width(4.dp))
-                            Text("Stop Sync")
-                        }
-                    } else {
-                        Button(onClick = onSyncNow, modifier = Modifier.weight(1f)) {
-                            Icon(Icons.Default.Refresh, null, Modifier.size(16.dp))
-                            Spacer(Modifier.width(4.dp))
-                            Text("Sync Now")
-                        }
-                    }
-                    OutlinedButton(onClick = onOpenSettings, modifier = Modifier.weight(1f)) {
-                        Text("Settings")
-                    }
+                    PrimaryButton("Sync now", onSyncNow, icon = Icons.Outlined.Refresh)
                 }
             }
+        }
+    ) {
+        Column {
+            SectionHeader("This folder", contentPadding = header) {
+                if (folder != null) RunBadge(folder.isSyncing, "Up to date")
+            }
+            Text(
+                "${state.currentRemote}:/${state.currentPath}",
+                style = MaterialTheme.typography.bodyMedium,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
+            )
+            if (folder == null) {
+                DialogText(
+                    "Small copies of pictures and videos in a hidden .img folder make a folder open faster. This folder has not been synced yet.",
+                    Modifier.padding(top = 4.dp)
+                )
+            } else {
+                if (folder.isSyncing) {
+                    ProgressRow(
+                        progress = if (folder.totalToProcess > 0) {
+                            folder.processedCount.toFloat() / folder.totalToProcess.toFloat()
+                        } else {
+                            null
+                        },
+                        label = folder.currentFileName,
+                        value = "${folder.processedCount} of ${folder.totalToProcess}",
+                        modifier = Modifier.padding(top = 12.dp)
+                    )
+                }
+                Spacer(Modifier.padding(top = 12.dp))
+                Metrics(
+                    listOf(
+                        "Previews" to "${folder.cachedItemCount}",
+                        "Added in .img" to RcloneConfigHelper.formatBytes(folder.totalCachedBytes),
+                        "Originals" to RcloneConfigHelper.formatBytes(folder.totalOriginalBytes),
+                        "Saved per view" to RcloneConfigHelper.formatBytes(folder.savedBytes)
+                    )
+                )
+                folder.lastError?.takeIf { it.isNotBlank() }?.let { ErrorText(it, Modifier.padding(top = 12.dp)) }
+            }
+
+            Spacer(Modifier.padding(top = 24.dp))
+            SectionHeader("Other folders, in the background", contentPadding = header) {
+                RunBadge(background.isRunning, "Idle")
+            }
+            if (background.isRunning) {
+                Text(
+                    "${background.activeRemote}:/${background.activePath}",
+                    style = MaterialTheme.typography.bodyMedium,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+                if (background.activeFileName.isNotBlank()) {
+                    Text(
+                        background.activeFileName,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+            Spacer(Modifier.padding(top = 8.dp))
+            Metrics(
+                listOf(
+                    "Folders waiting" to "${background.queuedFolders}",
+                    "Done this session" to "${background.completedFolders}"
+                )
+            )
         }
     }
 }
 
 @Composable
-private fun MetricGrid(items: List<Pair<String, String>>) {
-    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        items.chunked(2).forEach { pair ->
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                pair.forEach { (label, value) ->
-                    Surface(
-                        color = MaterialTheme.colorScheme.surfaceContainer,
-                        shape = RoundedCornerShape(8.dp),
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)) {
-                            Text(
-                                text = label,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                            Text(
-                                text = value,
-                                style = MaterialTheme.typography.bodySmall,
-                                fontWeight = FontWeight.SemiBold,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                    }
-                }
-                if (pair.size == 1) {
-                    Spacer(Modifier.weight(1f))
-                }
-            }
-        }
-    }
+private fun RunBadge(running: Boolean, atRest: String) = if (running) {
+    StatusBadge("Running", Tone.INFO, icon = Icons.Outlined.Refresh)
+} else {
+    StatusBadge(atRest, Tone.NEUTRAL, icon = if (atRest == "Idle") Icons.Outlined.Schedule else Icons.Outlined.CheckCircle)
 }
