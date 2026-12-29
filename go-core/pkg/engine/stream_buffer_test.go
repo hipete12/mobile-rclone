@@ -105,11 +105,25 @@ func TestStreamBufferStaysWithinItsMemoryAndReadsAhead(t *testing.T) {
 	const capacity = 16
 	b := newStreamBuffer(ctx, int64(len(remote.data)), capacity, remote.open)
 
-	// A paused player still gets the next part loaded, but not the whole file.
+	// A look at the file loads little.
 	reader := b.reader(ctx, 0, int64(len(remote.data)))
 	if _, err := io.ReadFull(reader, make([]byte, 10)); err != nil {
 		t.Fatal(err)
 	}
+	first := int64(streamFirstAhead * streamBlockSize)
+	eventually(t, "a little is read ahead", func() bool {
+		l := b.loaded()
+		return len(l) == 1 && l[0] == [2]int64{0, first}
+	})
+	time.Sleep(30 * time.Millisecond)
+	if n := remote.bytes.Load(); n != first {
+		t.Fatalf("loaded %d bytes for a look at the file", n)
+	}
+
+	// A paused player gets the next part loaded, but not the whole file.
+	b.mu.Lock()
+	reader.opened = reader.opened.Add(-streamPlayerAfter)
+	b.mu.Unlock()
 	ahead := int64(capacity * 3 / 4 * streamBlockSize)
 	eventually(t, "reads ahead", func() bool {
 		l := b.loaded()

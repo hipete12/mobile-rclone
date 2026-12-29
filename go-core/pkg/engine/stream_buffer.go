@@ -19,6 +19,10 @@ const (
 	streamFetchRetry  = 3
 	// How long a remote connection is kept while the buffer is full or no player reads.
 	streamFetchIdle = 30 * time.Second
+	// Reading ahead starts small and grows with what is read, so that a look at the file, such as for
+	// a preview picture, loads little. Whoever still reads after a while is a player and gets it all.
+	streamFirstAhead  = 8
+	streamPlayerAfter = 5 * time.Second
 	// A failed part is tried again when a player needs it later than this.
 	streamFailureAge = 2 * time.Second
 )
@@ -114,11 +118,19 @@ func (b *streamBuffer) tick() uint64 {
 	return b.clock
 }
 
+// window is how many blocks from its position on are loaded for a reader.
+func (b *streamBuffer) window(r *streamReader) int64 {
+	if time.Since(r.opened) >= streamPlayerAfter {
+		return b.ahead
+	}
+	return min(b.ahead, streamFirstAhead+2*(r.block-r.first))
+}
+
 // distance is how far ahead of the closest player a block is, or -1 when none will need it soon.
 func (b *streamBuffer) distance(block int64) int64 {
 	best := int64(-1)
 	for r := range b.readers {
-		if d := block - r.block; d >= 0 && d < b.ahead && (best < 0 || d < best) {
+		if d := block - r.block; d >= 0 && d < b.window(r) && (best < 0 || d < best) {
 			best = d
 		}
 	}
@@ -129,22 +141,23 @@ func (b *streamBuffer) distance(block int64) int64 {
 // the player that counts on it, see streamReadThrough.
 func (b *streamBuffer) needed(block int64) bool {
 	for r := range b.readers {
-		if block >= r.block-streamReadThrough && block < r.block+b.ahead {
+		if block >= r.block-streamReadThrough && block < r.block+b.window(r) {
 			return true
 		}
 	}
 	return false
 }
 
-// ensure makes sure that the first missing part from block on is being loaded.
-func (b *streamBuffer) ensure(block int64) {
+// ensure makes sure that the first missing part from the position of a reader on is being loaded.
+func (b *streamBuffer) ensure(r *streamReader) {
+	block, window := r.block, b.window(r)
 	missing := block
-	for ; missing <= b.lastBlock() && missing < block+b.ahead; missing++ {
+	for ; missing <= b.lastBlock() && missing < block+window; missing++ {
 		if b.blocks[missing] == nil {
 			break
 		}
 	}
-	if missing > b.lastBlock() || missing >= block+b.ahead {
+	if missing > b.lastBlock() || missing >= block+window {
 		return
 	}
 	var oldest *streamFetcher
@@ -158,7 +171,7 @@ func (b *streamBuffer) ensure(block int64) {
 		}
 	}
 	// Enough is loaded. Waiting a little makes fewer and larger requests.
-	if missing-block > b.ahead/2 {
+	if missing-block > window/2 {
 		return
 	}
 	if failure, failed := b.failures[missing]; failed {
@@ -287,6 +300,9 @@ func (b *streamBuffer) fetch(ctx context.Context, f *streamFetcher) {
 func (b *streamBuffer) waitForRoom(ctx context.Context, f *streamFetcher) []byte {
 	idle := time.NewTimer(streamFetchIdle)
 	defer idle.Stop()
+	// The window of a reader also grows with time.
+	again := time.NewTicker(time.Second)
+	defer again.Stop()
 	for {
 		b.mu.Lock()
 		if ctx.Err() != nil {
@@ -303,6 +319,7 @@ func (b *streamBuffer) waitForRoom(ctx context.Context, f *streamFetcher) []byte
 		b.mu.Unlock()
 		select {
 		case <-changed:
+		case <-again.C:
 		case <-ctx.Done():
 			return nil
 		case <-idle.C:
@@ -339,11 +356,16 @@ type streamReader struct {
 	offset int64
 	end    int64
 	block  int64
+	first  int64
+	opened time.Time
 }
 
 // reader returns a reader for the bytes from start up to end (exclusive).
 func (b *streamBuffer) reader(ctx context.Context, start, end int64) *streamReader {
-	r := &streamReader{buffer: b, ctx: ctx, offset: start, end: end, block: start / streamBlockSize}
+	first := start / streamBlockSize
+	r := &streamReader{
+		buffer: b, ctx: ctx, offset: start, end: end, block: first, first: first, opened: time.Now(),
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.readers[r] = struct{}{}
@@ -374,7 +396,7 @@ func (r *streamReader) Read(p []byte) (int, error) {
 			r.block = block
 			b.notify()
 		}
-		b.ensure(r.block)
+		b.ensure(r)
 		if loaded := b.blocks[r.block]; loaded != nil {
 			loaded.used = b.tick()
 			from := r.offset - r.block*streamBlockSize
