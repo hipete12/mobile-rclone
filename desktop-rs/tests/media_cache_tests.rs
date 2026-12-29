@@ -1137,9 +1137,9 @@ fn uploads_run_in_parallel_up_to_the_setting_and_survive_a_pause() {
     };
     let mut app = new_state();
     assert_eq!((app.parallel_uploads(), app.parallel_downloads()), (4, 4));
-    app.set_parallel_files(3, 999);
+    app.set_parallel_files(3, 9999);
     let reopened = new_state();
-    assert_eq!((reopened.parallel_uploads(), reopened.parallel_downloads()), (3, 16));
+    assert_eq!((reopened.parallel_uploads(), reopened.parallel_downloads()), (3, 1000));
 
     app.current_remote = "cloud".to_string();
     let wait_until = |app: &mut DesktopAppState, what: &str, ok: &dyn Fn(&DesktopAppState) -> bool| {

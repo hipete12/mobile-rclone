@@ -513,3 +513,76 @@ async fn live_ffi_bridge_full_end_to_end_suite() {
         ".img must be auto-removed when all media files are deleted"
     );
 }
+
+/// Hundreds of transfers that are stuck must leave the app able to browse and to cancel them.
+#[tokio::test]
+async fn hundreds_of_stuck_transfers_do_not_block_other_calls() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    const FILES: usize = 600;
+
+    // Tells the size of every file, but never sends one.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    let connected = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&connected);
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let count = Arc::clone(&count);
+            tokio::spawn(async move {
+                let mut request = [0u8; 4096];
+                while let Ok(n @ 1..) = socket.read(&mut request).await {
+                    if request[..n].starts_with(b"HEAD") {
+                        let _ = socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n").await;
+                    } else {
+                        count.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            });
+        }
+    });
+
+    let backend: Arc<dyn RcloneBackend> =
+        Arc::new(FfiRcloneBackend::load(Some(&bridge_lib_path())).expect("load FfiRcloneBackend"));
+    let (data, local) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let paths = DesktopPaths::resolve(Some(data.path()), Some(local.path()));
+    let (vault, root) = (paths.vault_path(), local.path().to_string_lossy().into_owned());
+    backend.init(&vault.to_string_lossy(), "", &root).await.expect("init");
+    backend
+        .save_remote("stuck", "http", &BTreeMap::from([("url".to_string(), url)]), &[])
+        .await
+        .expect("save remote");
+    backend.set_transfer_limits(1000, 1000).await.unwrap();
+
+    let mut running = tokio::task::JoinSet::new();
+    for i in 0..FILES {
+        let backend = Arc::clone(&backend);
+        let dest = local.path().join(format!("{i}.bin")).to_string_lossy().into_owned();
+        running.spawn(async move {
+            let (path, id) = (format!("{i}.bin"), format!("stuck#{i}"));
+            backend.download_local_tracked_with_id("stuck", &path, &dest, &id, true).await
+        });
+    }
+    let all_connected = async {
+        while connected.load(Ordering::Relaxed) < FILES {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let waited = tokio::time::timeout(Duration::from_secs(20), all_connected).await;
+    assert!(waited.is_ok(), "only {} files at once", connected.load(Ordering::Relaxed));
+
+    let limit = Duration::from_secs(10);
+    let listed = tokio::time::timeout(limit, backend.list("local", "")).await;
+    listed.expect("browsing is blocked").expect("list");
+    for i in 0..FILES {
+        let cancelled = tokio::time::timeout(limit, backend.cancel_transfer(&format!("stuck#{i}"))).await;
+        cancelled.expect("cancelling is blocked").expect("cancel");
+    }
+    let finished = tokio::time::timeout(limit, async {
+        while let Some(result) = running.join_next().await {
+            assert!(result.unwrap().is_err());
+        }
+    });
+    finished.await.expect("cancelled transfers end");
+}

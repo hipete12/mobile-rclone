@@ -1,7 +1,7 @@
 //! Settings page. Every change applies and is saved right away.
 
 use crate::models::{
-    CacheLocation, MediaCacheConfig, ThemeMode, DEFAULT_PARALLEL_FILES, MAX_PARALLEL_FILES,
+    CacheLocation, MediaCacheConfig, ThemeMode, MAX_PARALLEL_FILES, SLIDER_PARALLEL_FILES,
 };
 use crate::state::DesktopAppState;
 use crate::theme::{
@@ -10,8 +10,8 @@ use crate::theme::{
 use crate::ui::dialogs::{render_media_cache_modal, ExplorerDialogState};
 use crate::ui::icons;
 use crate::ui::widgets::{
-    card, checkbox_row, elided_label, field, gutter, help_text, icon_button, note, page_header,
-    paint_icon, section_title, segmented_fill, select, slider_row, split_row, switch_row, Btn,
+    card, checkbox_row, elided_label, field, gutter, help_text, icon_button, note, number_row, page_header,
+    paint_icon, section_title, segmented_fill, select, split_row, switch_row, Btn,
     MenuItem, TextInput, Tone,
 };
 use egui::{ScrollArea, Sense, Ui, Vec2};
@@ -19,26 +19,11 @@ use egui::{ScrollArea, Sense, Ui, Vec2};
 /// Lines stay readable in wide windows.
 const MAX_WIDTH: f32 = 720.0;
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct SettingsPageState {
-    pub uploads: usize,
-    pub downloads: usize,
-    pub conversions: usize,
     /// Remote and folder of the place being added.
     pub new_remote: String,
     pub new_path: String,
-}
-
-impl Default for SettingsPageState {
-    fn default() -> Self {
-        Self {
-            uploads: DEFAULT_PARALLEL_FILES,
-            downloads: DEFAULT_PARALLEL_FILES,
-            conversions: MediaCacheConfig::DEFAULT_PARALLEL_JOBS,
-            new_remote: String::new(),
-            new_path: String::new(),
-        }
-    }
 }
 
 pub fn render_settings_screen(
@@ -56,7 +41,7 @@ pub fn render_settings_screen(
             gutter(ui, |ui| {
                 ui.set_max_width(MAX_WIDTH.min(ui.available_width()));
                 ui.spacing_mut().item_spacing.y = SPACE_SM;
-                section(ui, "Transfers", |ui| transfers(ui, state, page));
+                section(ui, "Transfers", |ui| transfers(ui, state));
                 section(ui, "Media cache", |ui| media_cache(ui, state, page, dialogs));
                 section(ui, "Appearance", |ui| appearance(ui, state));
             });
@@ -73,22 +58,21 @@ fn section(ui: &mut Ui, title: &str, add: impl FnOnce(&mut Ui)) {
     ui.add_space(SPACE_LG);
 }
 
-fn transfers(ui: &mut Ui, state: &mut DesktopAppState, page: &mut SettingsPageState) {
-    // While a slider or value is being edited the page holds the number; it is applied on release.
-    let editing = ui.input(|i| i.pointer.any_down()) || ui.ctx().wants_keyboard_input();
+fn transfers(ui: &mut Ui, state: &mut DesktopAppState) {
     let saved = (state.parallel_uploads(), state.parallel_downloads());
-    if !editing && !ui.input(|i| i.pointer.any_released()) {
-        (page.uploads, page.downloads) = saved;
-    }
-    slider_row(ui, "Files to upload at once", &mut page.uploads, 1..=MAX_PARALLEL_FILES, "");
-    slider_row(ui, "Files to download at once", &mut page.downloads, 1..=MAX_PARALLEL_FILES, "");
+    let (mut uploads, mut downloads) = saved;
+    let slider = 1..=SLIDER_PARALLEL_FILES;
+    let many = "This many can be slower, and some providers refuse so many connections.";
+    let max = MAX_PARALLEL_FILES;
+    number_row(ui, "Files to upload at once", &mut uploads, slider.clone(), max, many);
+    number_row(ui, "Files to download at once", &mut downloads, slider, max, many);
     help_text(
         ui,
         "Counts single files over all running transfers together, not transfers. Copies between \
          two online remotes count as uploads. A folder copy that is already running keeps its number.",
     );
-    if !editing && (page.uploads, page.downloads) != saved {
-        state.set_parallel_files(page.uploads, page.downloads);
+    if (uploads, downloads) != saved {
+        state.set_parallel_files(uploads, downloads);
     }
 }
 
@@ -116,17 +100,15 @@ fn media_cache(
         places(ui, state, page, &mut config.locations);
     }
 
-    // Like the sliders for transfers, this one applies when it is let go.
-    let editing = ui.input(|i| i.pointer.any_down()) || ui.ctx().wants_keyboard_input();
-    if !editing && !ui.input(|i| i.pointer.any_released()) {
-        page.conversions = config.parallel_jobs;
-    }
-    let range = 1..=MediaCacheConfig::MAX_PARALLEL_JOBS;
-    slider_row(ui, "Pictures and videos to convert at once", &mut page.conversions, range, "");
+    number_row(
+        ui,
+        "Pictures and videos to convert at once",
+        &mut config.parallel_jobs,
+        1..=MediaCacheConfig::SLIDER_PARALLEL_JOBS,
+        MediaCacheConfig::MAX_PARALLEL_JOBS,
+        "This many need a lot of memory and disk space and can slow down this computer.",
+    );
     help_text(ui, "More is faster, but uses more of the processor and the connection.");
-    if !editing {
-        config.parallel_jobs = page.conversions;
-    }
     ui.add_space(SPACE_XS);
 
     if Btn::tonal("Formats and quality…").icon(icons::ADJUST).show(ui).clicked() {

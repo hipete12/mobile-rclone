@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use tokio::sync::{Mutex as AsyncMutex, Notify, OnceCell, RwLock, RwLockReadGuard};
+use tokio::sync::{Mutex as AsyncMutex, Notify, OnceCell, RwLock, RwLockReadGuard, Semaphore};
 use uuid::Uuid;
 
 pub use crate::cache_scheduler::PriorityMediaCacheScheduler;
@@ -144,6 +144,13 @@ impl MediaCompressionEngine for RustMediaCompressor {
     ) -> Result<CompressedOutput, String> {
         let src = source_file.to_path_buf();
         let dst = dest_file.to_path_buf();
+        // A decoded picture can take hundreds of megabytes, and more of them than there are
+        // processors are no faster. The other files load or save in the meantime.
+        static DECODERS: std::sync::OnceLock<Semaphore> = std::sync::OnceLock::new();
+        let decoders = DECODERS.get_or_init(|| {
+            Semaphore::new(std::thread::available_parallelism().map_or(4, |n| n.get()))
+        });
+        let _permit = decoders.acquire().await.map_err(|e| e.to_string())?;
         tokio::task::spawn_blocking(move || {
             let img = image::ImageReader::open(&src)
                 .map_err(|e| format!("Unable to open image {}: {}", src.display(), e))?
