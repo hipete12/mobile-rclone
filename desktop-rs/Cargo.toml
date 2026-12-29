@@ -47,4 +47,5 @@ cpal = "0.15"
 winres = "0.1"
 
 [dev-dependencies]
+tokio = { version = "1", features = ["io-util", "net"] }
 tempfile = "3"
