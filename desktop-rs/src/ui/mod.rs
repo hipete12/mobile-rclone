@@ -33,6 +33,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+const SIDEBAR_MARGIN: f32 = 12.0;
+
 pub struct DesktopApp {
     pub state: DesktopAppState,
     pub explorer_dialogs: ExplorerDialogState,
@@ -227,7 +229,7 @@ impl DesktopApp {
             .frame(
                 egui::Frame::new()
                     .fill(palette.bg_surface)
-                    .inner_margin(egui::Margin::symmetric(12, 0)),
+                    .inner_margin(egui::Margin::symmetric(SIDEBAR_MARGIN as i8, 0)),
             )
             .show(ctx, |ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
@@ -312,10 +314,17 @@ impl DesktopApp {
                 });
 
                 let remotes_snap = self.state.remotes.clone();
+                // The scroll bar runs in the sidebar's right margin, next to the rows, not over them.
+                // A detached child, so that the extra width doesn't widen the panel itself.
+                let row_w = ui.available_width();
+                let mut list_rect = ui.available_rect_before_wrap();
+                list_rect.max.x += SIDEBAR_MARGIN - 2.0;
+                let mut list_ui = ui.new_child(egui::UiBuilder::new().max_rect(list_rect));
                 egui::ScrollArea::vertical()
                     .id_salt("nav_remotes")
                     .auto_shrink([false, false])
-                    .show(ui, |ui| {
+                    .show(&mut list_ui, |ui| {
+                        ui.set_max_width(row_w);
                         for r in &remotes_snap {
                             let active = self.state.active_tab == AppTab::Explorer
                                 && self.state.current_remote == r.name;
