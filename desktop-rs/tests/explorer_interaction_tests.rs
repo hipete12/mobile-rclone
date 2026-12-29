@@ -796,6 +796,43 @@ fn grid_view_renders_pictures_above_folders_and_other_files() {
     );
 }
 
+/// Without file names there is no caption: the menu button floats over the picture on hover, and
+/// its menu must stay open while the pointer moves away from the picture.
+#[test]
+fn grid_tile_without_caption_opens_its_menu_from_the_floating_button() {
+    let mut h = Harness::new();
+    h.state.entries = vec![FileEntry {
+        name: "alpha_pic.jpg".into(),
+        path: "alpha_pic.jpg".into(),
+        size: 1024,
+        mime_type: "image/jpeg".into(),
+        mod_time_millis: 300,
+        is_dir: false,
+    }];
+    let config = mobile_rclone_desktop::models::GridViewConfig {
+        show_labels: false,
+        ..Default::default()
+    };
+    h.state.enter_grid_view(config, false);
+    let out = h.step(vec![], Modifiers::NONE, 0.2);
+    assert!(find_text_center(&out, "alpha_pic.jpg").is_none());
+    assert!(
+        find_text_center(&out, icons::MORE).is_none(),
+        "the button must be hidden until the tile is hovered"
+    );
+
+    h.step(vec![Event::PointerMoved(Pos2::new(120.0, 200.0))], Modifiers::NONE, 0.05);
+    let hover = h.step(vec![], Modifiers::NONE, 0.05);
+    let more = find_text_center(&hover, icons::MORE).expect("hovering must show the button");
+    h.click_at(more, Modifiers::NONE);
+    let away = Event::PointerMoved(Pos2::new(900.0, 700.0));
+    h.step(vec![away], Modifiers::NONE, 0.05);
+    let menu = h.step(vec![], Modifiers::NONE, 0.05);
+    let rename = find_text_center(&menu, "Rename").expect("the menu must stay open");
+    h.click_at(rename, Modifiers::NONE);
+    assert!(h.dialogs.rename_target.is_some());
+}
+
 #[test]
 fn grid_button_enters_immediately_and_locks_loaded_tile_keys() {
     use mobile_rclone_desktop::models::{CachedMediaEntry, MediaKind};

@@ -382,10 +382,8 @@ fn handle_drag_and_drop_finish(
                 .order(egui::Order::Tooltip)
                 .interactable(false)
                 .show(ctx, |ui| {
-                    use_media_style(ui);
                     let p = ThemePalette::of(ui);
-                    Frame::new()
-                        .fill(p.media_scrim)
+                    Frame::popup(ui.style())
                         .corner_radius(RADIUS_CONTROL)
                         .inner_margin(Margin::symmetric(12, 8))
                         .show(ui, |ui| {
@@ -396,9 +394,9 @@ fn handle_drag_and_drop_finish(
                                     let g = elided_galley(ui.painter(), text, font, color, max_w);
                                     ui.add(egui::Label::new(g).extend());
                                 };
-                                part(&label, p.on_media, 240.0);
+                                part(&label, p.text_primary, 240.0);
                                 if let Some((_, target)) = &pending_drop_folder {
-                                    part(icons::FORWARD, p.on_media_muted, 40.0);
+                                    part(icons::FORWARD, p.text_muted, 40.0);
                                     part(target, p.accent_primary, 200.0);
                                 }
                             });
@@ -595,7 +593,7 @@ fn render_path(
         .iter()
         .find(|r| r.name == current)
         .map_or(icons::CLOUD, icons::icon_for_remote);
-    let select_w = if full_w >= 560.0 { 184.0 } else { 136.0 };
+    let select_w = if full_w >= 560.0 { 184.0 } else { 156.0 };
     select(ui, "explorer_remote", &format!("{icon}  {current}"), select_w, |ui| {
         for r in &remotes {
             let item = MenuItem::choice(r.name == current, r.name.as_str());
@@ -686,7 +684,7 @@ fn render_path(
             }
         }
     }
-    if state.is_loading_files {
+    if state.is_loading_files && !state.entries.is_empty() {
         ui.add_space(SPACE_MD);
         ui.add(egui::Spinner::new().size(16.0).color(p.text_muted));
     }
@@ -1635,7 +1633,7 @@ fn render_masonry_grid(
                 // As many columns as chosen for the pictures, as long as names stay readable.
                 let gap = spacing.clamp(SPACE_SM, SPACE_LG);
                 let fit = |min_w: f32| ((avail + gap) / (min_w + gap)).floor().max(1.0) as usize;
-                let cols = cols.clamp(fit(340.0), fit(190.0));
+                let cols = cols.clamp(fit(340.0), fit(210.0));
                 let w = (avail - gap * (cols as f32 - 1.0)) / cols as f32;
                 let rows = other_indices.len().div_ceil(cols) as f32;
                 let total_h = rows * (COMPACT_TILE_H + gap) - gap;
