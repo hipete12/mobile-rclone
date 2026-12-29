@@ -617,3 +617,85 @@ fn viewer_cache_eviction_and_remotes_quick_connect() {
     );
 }
 
+
+#[test]
+fn update_uploads_only_new_and_changed_files() {
+    use mobile_rclone_desktop::backend::{FfiRcloneBackend, RcloneBackend};
+    use mobile_rclone_desktop::media_cache::{FolderMediaCacheManager, RustMediaCompressor};
+    use mobile_rclone_desktop::models::TransferBatchStatus;
+    use mobile_rclone_desktop::state::DesktopAppState;
+    use mobile_rclone_desktop::thumbnail_cache::ThumbnailCache;
+    use std::sync::Arc;
+    use std::time::{Duration, SystemTime};
+
+    let tmp = TempDir::new().unwrap();
+    let paths = DesktopPaths::resolve(Some(&tmp.path().join("data")), Some(&tmp.path().join("root")));
+    std::fs::create_dir_all(&paths.default_local_root).unwrap();
+    let source = tmp.path().join("Notes");
+    let day = Duration::from_secs(24 * 3600);
+    let write = |name: &str, text: &str, age: Duration| {
+        let path = source.join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, text).unwrap();
+        let file = std::fs::File::options().write(true).open(&path).unwrap();
+        file.set_modified(SystemTime::now() - age).unwrap();
+    };
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let backend: Arc<dyn RcloneBackend> = Arc::new(FfiRcloneBackend::load(None).expect("load FFI bridge"));
+    rt.block_on(backend.init(
+        &paths.vault_path().to_string_lossy(),
+        "",
+        &paths.default_local_root.to_string_lossy(),
+    ))
+    .unwrap();
+    rt.block_on(backend.save_remote("cloud", "memory", &Default::default(), &[])).unwrap();
+    let cache_dir = paths.cache_dir.clone();
+    let mut app = DesktopAppState::new(
+        Arc::clone(&backend),
+        paths,
+        rt.handle().clone(),
+        Arc::new(ThumbnailCache::new(Arc::clone(&backend), &cache_dir, None, 2, 16, 1024)),
+        Arc::new(FolderMediaCacheManager::new(
+            Arc::clone(&backend),
+            Arc::new(RustMediaCompressor),
+            &cache_dir,
+            None,
+        )),
+    );
+    app.current_remote = "cloud".to_string();
+    app.current_path = "bucket".to_string();
+
+    // Returns (completed, unchanged) of the newest batch.
+    let update = |app: &mut DesktopAppState| {
+        app.update_from_host_paths(vec![source.clone()]);
+        for _ in 0..1000 {
+            app.poll_messages();
+            if app.batches[0].status == TransferBatchStatus::Completed {
+                let b = &app.batches[0];
+                assert_eq!(b.completed_bytes, b.total_bytes);
+                return (b.completed_files, b.unchanged_files, b.status_detail.clone());
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("update did not finish: {:?}", app.batches[0]);
+    };
+    let read = |path: &str| {
+        rt.block_on(backend.read_text("cloud", &format!("bucket/Notes/{path}"), 1000)).unwrap()
+    };
+
+    write("same.txt", "same", day * 5);
+    write("changed.txt", "old!", day * 5);
+    write("sub/touched.txt", "touched", day * 5);
+    assert_eq!(update(&mut app), (3, 0, "3 files uploaded".to_string()));
+    rt.block_on(backend.write_text("cloud", "bucket/Notes/only-remote.txt", "keep me")).unwrap();
+    assert_eq!(update(&mut app), (3, 3, "everything is already up to date".to_string()));
+
+    write("changed.txt", "new!", day); // same size, so only the date and content tell
+    write("sub/touched.txt", "touched", day); // same content with a new date
+    write("sub/new.txt", "new file", day);
+    assert_eq!(update(&mut app), (4, 2, "2 files uploaded, 2 already up to date".to_string()));
+    assert_eq!(read("changed.txt"), "new!");
+    assert_eq!(read("sub/new.txt"), "new file");
+    assert_eq!(read("only-remote.txt"), "keep me", "an update must never delete");
+}

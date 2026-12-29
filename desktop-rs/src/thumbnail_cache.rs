@@ -2,7 +2,7 @@ use crate::backend::RcloneBackend;
 use crate::helpers::{
     cache_key_file_name, is_image_entry, is_video_entry, thumbnail_cache_key,
 };
-use crate::models::FileEntry;
+use crate::models::{FileEntry, LOCAL_REMOTE};
 use lru::LruCache;
 use std::collections::HashMap;
 use std::fs;
@@ -131,8 +131,10 @@ impl ThumbnailCache {
             return Some(hit);
         }
 
+        // Files on this device are read directly, so their previews only stay in memory.
+        let use_disk = remote != LOCAL_REMOTE;
         let disk_file = self.thumb_dir.join(format!("{}.jpg", key));
-        if disk_file.exists() {
+        if use_disk && disk_file.exists() {
             let disk_clone = disk_file.clone();
             if let Ok(Some(decoded)) =
                 tokio::task::spawn_blocking(move || decode_sampled_image(&disk_clone, target_px))
@@ -158,15 +160,16 @@ impl ThumbnailCache {
             .await?;
 
         let arc = Arc::new(decoded);
-        let save_thumb = Arc::clone(&arc);
-        let save_dest = disk_file.clone();
-        let thumb_dir = self.thumb_dir.clone();
-        let max_bytes = self.max_disk_cache_bytes;
-        let _ = tokio::task::spawn_blocking(move || {
-            let _ = write_disk_thumb(&save_dest, &save_thumb);
-            trim_disk_cache_dir(&thumb_dir, max_bytes);
-        })
-        .await;
+        if use_disk {
+            let save_thumb = Arc::clone(&arc);
+            let thumb_dir = self.thumb_dir.clone();
+            let max_bytes = self.max_disk_cache_bytes;
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = write_disk_thumb(&disk_file, &save_thumb);
+                trim_disk_cache_dir(&thumb_dir, max_bytes);
+            })
+            .await;
+        }
 
         if let Ok(mut cache) = self.memory_cache.lock() {
             cache.put(key, Arc::clone(&arc));

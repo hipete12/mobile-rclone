@@ -6,7 +6,7 @@ use mobile_rclone_desktop::media_cache::{
     CompressedOutput, FolderMediaCacheManager, MediaCompressionEngine, RustMediaCompressor,
 };
 use mobile_rclone_desktop::models::{
-    BackendSchema, BackendTemplate, CryptSetupRequest, EntropyEstimate, FileEntry, GeneratedSecret,
+    BackendSchema, BackendTemplate, CacheLocation, CryptSetupRequest, EntropyEstimate, FileEntry, GeneratedSecret,
     HandleInfo, ImageCompressionAlgorithm, InitResult, MediaCacheConfig, MediaCacheManifest,
     OAuthStartResult, OAuthWaitResult, RemoteInfo, SecuritySummary, StreamRegistration,
     TransferJob, ValidationResult, VideoCompressionAlgorithm,
@@ -119,12 +119,15 @@ fn guess_mime(name: &str) -> &'static str {
 
 struct FakeBackend {
     state: Mutex<InMemoryRemote>,
+    /// Tracked uploads running now, and the most seen at once.
+    uploads: Mutex<(usize, usize)>,
 }
 
 impl FakeBackend {
     fn new() -> Self {
         Self {
             state: Mutex::new(InMemoryRemote::default()),
+            uploads: Mutex::new((0, 0)),
         }
     }
 }
@@ -269,6 +272,24 @@ impl RcloneBackend for FakeBackend {
         }
         st.put_file(remote, path, bytes, 1_700_000_000_000);
         Ok(())
+    }
+    async fn upload_local_tracked_with_id(
+        &self,
+        local_path: &str,
+        remote: &str,
+        path: &str,
+        _: &str,
+        _: bool,
+    ) -> BackendResult<()> {
+        {
+            let mut up = self.uploads.lock().unwrap();
+            up.0 += 1;
+            up.1 = up.1.max(up.0);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        let res = self.upload_local(local_path, remote, path).await;
+        self.uploads.lock().unwrap().0 -= 1;
+        res
     }
     async fn register_stream(&self, remote: &str, path: &str) -> BackendResult<StreamRegistration> {
         let st = self.state.lock().unwrap();
@@ -976,4 +997,168 @@ async fn load_existing_manifest_fast_populates_without_auto_sync() {
     let loaded = mgr.load_existing_manifest_fast("cloud", "album", &entries).await;
     assert!(loaded.entries.contains_key("shot.jpg"));
     assert_eq!(compressor.image_calls.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn cache_places_cover_whole_remotes_or_folders_but_never_local() {
+    let everywhere = MediaCacheConfig::default();
+    assert!(everywhere.covers("cloud", "") && everywhere.covers("cloud", "a/b"));
+    assert!(!everywhere.covers("local", "") && !everywhere.covers("local", "Pictures"));
+
+    let chosen = MediaCacheConfig {
+        all_remotes: false,
+        locations: vec![
+            CacheLocation::new("photos", ""),
+            CacheLocation::new("cloud", "/Albums/2025/"),
+            CacheLocation::new("cloud", "Albums/2025"),
+            CacheLocation::new("local", "Pictures"),
+        ],
+        ..Default::default()
+    }
+    .normalized();
+    assert_eq!(chosen.locations.len(), 2, "duplicates and local are dropped");
+    assert!(chosen.covers("photos", "") && chosen.covers("photos", "any/folder"));
+    assert!(chosen.covers("cloud", "Albums/2025") && chosen.covers("cloud", "Albums/2025/May"));
+    assert!(!chosen.covers("cloud", "") && !chosen.covers("cloud", "Albums"));
+    assert!(!chosen.covers("cloud", "Albums/2025-old"));
+    assert!(!chosen.covers("local", "Pictures") && !chosen.covers("other", ""));
+
+    // Settings saved by an older version keep caching every online remote.
+    let mut old = serde_json::to_value(&everywhere).unwrap();
+    old.as_object_mut().unwrap().remove("all_remotes");
+    old.as_object_mut().unwrap().remove("locations");
+    assert_eq!(serde_json::from_value::<MediaCacheConfig>(old).unwrap(), everywhere);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scheduler_caches_only_the_chosen_folder_below_an_open_one() {
+    use mobile_rclone_desktop::media_cache::PriorityMediaCacheScheduler;
+
+    let backend = Arc::new(FakeBackend::new());
+    {
+        let mut st = backend.state.lock().unwrap();
+        for path in ["top.jpg", "yes/a.jpg", "yes/sub/b.jpg", "no/c.jpg"] {
+            st.put_file("cloud", path, vec![1; 4000], 1_700_000_000_000);
+        }
+    }
+    let work = TempDir::new().unwrap();
+    let mgr = Arc::new(FolderMediaCacheManager::new(
+        Arc::clone(&backend) as Arc<dyn RcloneBackend>,
+        Arc::new(StubCompressor::default()),
+        work.path(),
+        None,
+    ));
+    let cfg = MediaCacheConfig {
+        enabled: true,
+        all_remotes: false,
+        locations: vec![CacheLocation::new("cloud", "yes")],
+        ..Default::default()
+    };
+    let scheduler = PriorityMediaCacheScheduler::new(
+        mgr,
+        tokio::runtime::Handle::current(),
+        cfg.clone(),
+        Arc::new(|_, _, _| {}),
+        Arc::new(|_, _, _| {}),
+        Arc::new(|_| {}),
+    );
+    let cached = |path: &str| {
+        let key = format!("cloud::{path}.img/{MEDIA_CACHE_MANIFEST_NAME}");
+        backend.state.lock().unwrap().files.contains_key(&key)
+    };
+    let wait_for = |path: &'static str| {
+        let cached = &cached;
+        async move {
+            for _ in 0..250 {
+                if cached(path) {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            panic!("{path} was not cached");
+        }
+    };
+
+    let root = backend.state.lock().unwrap().list_entries("cloud", "");
+    scheduler.open_folder("cloud", "", &root, false);
+    wait_for("yes/").await;
+    wait_for("yes/sub/").await;
+    assert!(!cached("") && !cached("no/"));
+
+    // Choosing every remote takes effect at once.
+    scheduler.update_config(MediaCacheConfig { all_remotes: true, ..cfg });
+    scheduler.open_folder("cloud", "", &root, false);
+    wait_for("").await;
+    wait_for("no/").await;
+}
+
+#[test]
+fn uploads_run_in_parallel_up_to_the_setting_and_survive_a_pause() {
+    use mobile_rclone_desktop::models::TransferBatchStatus;
+    use mobile_rclone_desktop::state::DesktopAppState;
+    use mobile_rclone_desktop::thumbnail_cache::ThumbnailCache;
+    use mobile_rclone_desktop::vault_seed::DesktopPaths;
+    use std::time::Duration;
+
+    let tmp = TempDir::new().unwrap();
+    let source = tmp.path().join("stuff");
+    std::fs::create_dir_all(&source).unwrap();
+    for i in 0..40 {
+        std::fs::write(source.join(format!("{i:02}.bin")), vec![i as u8; 100]).unwrap();
+    }
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let fake = Arc::new(FakeBackend::new());
+    let backend = Arc::clone(&fake) as Arc<dyn RcloneBackend>;
+    let paths = DesktopPaths::resolve(Some(&tmp.path().join("data")), Some(tmp.path()));
+    let new_state = || {
+        DesktopAppState::new(
+            Arc::clone(&backend),
+            paths.clone(),
+            rt.handle().clone(),
+            Arc::new(ThumbnailCache::new(Arc::clone(&backend), &paths.cache_dir, None, 2, 16, 1024)),
+            Arc::new(FolderMediaCacheManager::new(
+                Arc::clone(&backend),
+                Arc::new(StubCompressor::default()),
+                &paths.cache_dir,
+                None,
+            )),
+        )
+    };
+    let mut app = new_state();
+    assert_eq!((app.parallel_uploads(), app.parallel_downloads()), (4, 4));
+    app.set_parallel_files(3, 999);
+    let reopened = new_state();
+    assert_eq!((reopened.parallel_uploads(), reopened.parallel_downloads()), (3, 16));
+
+    app.current_remote = "cloud".to_string();
+    let wait_until = |app: &mut DesktopAppState, what: &str, ok: &dyn Fn(&DesktopAppState) -> bool| {
+        for _ in 0..500 {
+            app.poll_messages();
+            if ok(app) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("timed out: {what}: {:?}", app.batches);
+    };
+    app.upload_host_paths(vec![source]);
+    wait_until(&mut app, "some files done", &|a| a.batches[0].completed_files >= 4);
+    let id = app.batches[0].id.clone();
+    app.pause_batch(&id);
+    wait_until(&mut app, "paused", &|_| fake.uploads.lock().unwrap().0 == 0);
+    std::thread::sleep(Duration::from_millis(60));
+    app.poll_messages();
+    let batch = &app.batches[0];
+    assert_eq!(batch.status, TransferBatchStatus::Paused);
+    assert!(batch.completed_files < 40, "pausing must hold back the rest");
+
+    app.set_parallel_files(6, 4);
+    app.resume_batch(&id);
+    wait_until(&mut app, "completed", &|a| a.batches[0].status == TransferBatchStatus::Completed);
+    let batch = &app.batches[0];
+    assert_eq!((batch.completed_files, batch.failed_files), (40, 0));
+    assert_eq!(batch.completed_bytes, 4000);
+    assert_eq!(fake.uploads.lock().unwrap().1, 6, "most files at once");
+    let st = fake.state.lock().unwrap();
+    assert_eq!(st.files.keys().filter(|k| k.starts_with("cloud::stuff/")).count(), 40);
 }

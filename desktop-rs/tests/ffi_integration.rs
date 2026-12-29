@@ -351,23 +351,40 @@ async fn live_ffi_bridge_full_end_to_end_suite() {
         .expect("clear_finished_transfers");
 
     // 11. Live `.img` per-folder media caching on a CRYPT remote!
+    //     The target has to be off this device: the engine's in-memory storage stands in for a cloud.
+    backend
+        .save_remote("cloud", "memory", &BTreeMap::new(), &[])
+        .await
+        .expect("save in-memory remote");
+    backend
+        .setup_crypt(&CryptSetupRequest {
+            name: "cloud_crypt".to_string(),
+            target_remote: "cloud:bucket/vault".to_string(),
+            password: gen.secret.clone(),
+            salt: String::new(),
+            filename_encryption: "standard".to_string(),
+            directory_name_encryption: true,
+            filename_encoding: "base32".to_string(),
+        })
+        .await
+        .expect("setup_crypt on the in-memory remote");
     let sample_png = tmp_data.path().join("portrait_photo.png");
     write_sample_png(&sample_png, 420, 840);
     backend
-        .mkdir("local_crypt", "gallery")
+        .mkdir("cloud_crypt", "gallery")
         .await
         .expect("mkdir gallery on crypt");
     backend
         .upload_local(
             &sample_png.to_string_lossy(),
-            "local_crypt",
+            "cloud_crypt",
             "gallery/portrait_photo.png",
         )
         .await
         .expect("upload PNG to crypt");
 
     let gallery_entries = backend
-        .list("local_crypt", "gallery")
+        .list("cloud_crypt", "gallery")
         .await
         .expect("list gallery");
     let media_mgr = FolderMediaCacheManager::new(
@@ -385,9 +402,37 @@ async fn live_ffi_bridge_full_end_to_end_suite() {
         ..Default::default()
     };
 
+    // Files on this device are never cached, whatever the remote is called.
+    let mut local_alias = BTreeMap::new();
+    local_alias.insert("remote".to_string(), "local:".to_string());
+    backend
+        .save_remote("sneaky_alias", "alias", &local_alias, &[])
+        .await
+        .expect("save alias of local");
+    for remote in ["local", "local_crypt", "sneaky_alias"] {
+        let folder = format!("never_cached_{remote}");
+        let photo = format!("{folder}/photo.png");
+        backend
+            .upload_local(&sample_png.to_string_lossy(), remote, &photo)
+            .await
+            .expect("upload a photo to local storage");
+        let entries = backend.list(remote, &folder).await.expect("list");
+        assert_eq!(entries.len(), 1);
+        let cancel = Arc::new(AtomicBool::new(false));
+        media_mgr
+            .sync_folder(remote, &folder, &entries, &cache_cfg, true, cancel, |_| {}, |_| {})
+            .await;
+        let single = media_mgr
+            .cache_single_image_if_needed(remote, &folder, &entries[0], &cache_cfg, None, |_| {})
+            .await;
+        assert!(single.is_none(), "{remote} must not be cached");
+        let after = backend.list(remote, &folder).await.expect("list again");
+        assert_eq!(after.len(), 1, "{remote} got a cache folder: {after:?}");
+    }
+
     let status = media_mgr
         .sync_folder(
-            "local_crypt",
+            "cloud_crypt",
             "gallery",
             &gallery_entries,
             &cache_cfg,
@@ -401,7 +446,7 @@ async fn live_ffi_bridge_full_end_to_end_suite() {
     assert!(status.last_error.is_none(), "unexpected error: {:?}", status.last_error);
 
     let after_entries = backend
-        .list("local_crypt", "gallery")
+        .list("cloud_crypt", "gallery")
         .await
         .expect("list gallery after cache");
     assert!(
@@ -410,7 +455,7 @@ async fn live_ffi_bridge_full_end_to_end_suite() {
     );
 
     let cached_thumb_path = media_mgr
-        .get_cached_thumbnail_path("local_crypt", "gallery", "portrait_photo.png")
+        .get_cached_thumbnail_path("cloud_crypt", "gallery", "portrait_photo.png")
         .expect("cached thumb path");
     assert!(cached_thumb_path.starts_with(&format!("gallery/{}/", MEDIA_CACHE_DIR_NAME)));
 
@@ -428,7 +473,7 @@ async fn live_ffi_bridge_full_end_to_end_suite() {
         .find(|e| e.name == "portrait_photo.png")
         .unwrap();
     let decoded = thumb_cache
-        .load_thumbnail("local_crypt", photo_entry, 400, Some(&cached_thumb_path))
+        .load_thumbnail("cloud_crypt", photo_entry, 400, Some(&cached_thumb_path))
         .await
         .expect("decode thumbnail from crypt .img");
     assert!(
@@ -440,16 +485,16 @@ async fn live_ffi_bridge_full_end_to_end_suite() {
 
     // Delete source image and re-sync -> `.img` folder must be automatically removed!
     backend
-        .delete("local_crypt", "gallery/portrait_photo.png", false)
+        .delete("cloud_crypt", "gallery/portrait_photo.png", false)
         .await
         .expect("delete source image");
     let post_del_entries = backend
-        .list("local_crypt", "gallery")
+        .list("cloud_crypt", "gallery")
         .await
         .expect("list gallery post delete");
     media_mgr
         .sync_folder(
-            "local_crypt",
+            "cloud_crypt",
             "gallery",
             &post_del_entries,
             &cache_cfg,
@@ -460,7 +505,7 @@ async fn live_ffi_bridge_full_end_to_end_suite() {
         )
         .await;
     let cleaned_entries = backend
-        .list("local_crypt", "gallery")
+        .list("cloud_crypt", "gallery")
         .await
         .expect("list gallery cleaned");
     assert!(

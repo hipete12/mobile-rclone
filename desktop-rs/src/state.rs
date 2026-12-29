@@ -13,7 +13,7 @@ use crate::models::{
     GeneratedSecret, GridViewConfig, ImageViewerState, MediaCacheConfig, MediaCacheManifest,
     OpenStrategy, ProgressDetailTarget, RemoteInfo, SecuritySummary, SortOrder,
     StreamRegistration, ThemeMode, TransferBatchDirection, TransferBatchItemStatus,
-    TransferBatchStatus, TransferJob, ValidationResult,
+    TransferBatchStatus, TransferJob, ValidationResult, LOCAL_REMOTE, MAX_PARALLEL_FILES,
 };
 use crate::thumbnail_cache::{decode_sampled_image, DecodedThumb, ThumbnailCache};
 use crate::vault_seed::DesktopPaths;
@@ -23,6 +23,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use tokio::runtime::Handle;
 use tokio::sync::mpsc;
+use tokio::task::JoinSet;
+
+fn clamp_parallel(files: usize) -> usize {
+    files.clamp(1, MAX_PARALLEL_FILES)
+}
 
 /// Messages sent from background Tokio worker tasks back to the UI state.
 #[derive(Debug)]
@@ -240,6 +245,10 @@ pub struct DesktopAppState {
     pub status_message: Option<String>,
     pub error_message: Option<String>,
 
+    // Files transferred at once per direction, shared with running batches
+    parallel_uploads: Arc<AtomicUsize>,
+    parallel_downloads: Arc<AtomicUsize>,
+
     // Repaint hook for GUI mode
     pub on_notify: Option<Arc<dyn Fn() + Send + Sync>>,
     notify_slot: Arc<StdMutex<Option<Arc<dyn Fn() + Send + Sync>>>>,
@@ -379,6 +388,8 @@ impl DesktopAppState {
             viewer_focus_index: Arc::new(AtomicUsize::new(0)),
             status_message: None,
             error_message: None,
+            parallel_uploads: Arc::new(AtomicUsize::new(clamp_parallel(settings.parallel_uploads))),
+            parallel_downloads: Arc::new(AtomicUsize::new(clamp_parallel(settings.parallel_downloads))),
             on_notify: None,
             notify_slot,
         }
@@ -387,6 +398,46 @@ impl DesktopAppState {
     pub fn set_theme_mode(&mut self, mode: ThemeMode) {
         self.theme_mode = mode;
         self.persist_settings();
+    }
+
+    pub fn parallel_uploads(&self) -> usize {
+        self.parallel_uploads.load(Ordering::Relaxed)
+    }
+
+    pub fn parallel_downloads(&self) -> usize {
+        self.parallel_downloads.load(Ordering::Relaxed)
+    }
+
+    /// Sets how many files upload and download at once, counted over all transfers.
+    pub fn set_parallel_files(&mut self, uploads: usize, downloads: usize) {
+        let (uploads, downloads) = (clamp_parallel(uploads), clamp_parallel(downloads));
+        self.parallel_uploads.store(uploads, Ordering::Relaxed);
+        self.parallel_downloads.store(downloads, Ordering::Relaxed);
+        self.persist_settings();
+        let backend = Arc::clone(&self.backend);
+        let tx = self.tx.clone();
+        let notify = self.on_notify.clone();
+        self.rt.spawn(async move {
+            if let Err(err) = backend.set_transfer_limits(uploads, downloads).await {
+                Self::emit_from(&tx, &notify, AppMessage::Error(err.to_string()));
+            }
+        });
+    }
+
+    /// True when the remote keeps its files on this device, also through an alias or crypt remote.
+    pub fn is_local_storage(&self, remote: &str) -> bool {
+        remote == LOCAL_REMOTE
+            || self
+                .remotes
+                .iter()
+                .any(|r| r.name == remote && (r.is_default_local || r.is_local_storage))
+    }
+
+    /// Whether the media cache is on and may be used in this folder.
+    pub fn caches_folder(&self, remote: &str, path: &str) -> bool {
+        self.media_cache_config.enabled
+            && self.media_cache_config.covers(remote, path)
+            && !self.is_local_storage(remote)
     }
 
     pub fn toggle_theme_mode(&mut self) {
@@ -421,6 +472,8 @@ impl DesktopAppState {
             default_apps_by_ext: self.default_apps_by_ext.clone(),
             use_builtin_image_viewer: self.use_builtin_image_viewer,
             theme_mode: self.theme_mode,
+            parallel_uploads: self.parallel_uploads(),
+            parallel_downloads: self.parallel_downloads(),
         };
         let _ = self.paths.save_settings(&settings);
     }
@@ -506,6 +559,7 @@ impl DesktopAppState {
         let paths = self.paths.clone();
         let tx = self.tx.clone();
         let notify = self.on_notify.clone();
+        let (uploads, downloads) = (self.parallel_uploads(), self.parallel_downloads());
 
         self.rt.spawn(async move {
             let existing_seed = paths.load_seed_or_empty();
@@ -517,6 +571,9 @@ impl DesktopAppState {
                     if existing_seed.trim().is_empty() && !init_res.keypair_seed_json.trim().is_empty()
                     {
                         let _ = paths.save_seed(&init_res.keypair_seed_json);
+                    }
+                    if let Err(err) = backend.set_transfer_limits(uploads, downloads).await {
+                        Self::emit_from(&tx, &notify, AppMessage::Error(err.to_string()));
                     }
                     let templates = backend.supported_backends().await.unwrap_or_default();
                     let remotes = backend.list_remotes().await.unwrap_or_default();
@@ -796,6 +853,7 @@ impl DesktopAppState {
         match tab {
             AppTab::Remotes => self.refresh_remotes(),
             AppTab::Transfers => self.refresh_transfers(),
+            AppTab::Settings => self.refresh_remotes(),
             AppTab::Explorer => {}
         }
     }
@@ -912,13 +970,15 @@ impl DesktopAppState {
         self.persist_settings();
         self.media_cache_scheduler
             .update_config(self.media_cache_config.clone());
+        let remote = self.current_remote.clone();
+        let path = self.current_path.clone();
+        if !self.caches_folder(&remote, &path) {
+            self.folder_cache_status = None;
+        }
         if self.media_cache_config.enabled {
-            let remote = self.current_remote.clone();
-            let path = self.current_path.clone();
             let entries = self.entries.clone();
             self.trigger_folder_cache_sync(&remote, &path, &entries, true);
         } else {
-            self.folder_cache_status = None;
             self.background_cache_status = BackgroundCacheStatus::default();
         }
     }
@@ -930,6 +990,14 @@ impl DesktopAppState {
         }
         let remote = self.current_remote.clone();
         let path = self.current_path.clone();
+        if !self.caches_folder(&remote, &path) {
+            self.status_message = Some(if self.is_local_storage(&remote) {
+                "Files on this device are never cached".to_string()
+            } else {
+                "This folder is not one of the places to cache".to_string()
+            });
+            return;
+        }
         let entries = self.entries.clone();
         self.trigger_folder_cache_sync(&remote, &path, &entries, true);
     }
@@ -1716,8 +1784,12 @@ impl DesktopAppState {
         let backend = Arc::clone(&self.backend);
         let tx = self.tx.clone();
         let notify = self.on_notify.clone();
+        let limit = match snapshot.direction {
+            TransferBatchDirection::Upload => Arc::clone(&self.parallel_uploads),
+            TransferBatchDirection::Download => Arc::clone(&self.parallel_downloads),
+        };
         self.rt.spawn(async move {
-            Self::execute_desktop_batch(backend, tx, notify, snapshot, pause_flag, cancel_flag)
+            Self::execute_desktop_batch(backend, tx, notify, snapshot, pause_flag, cancel_flag, limit)
                 .await;
         });
     }
@@ -1741,6 +1813,33 @@ impl DesktopAppState {
         self.batches.retain(|b| !b.status.is_terminal());
     }
 
+    /// Sums up the files being transferred: names, bytes and speed.
+    fn show_active_files(
+        batch: &mut DesktopTransferBatch,
+        in_flight: &BTreeMap<usize, (i64, i64, f64)>,
+        verb: &str,
+    ) {
+        batch.active_file_transferred = in_flight.values().map(|f| f.0).sum();
+        batch.active_file_total = in_flight.values().map(|f| f.1).sum();
+        batch.speed_bytes_per_sec = in_flight.values().map(|f| f.2).sum();
+        let Some(first) = in_flight.keys().next() else {
+            batch.active_file_name.clear();
+            return;
+        };
+        batch.active_file_name = batch.items[*first].display_name.clone();
+        if in_flight.len() > 1 {
+            batch.active_file_name += &format!(" and {} more", in_flight.len() - 1);
+        }
+        batch.status_detail = format!(
+            "{} {}/{}: {}",
+            verb,
+            (batch.completed_files + in_flight.len()).min(batch.total_files),
+            batch.total_files,
+            batch.active_file_name
+        );
+    }
+
+    /// Transfers the files of a batch, up to `limit` at once.
     async fn execute_desktop_batch(
         backend: Arc<dyn RcloneBackend>,
         tx: mpsc::UnboundedSender<AppMessage>,
@@ -1748,122 +1847,140 @@ impl DesktopAppState {
         mut batch: DesktopTransferBatch,
         pause_flag: Arc<AtomicBool>,
         cancel_flag: Arc<AtomicBool>,
+        limit: Arc<AtomicUsize>,
     ) {
         let is_download = batch.direction == TransferBatchDirection::Download;
         let past_verb = if is_download { "Downloaded" } else { "Uploaded" };
         let pres_verb = if is_download { "Downloading" } else { "Uploading" };
 
-        let len = batch.items.len();
-        for idx in 0..len {
-            if cancel_flag.load(Ordering::Relaxed) || pause_flag.load(Ordering::Relaxed) {
+        // Every task returns the bytes it moved, or `None` for a file that was already the same.
+        let mut running: JoinSet<(usize, Result<Option<i64>, String>)> = JoinSet::new();
+        // Bytes done, size and speed of every file being transferred right now.
+        let mut in_flight: BTreeMap<usize, (i64, i64, f64)> = BTreeMap::new();
+        let mut next = 0;
+        let mut ticker = tokio::time::interval(std::time::Duration::from_millis(250));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let stopping =
+            || cancel_flag.load(Ordering::Relaxed) || pause_flag.load(Ordering::Relaxed);
+
+        loop {
+            // The limit is read every time, so a new setting applies to running batches too.
+            while !stopping()
+                && next < batch.items.len()
+                && in_flight.len() < limit.load(Ordering::Relaxed).max(1)
+            {
+                let idx = next;
+                next += 1;
+                if batch.items[idx].status == TransferBatchItemStatus::Completed {
+                    continue;
+                }
+                batch.items[idx].status = TransferBatchItemStatus::Running;
+                batch.items[idx].error.clear();
+                in_flight.insert(idx, (0, batch.items[idx].size_bytes, 0.0));
+                Self::show_active_files(&mut batch, &in_flight, pres_verb);
+                Self::emit_from(&tx, &notify, AppMessage::BatchUpdated(batch.clone()));
+
+                let item = batch.items[idx].clone();
+                let backend = Arc::clone(&backend);
+                let transfer_id = format!("{}#{}", batch.id, idx);
+                let (src_remote, dst_remote) = (batch.src_remote.clone(), batch.dst_remote.clone());
+                let only_changed = batch.only_changed;
+                running.spawn(async move {
+                    let res = if is_download {
+                        if let Some(parent) = PathBuf::from(&item.local_dest_path).parent() {
+                            let _ = std::fs::create_dir_all(parent);
+                        }
+                        backend
+                            .download_local_tracked_with_id(
+                                &src_remote,
+                                &item.remote_path,
+                                &item.local_dest_path,
+                                &transfer_id,
+                                true,
+                            )
+                            .await
+                            .map(Some)
+                    } else if only_changed {
+                        backend
+                            .upload_if_different_with_id(
+                                &item.source_local_path,
+                                &dst_remote,
+                                &item.remote_path,
+                                &transfer_id,
+                                true,
+                            )
+                            .await
+                            .map(|uploaded| uploaded.then_some(item.size_bytes))
+                    } else {
+                        backend
+                            .upload_local_tracked_with_id(
+                                &item.source_local_path,
+                                &dst_remote,
+                                &item.remote_path,
+                                &transfer_id,
+                                true,
+                            )
+                            .await
+                            .map(|_| Some(item.size_bytes))
+                    };
+                    (idx, res.map_err(|e| e.to_string()))
+                });
+            }
+            if running.is_empty() {
                 break;
             }
-            if batch.items[idx].status == TransferBatchItemStatus::Completed {
-                continue;
-            }
-            let item_name = batch.items[idx].display_name.clone();
-            let item_size = batch.items[idx].size_bytes;
-            let src_local = batch.items[idx].source_local_path.clone();
-            let remote_path = batch.items[idx].remote_path.clone();
-            let local_dest = batch.items[idx].local_dest_path.clone();
 
-            batch.items[idx].status = TransferBatchItemStatus::Running;
-            batch.items[idx].error.clear();
-            batch.active_file_name = item_name.clone();
-            batch.active_file_transferred = 0;
-            batch.active_file_total = item_size;
-            batch.status_detail = format!(
-                "{} {}/{}: {}",
-                pres_verb,
-                batch.completed_files + 1,
-                batch.total_files,
-                item_name
-            );
-            Self::emit_from(&tx, &notify, AppMessage::BatchUpdated(batch.clone()));
-
-            let transfer_id = format!("{}#{}", batch.id, idx);
-            let poller_done = Arc::new(AtomicBool::new(false));
-            let p_done = Arc::clone(&poller_done);
-            let p_backend = Arc::clone(&backend);
-            let p_tx = tx.clone();
-            let p_notify = notify.clone();
-            let p_pause = Arc::clone(&pause_flag);
-            let p_cancel = Arc::clone(&cancel_flag);
-            let p_tid = transfer_id.clone();
-            let mut p_batch = batch.clone();
-
-            let poller_handle = tokio::spawn(async move {
-                while !p_done.load(Ordering::Relaxed) {
-                    if p_pause.load(Ordering::Relaxed) || p_cancel.load(Ordering::Relaxed) {
-                        let _ = p_backend.cancel_transfer(&p_tid).await;
-                        break;
-                    }
-                    if let Ok(job) = p_backend.get_transfer(&p_tid).await {
-                        p_batch.active_file_transferred = job.transferred_bytes.max(0);
-                        if job.total_bytes > 0 {
-                            p_batch.active_file_total = job.total_bytes;
+            tokio::select! {
+                Some(done) = running.join_next() => {
+                    let Ok((idx, res)) = done else { continue };
+                    in_flight.remove(&idx);
+                    let item = &mut batch.items[idx];
+                    match res {
+                        Ok(moved) => {
+                            item.status = TransferBatchItemStatus::Completed;
+                            batch.completed_files += 1;
+                            batch.completed_bytes += if item.size_bytes > 0 {
+                                item.size_bytes
+                            } else {
+                                moved.unwrap_or(0).max(0)
+                            };
+                            if moved.is_none() {
+                                batch.unchanged_files += 1;
+                            }
                         }
-                        p_batch.speed_bytes_per_sec = job.speed_bytes_per_sec;
-                        Self::emit_from(&p_tx, &p_notify, AppMessage::BatchUpdated(p_batch.clone()));
+                        Err(_) if stopping() => item.status = TransferBatchItemStatus::Pending,
+                        Err(err) => {
+                            item.status = TransferBatchItemStatus::Failed;
+                            item.error = err.clone();
+                            batch.failed_files += 1;
+                            batch.last_error = err;
+                        }
                     }
-                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
                 }
-            });
-
-            let res: Result<i64, String> = if is_download {
-                if let Some(parent) = PathBuf::from(&local_dest).parent() {
-                    let _ = std::fs::create_dir_all(parent);
-                }
-                backend
-                    .download_local_tracked_with_id(
-                        &batch.src_remote,
-                        &remote_path,
-                        &local_dest,
-                        &transfer_id,
-                        true,
-                    )
-                    .await
-                    .map_err(|e| e.to_string())
-            } else {
-                backend
-                    .upload_local_tracked_with_id(
-                        &src_local,
-                        &batch.dst_remote,
-                        &remote_path,
-                        &transfer_id,
-                        true,
-                    )
-                    .await
-                    .map(|_| item_size)
-                    .map_err(|e| e.to_string())
-            };
-
-            poller_done.store(true, Ordering::Relaxed);
-            let _ = poller_handle.await;
-
-            match res {
-                Ok(actual_bytes) => {
-                    batch.items[idx].status = TransferBatchItemStatus::Completed;
-                    batch.completed_files += 1;
-                    let delta = if item_size > 0 { item_size } else { actual_bytes.max(0) };
-                    batch.completed_bytes += delta;
-                    batch.active_file_transferred = 0;
-                    batch.active_file_total = 0;
-                }
-                Err(err) => {
-                    if pause_flag.load(Ordering::Relaxed) || cancel_flag.load(Ordering::Relaxed) {
-                        batch.items[idx].status = TransferBatchItemStatus::Pending;
-                    } else {
-                        batch.items[idx].status = TransferBatchItemStatus::Failed;
-                        batch.items[idx].error = err.clone();
-                        batch.failed_files += 1;
-                        batch.last_error = err;
+                _ = ticker.tick() => {
+                    for (idx, (done, total, speed)) in &mut in_flight {
+                        let id = format!("{}#{}", batch.id, idx);
+                        if stopping() {
+                            let _ = backend.cancel_transfer(&id).await;
+                        } else if let Ok(job) = backend.get_transfer(&id).await {
+                            *done = job.transferred_bytes.max(0);
+                            if job.total_bytes > 0 {
+                                *total = job.total_bytes;
+                            }
+                            *speed = job.speed_bytes_per_sec;
+                        }
                     }
-                    batch.active_file_transferred = 0;
-                    batch.active_file_total = 0;
                 }
             }
+            Self::show_active_files(&mut batch, &in_flight, pres_verb);
             Self::emit_from(&tx, &notify, AppMessage::BatchUpdated(batch.clone()));
+        }
+        // Only left over when a transfer task crashed.
+        for idx in in_flight.into_keys() {
+            batch.items[idx].status = TransferBatchItemStatus::Failed;
+            batch.items[idx].error = "The transfer stopped unexpectedly".to_string();
+            batch.last_error = batch.items[idx].error.clone();
+            batch.failed_files += 1;
         }
 
         batch.active_file_name.clear();
@@ -1885,18 +2002,19 @@ impl DesktopAppState {
             );
         } else if batch.failed_files == 0 && batch.completed_files >= batch.total_files {
             batch.status = TransferBatchStatus::Completed;
-            batch.status_detail = format!(
-                "{} {}/{} file(s)",
-                past_verb, batch.completed_files, batch.total_files
-            );
-            Self::emit_from(
-                &tx,
-                &notify,
-                AppMessage::Status(format!(
-                    "{} \"{}\" ({}/{} files)",
-                    past_verb, batch.title, batch.completed_files, batch.total_files
-                )),
-            );
+            let (detail, message) = if batch.only_changed {
+                let detail = batch.update_summary();
+                let message = format!("Updated \"{}\": {}", batch.title, detail);
+                (detail, message)
+            } else {
+                let (done, total) = (batch.completed_files, batch.total_files);
+                (
+                    format!("{past_verb} {done}/{total} file(s)"),
+                    format!("{past_verb} \"{}\" ({done}/{total} files)", batch.title),
+                )
+            };
+            batch.status_detail = detail;
+            Self::emit_from(&tx, &notify, AppMessage::Status(message));
         } else {
             batch.status = TransferBatchStatus::Failed;
             batch.status_detail = format!(
@@ -1917,6 +2035,52 @@ impl DesktopAppState {
     }
 
     pub fn upload_host_paths(&mut self, paths: Vec<PathBuf>) {
+        self.start_host_upload(paths, false);
+    }
+
+    /// Completes the files whose size and time match the copy on the remote, with one listing per
+    /// folder instead of one request per file. The others are compared one by one later on.
+    async fn mark_unchanged(
+        backend: &dyn RcloneBackend,
+        remote: &str,
+        items: &mut [DesktopBatchItem],
+        cancel_flag: &AtomicBool,
+    ) -> usize {
+        let mut folders: HashMap<String, HashMap<String, (i64, i64)>> = HashMap::new();
+        let mut unchanged = 0;
+        for item in items {
+            if cancel_flag.load(Ordering::Relaxed) {
+                break;
+            }
+            let modified = std::fs::metadata(&item.source_local_path)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
+            let Some(modified) = modified else { continue };
+            let folder = parent_path(&item.remote_path);
+            if !folders.contains_key(&folder) {
+                let listed = backend.list(remote, &folder).await.unwrap_or_default();
+                let files = listed.into_iter().filter(|e| !e.is_dir);
+                let files = files.map(|e| (e.path, (e.size, e.mod_time_millis))).collect();
+                folders.insert(folder.clone(), files);
+            }
+            if let Some((size, time)) = folders[&folder].get(&item.remote_path) {
+                if *size == item.size_bytes && (time - modified.as_millis() as i64).abs() < 1000 {
+                    item.status = TransferBatchItemStatus::Completed;
+                    unchanged += 1;
+                }
+            }
+        }
+        unchanged
+    }
+
+    /// Uploads files that are new or differ from the copy on the remote and skips the rest.
+    /// Nothing on the remote is deleted.
+    pub fn update_from_host_paths(&mut self, paths: Vec<PathBuf>) {
+        self.start_host_upload(paths, true);
+    }
+
+    fn start_host_upload(&mut self, paths: Vec<PathBuf>, only_changed: bool) {
         if paths.is_empty() {
             return;
         }
@@ -1948,7 +2112,11 @@ impl DesktopAppState {
             dst_remote: dst_remote.clone(),
             dst_dir: dst_dir.clone(),
             status: TransferBatchStatus::Preparing,
-            status_detail: format!("Scanning \"{}\"…", title),
+            status_detail: if only_changed {
+                format!("Comparing \"{}\" with the remote…", title)
+            } else {
+                format!("Scanning \"{}\"…", title)
+            },
             last_error: String::new(),
             created_at_ms: crate::media_cache::now_millis(),
             total_files: 0,
@@ -1960,10 +2128,13 @@ impl DesktopAppState {
             active_file_transferred: 0,
             active_file_total: 0,
             speed_bytes_per_sec: 0.0,
+            only_changed,
+            unchanged_files: 0,
             items: Vec::new(),
         };
         self.upsert_batch(initial.clone());
         self.status_message = Some(format!("Preparing upload for \"{}\"…", title));
+        let limit = Arc::clone(&self.parallel_uploads);
 
         let backend = Arc::clone(&self.backend);
         let tx = self.tx.clone();
@@ -2045,6 +2216,13 @@ impl DesktopAppState {
             }
 
             let mut prepared = initial;
+            if only_changed {
+                prepared.unchanged_files =
+                    Self::mark_unchanged(&*backend, &dst_remote, &mut items, &cancel_flag).await;
+                let same = items.iter().filter(|i| i.status == TransferBatchItemStatus::Completed);
+                prepared.completed_files = prepared.unchanged_files;
+                prepared.completed_bytes = same.map(|i| i.size_bytes).sum();
+            }
             prepared.total_files = items.len();
             prepared.total_bytes = total_bytes;
             prepared.items = items;
@@ -2052,7 +2230,7 @@ impl DesktopAppState {
             prepared.status_detail = format!("Uploading 0/{} file(s)…", prepared.total_files);
             Self::emit_from(&tx, &notify, AppMessage::BatchUpdated(prepared.clone()));
 
-            Self::execute_desktop_batch(backend, tx, notify, prepared, pause_flag, cancel_flag)
+            Self::execute_desktop_batch(backend, tx, notify, prepared, pause_flag, cancel_flag, limit)
                 .await;
         });
     }
@@ -2206,10 +2384,13 @@ impl DesktopAppState {
             active_file_transferred: 0,
             active_file_total: 0,
             speed_bytes_per_sec: 0.0,
+            only_changed: false,
+            unchanged_files: 0,
             items: Vec::new(),
         };
         self.upsert_batch(initial.clone());
         self.status_message = Some(format!("Preparing download for \"{}\"…", title));
+        let limit = Arc::clone(&self.parallel_downloads);
 
         let backend = Arc::clone(&self.backend);
         let tx = self.tx.clone();
@@ -2316,6 +2497,7 @@ impl DesktopAppState {
                 prepared,
                 pause_flag,
                 cancel_flag,
+                limit,
             )
             .await;
         });
@@ -2561,6 +2743,7 @@ impl DesktopAppState {
         let thumb_cache = Arc::clone(&self.thumbnail_cache);
         let media_mgr = Arc::clone(&self.media_cache_manager);
         let media_cfg = self.media_cache_config.clone();
+        let cache_folder = self.caches_folder(&viewer.remote, &viewer.folder_path);
         let tx = self.tx.clone();
         let notify = self.on_notify.clone();
         let target_px: u32 = 180;
@@ -2609,7 +2792,7 @@ impl DesktopAppState {
                         &notify,
                         AppMessage::ThumbnailLoaded { cache_key, thumb },
                     );
-                } else if media_cfg.enabled {
+                } else if cache_folder {
                     // Single download -> decode strip thumb AND cache into `.img/` sequentially!
                     if let Some(src_file) = thumb_cache
                         .resolve_original_source_file(&viewer.remote, entry)

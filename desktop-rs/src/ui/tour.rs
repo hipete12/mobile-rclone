@@ -10,8 +10,8 @@
 use super::tour_gallery::{self, Gallery};
 use super::{icons, DesktopApp};
 use crate::models::{
-    AppTab, BackgroundCacheStatus, CachedMediaEntry, ClipboardEntry, ClipboardMode, ClipboardState, DesktopBatchItem, DesktopTransferBatch,
-    ExplorerViewMode, FileEntry, FolderCacheStatus, GridViewConfig, ProgressDetailTarget,
+    AppTab, BackgroundCacheStatus, CacheLocation, CachedMediaEntry, ClipboardEntry, ClipboardMode, ClipboardState, DesktopBatchItem, DesktopTransferBatch,
+    ExplorerViewMode, FileEntry, FolderCacheStatus, GridViewConfig, MediaCacheConfig, ProgressDetailTarget,
     RemoteInfo, StreamRegistration, ThemeMode, TransferBatchDirection as Dir,
     TransferBatchItemStatus as ItemStatus, TransferBatchStatus as Status, TransferJob,
     ValidationResult, VideoCompressionAlgorithm,
@@ -363,6 +363,37 @@ const STATE_STEPS: &[Step] = &[
         true
     })
     .ready(|app| !app.state.local_picker_loading),
+    // Settings
+    Step::new("80_settings.png", |app| {
+        app.state.remotes = many_remotes();
+        app.state.active_tab = AppTab::Settings;
+        true
+    }),
+    Step::new("81_settings_chosen_places.png", |app| {
+        app.state.remotes = many_remotes().into_iter().take(5).collect();
+        app.state.active_tab = AppTab::Settings;
+        app.state.current_remote = "gdrive-personal".into();
+        app.state.current_path = "Family/Summer 2025".into();
+        app.state.media_cache_config = MediaCacheConfig {
+            enabled: true,
+            all_remotes: false,
+            locations: vec![
+                CacheLocation::new("minio-homelab", ""),
+                CacheLocation::new("gdrive-personal", "Pictures/2025"),
+                CacheLocation::new("vault_crypt", "照片/A folder with quite a long name/Originals/Edited"),
+            ],
+            ..Default::default()
+        };
+        app.state.persist_settings();
+        true
+    }),
+    Step::new("82_media_cache_chosen_places.png", |app| {
+        app.state.media_cache_config.all_remotes = false;
+        app.state.current_remote = "gdrive-personal".into();
+        app.explorer_dialogs.open_media_cache(&app.state.media_cache_config);
+        true
+    }),
+    Step::new("83_add_menu.png", |_| true).click(&["Add"]),
     // Transfers
     Step::new("40_transfers_active.png", |app| {
         app.state.active_tab = AppTab::Transfers;
@@ -649,6 +680,7 @@ fn many_remotes() -> Vec<RemoteInfo> {
         endpoint: endpoint.into(),
         target_remote: target.into(),
         is_default_local: name == "local",
+        is_local_storage: name == "local",
         is_crypt: kind == "crypt",
         supports_oauth: matches!(kind, "drive" | "onedrive" | "dropbox"),
         has_custom_endpoint: !endpoint.is_empty(),
@@ -773,6 +805,8 @@ fn batch(
         active_file_transferred: if active { per_file * 2 / 3 } else { 0 },
         active_file_total: if active { per_file } else { 0 },
         speed_bytes_per_sec: if active { 11.8 * MB as f64 } else { 0.0 },
+        only_changed: false,
+        unchanged_files: 0,
         items,
     }
 }
@@ -883,7 +917,7 @@ fn reset(app: &mut DesktopApp, baseline: &Baseline) {
     s.folder_cache_status = None;
     s.background_cache_status = Default::default();
     s.current_folder_cache_manifest = Default::default();
-    s.media_cache_config.enabled = false;
+    s.media_cache_config = Default::default();
     s.status_message = None;
     s.error_message = None;
     s.local_picker_selected.clear();
