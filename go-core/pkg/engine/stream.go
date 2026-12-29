@@ -104,7 +104,7 @@ type StreamStatus struct {
 	Ended bool `json:"ended"`
 	// Loaded lists the parts of the file that can be played without waiting, as start and end
 	// (exclusive) in bytes.
-	Loaded [][2]int64 `json:"loaded"`
+	Loaded [][2]int64 `json:"loaded,omitempty"`
 	Size   int64      `json:"size"`
 }
 

@@ -3,6 +3,7 @@ package engine
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -215,5 +216,9 @@ func TestOnlineStreamsAreBufferedAndReportWhatIsLoaded(t *testing.T) {
 	eng.RevokeStream(reg.Token)
 	if st := eng.StreamStatus(reg.Token); st.Known || len(st.Loaded) != 0 {
 		t.Fatalf("stopped stream: %+v", st)
+	}
+	// The apps expect a list or nothing at all.
+	if text, _ := json.Marshal(eng.StreamStatus(reg.Token)); bytes.Contains(text, []byte("null")) {
+		t.Fatalf("status of a stopped stream: %s", text)
 	}
 }
