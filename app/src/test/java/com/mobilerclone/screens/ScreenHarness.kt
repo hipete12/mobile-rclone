@@ -4,8 +4,14 @@ import android.content.pm.ActivityInfo
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.HardwareRenderer
 import android.graphics.Insets
 import android.graphics.Paint
+import android.graphics.PixelFormat
+import android.graphics.RenderNode
+import android.media.ImageReader
+import android.os.Handler
+import android.os.Looper
 import android.view.Gravity
 import android.view.View
 import android.view.WindowInsets
@@ -26,6 +32,9 @@ import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTextReplacement
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipeUp
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.snapshots.ObserverHandle
+import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.core.view.WindowCompat
 import com.mobilerclone.MobileRcloneRoot
@@ -65,7 +74,8 @@ data class Device(
 
 /**
  * One screen state. [backend] prepares the data served by the fake backend, [state] adjusts the UI
- * state once the app has started, [act] performs taps to open menus, dialogs and the like.
+ * state once the app has started, [act] performs taps to open menus, dialogs and the like. With
+ * [content] that composable is shown instead of the app.
  */
 class Scenario(
     val name: String,
@@ -73,6 +83,7 @@ class Scenario(
     val initializing: Boolean = false,
     val backend: DemoBackend.() -> Unit = {},
     val state: (MainUiState) -> MainUiState = { it },
+    val content: (@Composable () -> Unit)? = null,
     val act: Robot.() -> Unit = {}
 )
 
@@ -81,6 +92,7 @@ class Robot(private val rule: ComposeTestRule, val device: Device) {
     lateinit var controller: MainController
         private set
     private lateinit var activity: ComponentActivity
+    private var writeObserver: ObserverHandle? = null
 
     fun setState(block: (MainUiState) -> MainUiState) {
         @Suppress("UNCHECKED_CAST")
@@ -94,7 +106,7 @@ class Robot(private val rule: ComposeTestRule, val device: Device) {
     /** Lets IO work (thumbnails) finish, and recomposition and animations run to the end. */
     fun settle(rounds: Int = 3) = repeat(rounds) {
         Thread.sleep(15)
-        Shadows.shadowOf(android.os.Looper.getMainLooper()).idleFor(50, java.util.concurrent.TimeUnit.MILLISECONDS)
+        Shadows.shadowOf(Looper.getMainLooper()).idleFor(50, java.util.concurrent.TimeUnit.MILLISECONDS)
         dispatchInsets()
         rule.waitForIdle()
     }
@@ -120,8 +132,10 @@ class Robot(private val rule: ComposeTestRule, val device: Device) {
 
     /** Taps the first of [labels] which exists, so that scenarios survive a reworded control. */
     fun tapAny(vararg labels: String) {
-        for (label in labels) if (runCatching { tap(label) }.isSuccess) return
-        error("None of ${labels.toList()} can be tapped")
+        val present = labels.firstOrNull { label ->
+            rule.onAllNodes(hasClickAction() and labelled(label)).fetchSemanticsNodes().isNotEmpty()
+        }
+        tap(checkNotNull(present) { "None of ${labels.toList()} can be tapped" })
     }
 
     fun longPress(label: String) {
@@ -134,8 +148,11 @@ class Robot(private val rule: ComposeTestRule, val device: Device) {
         settle()
     }
 
+    /** Swipes up on the tallest scrolling element. */
     fun swipeUp() {
-        node(androidx.compose.ui.test.hasScrollAction(), -1).performTouchInput { swipeUp() }
+        val all = rule.onAllNodes(androidx.compose.ui.test.hasScrollAction())
+        val tallest = all.fetchSemanticsNodes().withIndex().maxBy { it.value.size.height }.index
+        all[tallest].performTouchInput { swipeUp() }
         settle()
     }
 
@@ -151,7 +168,7 @@ class Robot(private val rule: ComposeTestRule, val device: Device) {
         settle()
     }
 
-    fun launch(scenario: Scenario, theme: AppThemeMode, content: (@androidx.compose.runtime.Composable () -> Unit)? = null) {
+    fun launch(scenario: Scenario, theme: AppThemeMode) {
         val night = if (theme == AppThemeMode.DARK) "night" else "notnight"
         val orientation = if (device.widthDp > device.heightDp) "land" else "port"
         RuntimeEnvironment.setQualifiers(
@@ -165,9 +182,20 @@ class Robot(private val rule: ComposeTestRule, val device: Device) {
                 name = ComponentActivity::class.java.name
                 packageName = app.packageName
                 this.theme = app.applicationInfo.theme
+                flags = ActivityInfo.FLAG_HARDWARE_ACCELERATED
             }
         )
         androidx.test.espresso.IdlingPolicies.setMasterPolicyTimeout(8, java.util.concurrent.TimeUnit.SECONDS)
+        // Compose applies state writes from a process-wide coroutine that can die with the looper of an
+        // earlier test. Applying them here as well keeps every test independent.
+        var posted = false
+        val handler = Handler(Looper.getMainLooper())
+        writeObserver = Snapshot.registerGlobalWriteObserver {
+            if (!posted) {
+                posted = true
+                handler.post { posted = false; Snapshot.sendApplyNotifications() }
+            }
+        }
         val backend = DemoBackend().apply(scenario.backend)
         controller = MainController(backend, initialThemeMode = theme)
         if (!scenario.initializing) controller.start()
@@ -176,8 +204,8 @@ class Robot(private val rule: ComposeTestRule, val device: Device) {
         WindowCompat.setDecorFitsSystemWindows(activity.window, false)
         activity.setContent {
             MobileRcloneTheme(darkTheme = theme == AppThemeMode.DARK) {
-                if (content != null) {
-                    content()
+                if (scenario.content != null) {
+                    scenario.content.invoke()
                 } else {
                     MobileRcloneRoot(
                         controller = controller,
@@ -203,10 +231,13 @@ class Robot(private val rule: ComposeTestRule, val device: Device) {
     fun close() {
         controller.dispose()
         activity.finish()
-        Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+        val looper = Shadows.shadowOf(Looper.getMainLooper())
+        looper.idle()
         // Detach the windows so that the next scenario starts with an empty screen.
         val wm = activity.getSystemService(WindowManager::class.java)
         windows().asReversed().forEach { runCatching { wm.removeViewImmediate(it) } }
+        looper.idle()
+        writeObserver?.dispose()
     }
 
     private fun windows(): List<View> {
@@ -218,15 +249,19 @@ class Robot(private val rule: ComposeTestRule, val device: Device) {
 
     private fun px(dp: Int) = dp * device.densityDpi / 160
 
-    private fun isFullScreenWindow(v: View) = v.height >= px(device.heightDp) - 1
+    private fun isEdgeToEdge(v: View): Boolean {
+        val lp = v.layoutParams as? WindowManager.LayoutParams ?: return false
+        return lp.width == WindowManager.LayoutParams.MATCH_PARENT && lp.height == WindowManager.LayoutParams.MATCH_PARENT
+    }
 
     private fun dispatchInsets() {
+        val hidden = controller.state.value.isGridFullScreen
         val bars = WindowInsets.Builder()
-            .setInsets(WindowInsets.Type.statusBars(), Insets.of(0, px(device.statusBarDp), 0, 0))
-            .setInsets(WindowInsets.Type.navigationBars(), Insets.of(0, 0, 0, px(device.navBarDp)))
+            .setInsets(WindowInsets.Type.statusBars(), Insets.of(0, if (hidden) 0 else px(device.statusBarDp), 0, 0))
+            .setInsets(WindowInsets.Type.navigationBars(), Insets.of(0, 0, 0, if (hidden) 0 else px(device.navBarDp)))
             .setVisible(WindowInsets.Type.systemBars(), true)
             .build()
-        windows().take(1).forEach { it.dispatchApplyWindowInsets(bars) }
+        windows().filterIndexed { i, v -> i == 0 || isEdgeToEdge(v) }.forEach { it.dispatchApplyWindowInsets(bars) }
     }
 
     /** Draws every window (activity, dialogs, menus) in order, then the system bars, into a PNG. */
@@ -235,9 +270,8 @@ class Robot(private val rule: ComposeTestRule, val device: Device) {
         runCatching { rule.waitForIdle() }
         val w = px(device.widthDp)
         val h = px(device.heightDp)
-        val bitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-        // A software canvas: Compose then clips its layers itself. Elevation shadows are not drawn.
-        val canvas = Canvas(bitmap)
+        val root = RenderNode("screen").apply { setPosition(0, 0, w, h) }
+        val canvas = root.beginRecording()
         canvas.drawColor(Color.BLACK)
         windows().filter { it.visibility == View.VISIBLE }.forEach { v ->
             val lp = v.layoutParams as? WindowManager.LayoutParams
@@ -251,10 +285,30 @@ class Robot(private val rule: ComposeTestRule, val device: Device) {
             canvas.restore()
         }
         drawSystemBars(canvas, w, h)
+        root.endRecording()
+        val bitmap = render(root, w, h)
         file.parentFile?.mkdirs()
         FileOutputStream(file).use { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }
         return bitmap
     }
+
+    /** Draws like a device does, including clipping to outlines and elevation shadows. */
+    private fun render(root: RenderNode, w: Int, h: Int): Bitmap =
+        ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 1).use { reader ->
+            val renderer = HardwareRenderer()
+            renderer.setSurface(reader.surface)
+            renderer.setLightSourceGeometry(w / 2f, 0f, px(600).toFloat(), px(800).toFloat())
+            renderer.setLightSourceAlpha(0.04f, 0.19f)
+            renderer.setContentRoot(root)
+            renderer.createRenderRequest().syncAndDraw()
+            val image = reader.acquireNextImage()
+            val plane = image.planes[0]
+            val padded = Bitmap.createBitmap(plane.rowStride / plane.pixelStride, h, Bitmap.Config.ARGB_8888)
+            padded.copyPixelsFromBuffer(plane.buffer)
+            image.close()
+            renderer.destroy()
+            Bitmap.createBitmap(padded, 0, 0, w, h)
+        }
 
     /** Robolectric leaves every window at 0,0; centred ones (dialogs) are moved to where Android puts them. */
     private fun position(v: View, lp: WindowManager.LayoutParams?, w: Int, h: Int): Pair<Float, Float> {

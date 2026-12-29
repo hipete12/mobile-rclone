@@ -164,6 +164,16 @@ object Scenarios {
         // Image viewer
         Scenario("80_viewer", state = viewer(0), act = { waitForImages() }),
         Scenario("81_viewer_portrait", state = viewer(1), act = { waitForImages() }),
-        Scenario("82_viewer_error", state = viewer(images.lastIndex), act = { waitForImages() })
+        Scenario("82_viewer_error", state = viewer(images.lastIndex), act = { waitForImages() }),
+
+        // Component kit
+        Scenario("90_kit_controls", content = { ComponentSheet.Controls() }),
+        Scenario("91_kit_rows", content = { ComponentSheet.Rows() }),
+        Scenario("92_kit_form", content = { ComponentSheet.Form() }),
+        Scenario("93_kit_form_end", content = { ComponentSheet.Form() }, act = { scrollTo("Original") }),
+        Scenario("94_kit_form_menu", content = { ComponentSheet.Form() }, act = { tap("Provider") }),
+        Scenario("95_kit_form_short", content = { ComponentSheet.ShortForm() }),
+        Scenario("96_kit_dialog", content = { ComponentSheet.Dialog() }),
+        Scenario("97_kit_empty", content = { ComponentSheet.Empty() })
     )
 }
