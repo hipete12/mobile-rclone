@@ -6,6 +6,11 @@ on:
   push:
     tags: [ 'v*' ]
   workflow_dispatch:
+    inputs:
+      publish_release:
+        description: 'Publish a release of main (tag and version come from the app files)'
+        type: boolean
+        default: false
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -15,8 +20,45 @@ permissions:
   contents: write
 
 jobs:
+  version:
+    name: Resolve Version
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.resolve.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve tag and check that it can be released
+        id: resolve
+        env:
+          PUBLISH: ${{ inputs.publish_release || false }}
+        run: |
+          if [[ "${PUBLISH}" != "true" ]]; then
+            echo "tag=${GITHUB_REF_NAME//\//-}" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+          if [[ "${GITHUB_REF}" != "refs/heads/main" ]]; then
+            echo "::error::Releases can only be published from main."
+            exit 1
+          fi
+          ANDROID="$(sed -nE 's/^[[:space:]]*versionName = "([^"]+)".*/\1/p' app/build.gradle.kts)"
+          DESKTOP="$(sed -nE '/^\[package\]/,/^\[dependencies\]/s/^version = "([^"]+)".*/\1/p' desktop-rs/Cargo.toml)"
+          if [[ ! "${ANDROID}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ || "${ANDROID}" != "${DESKTOP}" ]]; then
+            echo "::error::Android version '${ANDROID}' and Desktop version '${DESKTOP}' must be valid and equal."
+            exit 1
+          fi
+          TAG="v${ANDROID}"
+          EXISTING="$(git ls-remote --tags origin "refs/tags/${TAG}")"
+          if [[ -n "${EXISTING}" ]]; then
+            echo "::error::${TAG} already exists. Raise the version before publishing."
+            exit 1
+          fi
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+          echo "Publishing ${TAG} from ${GITHUB_SHA}" >> "${GITHUB_STEP_SUMMARY}"
+
   android:
     name: Go Core & Android APK
+    needs: version
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -54,10 +96,9 @@ jobs:
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          TAG: ${{ needs.version.outputs.tag }}
         run: |
           mkdir -p dist-apk
-          TAG="${GITHUB_REF_NAME:-dev}"
-          TAG="${TAG//\//-}"
           if [ -n "${ANDROID_KEYSTORE_BASE64}" ] && [ -n "${ANDROID_KEYSTORE_PASSWORD}" ] && [ -n "${ANDROID_KEY_ALIAS}" ] && [ -n "${ANDROID_KEY_PASSWORD}" ]; then
             echo "${ANDROID_KEYSTORE_BASE64}" | base64 -d > /tmp/mobile-rclone-release.jks
             trap 'rm -f /tmp/mobile-rclone-release.jks' EXIT
@@ -77,6 +118,7 @@ jobs:
           if-no-files-found: error
 
   linux:
+    needs: version
     name: Linux Desktop (AppImage + Tests)
     runs-on: ubuntu-24.04
     steps:
@@ -137,6 +179,7 @@ jobs:
           if-no-files-found: error
 
   windows:
+    needs: version
     name: Windows Desktop (NSIS Installer + Tests)
     runs-on: windows-latest
     steps:
@@ -180,8 +223,8 @@ jobs:
   release:
     name: Publish GitHub Release (APK, AppImage, Windows Installer)
     runs-on: ubuntu-24.04
-    needs: [android, linux, windows]
-    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [version, android, linux, windows]
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_release)
     steps:
       - name: Download Android APK
         uses: actions/download-artifact@v4
@@ -204,8 +247,8 @@ jobs:
       - name: Publish all three artifacts to GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.version.outputs.tag }}
         run: |
-          TAG="${GITHUB_REF_NAME}"
           mkdir -p upload-assets
           cp release-assets/*.apk upload-assets/
           cp release-assets/mobile-rclone-x86_64.AppImage "upload-assets/mobile-rclone-${TAG}-x86_64.AppImage"
@@ -221,6 +264,7 @@ jobs:
             fi
             gh release create "${TAG}" upload-assets/* \
               --repo "${GITHUB_REPOSITORY}" \
+              --target "${GITHUB_SHA}" \
               --title "mobile-rclone ${TAG}" \
               ${PRERELEASE_FLAG} \
               --generate-notes
