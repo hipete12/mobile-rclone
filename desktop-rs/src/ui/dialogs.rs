@@ -5,8 +5,10 @@ use crate::models::{
     VideoCompressionAlgorithm,
 };
 use crate::state::DesktopAppState;
-use crate::theme::{ACCENT_AMBER, ACCENT_DANGER, ACCENT_PRIMARY, ACCENT_TEAL, TEXT_MUTED};
-use egui::{Align, Color32, CornerRadius, Layout, RichText, Sense, Vec2};
+use crate::theme::ThemePalette;
+use crate::ui::icons;
+use crate::ui::widgets::Btn;
+use egui::{Align, CornerRadius, Layout, RichText, Sense, Vec2};
 
 #[derive(Debug, Default)]
 pub struct ExplorerDialogState {
@@ -160,8 +162,7 @@ pub fn render_grid_config_modal(
                 };
                 if ui
                     .add(
-                        egui::Button::new(RichText::new(btn_label).color(Color32::WHITE).strong())
-                            .fill(Color32::from_rgb(24, 118, 186)),
+                        Btn::primary(btn_label),
                     )
                     .clicked()
                 {
@@ -222,12 +223,12 @@ fn draw_masonry_preview(ui: &mut egui::Ui, columns: usize, spacing_px: u32) {
         painter.rect_filled(
             top_rect,
             corner,
-            Color32::from_rgba_unmultiplied(56, 189, 248, 125),
+            ThemePalette::of(ui).icon_folder,
         );
         painter.rect_filled(
             bot_rect,
             corner,
-            Color32::from_rgba_unmultiplied(16, 185, 129, 115),
+            ThemePalette::of(ui).control_strong,
         );
     }
 }
@@ -265,7 +266,7 @@ pub fn render_media_cache_modal(
                 ui.label(
                     RichText::new("Keeps your original folder & files completely untouched, and creates a hidden .img subfolder with compressed copies for fast previews.")
                         .small()
-                        .color(TEXT_MUTED),
+                        .color(ThemePalette::of(ui).text_muted),
                 );
                 ui.checkbox(
                     &mut dialogs.draft_media_cache.background_crawl_enabled,
@@ -291,7 +292,7 @@ pub fn render_media_cache_modal(
                             )
                         })
                         .small()
-                        .color(ACCENT_PRIMARY),
+                        .color(ThemePalette::of(ui).accent_primary),
                     );
                 }
 
@@ -312,7 +313,7 @@ pub fn render_media_cache_modal(
                                     ui.label(
                                         RichText::new("Remote appears read-only — .img creation was skipped.")
                                             .small()
-                                            .color(ACCENT_DANGER),
+                                            .color(ThemePalette::of(ui).accent_danger),
                                     );
                                 } else {
                                     ui.label(
@@ -324,7 +325,7 @@ pub fn render_media_cache_modal(
                                             format_bytes(status.saved_bytes())
                                         ))
                                         .small()
-                                        .color(ACCENT_TEAL),
+                                        .color(ThemePalette::of(ui).accent_teal),
                                     );
                                 }
                             });
@@ -449,7 +450,7 @@ pub fn render_media_cache_modal(
                     ui.label(
                         RichText::new("Larger videos automatically fall back to fast range-streamed poster thumbnails (no full download).")
                             .small()
-                            .color(TEXT_MUTED),
+                            .color(ThemePalette::of(ui).text_muted),
                     );
                 }
 
@@ -470,7 +471,7 @@ pub fn render_media_cache_modal(
                         sync_clicked = true;
                     }
                     if ui
-                        .button(RichText::new("Clear .img in This Folder").color(ACCENT_DANGER))
+                        .button(RichText::new("Clear .img in This Folder").color(ThemePalette::of(ui).accent_danger))
                         .clicked()
                     {
                         clear_clicked = true;
@@ -482,8 +483,7 @@ pub fn render_media_cache_modal(
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui
                     .add(
-                        egui::Button::new(RichText::new("Save").color(Color32::WHITE).strong())
-                            .fill(Color32::from_rgb(24, 118, 186)),
+                        Btn::primary("Save"),
                     )
                     .clicked()
                 {
@@ -541,7 +541,7 @@ pub fn render_open_with_modal(
                         pending.extension, current_default
                     ))
                     .small()
-                    .color(ACCENT_TEAL),
+                    .color(ThemePalette::of(ui).accent_teal),
                 );
             }
 
@@ -577,7 +577,7 @@ pub fn render_open_with_modal(
             ui.separator();
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui
-                    .button(RichText::new("Open").color(ACCENT_PRIMARY).strong())
+                    .button(RichText::new("Open").color(ThemePalette::of(ui).accent_primary).strong())
                     .clicked()
                 {
                     let cmd = dialogs.open_with_custom_cmd.trim().to_string();
@@ -633,7 +633,7 @@ pub fn render_local_upload_picker_modal(
                     state.current_remote, state.current_path
                 ))
                 .small()
-                .color(TEXT_MUTED),
+                .color(ThemePalette::of(ui).text_muted),
             );
 
             ui.horizontal(|ui| {
@@ -678,7 +678,7 @@ pub fn render_local_upload_picker_modal(
                 ui.spinner();
             }
             if let Some(err) = &state.local_picker_error {
-                ui.label(RichText::new(err).color(ACCENT_DANGER).small());
+                ui.label(RichText::new(err).color(ThemePalette::of(ui).accent_danger).small());
             }
 
             ui.separator();
@@ -696,7 +696,7 @@ pub fn render_local_upload_picker_modal(
                                 state.local_picker_selected.remove(&entry.path);
                             }
                         }
-                        let icon = if entry.is_dir { "📁" } else { "📄" };
+                        let icon = icons::icon_for_entry(&entry, &ThemePalette::of(ui)).0;
                         let resp = ui.selectable_label(false, format!("{} {}", icon, entry.name));
                         if resp.clicked() {
                             if entry.is_dir {
@@ -715,7 +715,7 @@ pub fn render_local_upload_picker_modal(
                             } else {
                                 format_bytes(entry.size)
                             };
-                            ui.label(RichText::new(meta).small().color(TEXT_MUTED));
+                            ui.label(RichText::new(meta).small().color(ThemePalette::of(ui).text_muted));
                         });
                     });
                 }
@@ -729,7 +729,7 @@ pub fn render_local_upload_picker_modal(
                         count > 0,
                         egui::Button::new(
                             RichText::new(format!("Upload ({})", count))
-                                .color(ACCENT_PRIMARY)
+                                .color(ThemePalette::of(ui).accent_primary)
                                 .strong(),
                         ),
                     )
@@ -904,7 +904,7 @@ pub fn render_simple_explorer_modals(
                         "This permanently deletes the selected item(s) from {}:",
                         state.current_remote
                     ))
-                    .color(ACCENT_AMBER),
+                    .color(ThemePalette::of(ui).accent_amber),
                 );
                 for item in targets.iter().take(5) {
                     ui.label(format!("• {}", item.name));
@@ -915,7 +915,7 @@ pub fn render_simple_explorer_modals(
                 ui.add_space(8.0);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui
-                        .button(RichText::new("Delete").color(ACCENT_DANGER).strong())
+                        .button(RichText::new("Delete").color(ThemePalette::of(ui).accent_danger).strong())
                         .clicked()
                     {
                         confirm = true;
@@ -980,7 +980,7 @@ pub fn render_simple_explorer_modals(
                         }
                     }
                     if ui
-                        .button(RichText::new("Copy to Clipboard").color(ACCENT_PRIMARY))
+                        .button(RichText::new("Copy to Clipboard").color(ThemePalette::of(ui).accent_primary))
                         .clicked()
                     {
                         ctx.copy_text(exported.content.clone());

@@ -4,6 +4,8 @@ use crate::models::{
 };
 use crate::state::DesktopAppState;
 use crate::theme::ThemePalette;
+use crate::ui::icons;
+use crate::ui::widgets::Btn;
 use egui::{Align, CornerRadius, Layout, RichText, Sense, Stroke};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -181,7 +183,7 @@ pub fn render_transfers_screen(ui: &mut egui::Ui, state: &mut DesktopAppState) {
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.label(
-                            RichText::new("⚡ .img Media Cache Sync")
+                            RichText::new(format!("{} .img Media Cache Sync", icons::CACHE))
                                 .size(crate::theme::FONT_ROW_TITLE)
                                 .strong()
                                 .color(palette.accent_teal),
@@ -288,7 +290,7 @@ pub fn render_transfers_screen(ui: &mut egui::Ui, state: &mut DesktopAppState) {
                             .color(palette.text_muted),
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ui.button("Details ›").clicked() {
+                            if ui.add(Btn::ghost("Details")).clicked() {
                                 state.open_progress_detail(ProgressDetailTarget::Batch(
                                     batch.id.clone(),
                                 ));
@@ -438,7 +440,7 @@ pub fn render_transfers_screen(ui: &mut egui::Ui, state: &mut DesktopAppState) {
                             },
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ui.button("Details ›").clicked() {
+                            if ui.add(Btn::ghost("Details")).clicked() {
                                 state.open_progress_detail(ProgressDetailTarget::Job(
                                     job.id.clone(),
                                 ));

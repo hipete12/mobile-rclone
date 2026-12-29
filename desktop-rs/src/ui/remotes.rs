@@ -1,9 +1,9 @@
 use crate::helpers::preview_rclone_conf;
 use crate::models::CryptSetupRequest;
 use crate::state::DesktopAppState;
-use crate::theme::{
-    ThemePalette, ACCENT_AMBER, ACCENT_DANGER, ACCENT_PRIMARY, ACCENT_TEAL, TEXT_MUTED,
-};
+use crate::theme::ThemePalette;
+use crate::ui::icons;
+use crate::ui::widgets::Btn;
 use egui::{Align, Color32, CornerRadius, Layout, RichText, Stroke, Vec2};
 use std::collections::{BTreeMap, HashSet};
 
@@ -183,7 +183,7 @@ pub fn render_remotes_screen(
                         dialogs.open_add_remote(state);
                     }
                     if ui
-                        .button(RichText::new("🔒 Crypt").color(palette.accent_teal))
+                        .add(Btn::tonal("Crypt").icon(icons::LOCK))
                         .clicked()
                     {
                         dialogs.open_crypt_wizard(state);
@@ -199,7 +199,7 @@ pub fn render_remotes_screen(
                         dialogs.pq_merge = true;
                         dialogs.show_pq_vault = true;
                     }
-                    if ui.button("🛡 Security").clicked() {
+                    if ui.add(Btn::tonal("Security").icon(icons::SHIELD)).clicked() {
                         dialogs.show_security_info = true;
                     }
                 });
@@ -228,7 +228,7 @@ pub fn render_remotes_screen(
             };
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new("🛡 Post-Quantum Vault Active")
+                    RichText::new(format!("{} Post-Quantum Vault Active", icons::SHIELD))
                         .size(crate::theme::FONT_ROW_TITLE)
                         .strong()
                         .color(palette.accent_teal),
@@ -253,7 +253,7 @@ pub fn render_remotes_screen(
                     },
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.small_button("Stack Info ›").clicked() {
+                    if ui.add(Btn::ghost("Details").small()).clicked() {
                         dialogs.show_security_info = true;
                     }
                 });
@@ -315,13 +315,7 @@ pub fn render_remotes_screen(
 
                                         // Header row inside card: Icon + Left-aligned Name + Type Pill + right Browse btn
                                         ui.horizontal(|ui| {
-                                            let icon = if remote.is_default_local {
-                                                "💻"
-                                            } else if remote.is_crypt {
-                                                "🔒"
-                                            } else {
-                                                "☁"
-                                            };
+                                            let icon = icons::icon_for_remote(remote);
                                             ui.label(RichText::new(icon).size(16.0));
                                             let pill_text = if remote.is_default_local {
                                                 "LOCAL".to_string()
@@ -384,7 +378,7 @@ pub fn render_remotes_screen(
 
                                         // Left-aligned single-line truncated endpoint / target line
                                         let subtitle = if remote.is_crypt {
-                                            format!("Encrypts → {}", remote.target_remote)
+                                            format!("Encrypts {}", remote.target_remote)
                                         } else if !remote.endpoint.is_empty() {
                                             remote.endpoint.clone()
                                         } else if !remote.target_remote.is_empty() {
@@ -418,7 +412,8 @@ pub fn render_remotes_screen(
                                                 .show(ui, |ui| {
                                                     ui.label(
                                                         RichText::new(format!(
-                                                            "⚠ Missing base remote \"{}\" referenced by {}",
+                                                            "{} Missing base remote \"{}\" referenced by {}",
+                                                            icons::WARNING,
                                                             missing_base, remote.target_remote
                                                         ))
                                                         .size(crate::theme::FONT_SMALL)
@@ -491,49 +486,49 @@ pub fn render_remotes_screen(
 
             let providers = [
                 QuickProviderCard {
-                    icon: "🗄",
+                    icon: icons::BUCKET,
                     title: "S3 / R2 / MinIO",
                     subtitle: "Compatible object buckets",
                     action: QuickAction::Add("s3", "Other"),
                 },
                 QuickProviderCard {
-                    icon: "🌐",
+                    icon: icons::GLOBE,
                     title: "WebDAV / Nextcloud",
                     subtitle: "HTTPS self-hosted share",
                     action: QuickAction::Add("webdav", "other"),
                 },
                 QuickProviderCard {
-                    icon: "☁",
+                    icon: icons::DRIVE,
                     title: "Google Drive",
                     subtitle: "OAuth2 cloud drive",
                     action: QuickAction::Add("drive", ""),
                 },
                 QuickProviderCard {
-                    icon: "🔑",
+                    icon: icons::KEY,
                     title: "SFTP / SSH",
                     subtitle: "Host, port & keypair",
                     action: QuickAction::Add("sftp", ""),
                 },
                 QuickProviderCard {
-                    icon: "📦",
+                    icon: icons::ONEDRIVE,
                     title: "OneDrive",
                     subtitle: "Personal or SharePoint",
                     action: QuickAction::Add("onedrive", ""),
                 },
                 QuickProviderCard {
-                    icon: "📘",
+                    icon: icons::DROPBOX,
                     title: "Dropbox",
                     subtitle: "OAuth2 sync folders",
                     action: QuickAction::Add("dropbox", ""),
                 },
                 QuickProviderCard {
-                    icon: "🔒",
+                    icon: icons::LOCK,
                     title: "Crypt Wrapper",
                     subtitle: "Encrypt names & files",
                     action: QuickAction::Crypt,
                 },
                 QuickProviderCard {
-                    icon: "📄",
+                    icon: icons::IMPORT,
                     title: "Import rclone.conf",
                     subtitle: "Migrate existing sections",
                     action: QuickAction::ImportConf,
@@ -633,7 +628,7 @@ pub fn render_remotes_screen(
                 ui.add_space(8.0);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui
-                        .button(RichText::new("Delete").color(ACCENT_DANGER).strong())
+                        .button(RichText::new("Delete").color(ThemePalette::of(ui).accent_danger).strong())
                         .clicked()
                     {
                         dialogs.delete_remote_target = None;
@@ -718,7 +713,7 @@ fn render_add_edit_remote_modal(
                     .any(|t| t.r#type == dialogs.form_type && t.supports_oauth)
                 {
                     if ui
-                        .button(RichText::new("🌐 Sign in with OAuth2 (Browser Loopback)").color(ACCENT_PRIMARY))
+                        .add(Btn::tonal("Sign in with OAuth2 (browser)").icon(icons::GLOBE))
                         .clicked()
                     {
                         let (auth_ep, scope) = match dialogs.form_type.as_str() {
@@ -760,7 +755,7 @@ fn render_add_edit_remote_modal(
                 // Live provider-aware fs.Registry options
                 if let Some(sc) = &schema {
                     if !sc.description.is_empty() {
-                        ui.label(RichText::new(&sc.description).small().color(TEXT_MUTED));
+                        ui.label(RichText::new(&sc.description).small().color(ThemePalette::of(ui).text_muted));
                     }
 
                     // Provider selector when backend has provider_key (e.g., s3 `provider` or webdav `vendor`)
@@ -832,7 +827,7 @@ fn render_add_edit_remote_modal(
                 } else {
                     ui.horizontal(|ui| {
                         ui.spinner();
-                        ui.label(RichText::new("Loading live rclone options…").small().color(TEXT_MUTED));
+                        ui.label(RichText::new("Loading live rclone options…").small().color(ThemePalette::of(ui).text_muted));
                     });
                 }
 
@@ -840,18 +835,18 @@ fn render_add_edit_remote_modal(
                 if let Some(val) = &validation {
                     ui.add_space(6.0);
                     if val.valid {
-                        ui.label(RichText::new("✓ Configuration validated against rclone schema").small().color(ACCENT_TEAL));
+                        ui.label(RichText::new(format!("{} Configuration validated against rclone schema", icons::SUCCESS)).small().color(ThemePalette::of(ui).accent_teal));
                     } else {
                         for (k, err) in &val.field_errors {
                             ui.label(
-                                RichText::new(format!("× {}: {}", k, err))
+                                RichText::new(format!("{} {}: {}", icons::ERROR, k, err))
                                     .small()
-                                    .color(ACCENT_DANGER),
+                                    .color(ThemePalette::of(ui).accent_danger),
                             );
                         }
                     }
                     for w in &val.warnings {
-                        ui.label(RichText::new(format!("⚠ {}", w)).small().color(ACCENT_AMBER));
+                        ui.label(RichText::new(format!("{} {}", icons::WARNING, w)).small().color(ThemePalette::of(ui).accent_amber));
                     }
                 }
             });
@@ -861,8 +856,7 @@ fn render_add_edit_remote_modal(
                 if ui
                     .add_enabled(
                         !dialogs.form_name.trim().is_empty(),
-                        egui::Button::new(RichText::new("Save Remote").color(Color32::WHITE).strong())
-                            .fill(Color32::from_rgb(24, 118, 186)),
+                        Btn::primary("Save remote"),
                     )
                     .clicked()
                 {
@@ -968,10 +962,10 @@ fn render_schema_option_field(
         }
     });
     if let Some(err) = validation.and_then(|v| v.field_errors.get(&opt.name)) {
-        ui.label(RichText::new(err).small().color(ACCENT_DANGER));
+        ui.label(RichText::new(err).small().color(ThemePalette::of(ui).accent_danger));
     } else if !opt.help.is_empty() {
         let first_line = opt.help.lines().next().unwrap_or("");
-        ui.label(RichText::new(first_line).small().color(TEXT_MUTED));
+        ui.label(RichText::new(first_line).small().color(ThemePalette::of(ui).text_muted));
     }
 }
 
@@ -1044,11 +1038,11 @@ fn render_crypt_wizard_modal(
 
             if let Some(est) = &state.last_entropy {
                 let color = if est.pq_bits >= 128.0 {
-                    ACCENT_TEAL
+                    ThemePalette::of(ui).accent_teal
                 } else if est.pq_bits >= 64.0 {
-                    ACCENT_AMBER
+                    ThemePalette::of(ui).accent_amber
                 } else {
-                    ACCENT_DANGER
+                    ThemePalette::of(ui).accent_danger
                 };
                 ui.label(
                     RichText::new(format!(
@@ -1152,7 +1146,7 @@ fn render_import_conf_modal(
         .open(&mut open)
         .show(ctx, |ui| {
             ui.horizontal(|ui| {
-                if ui.button("📁 Load rclone.conf File…").clicked() {
+                if ui.add(Btn::tonal("Load rclone.conf file…").icon(icons::FOLDER_OPEN)).clicked() {
                     if let Some(path) = rfd::FileDialog::new().pick_file() {
                         if let Ok(text) = std::fs::read_to_string(&path) {
                             dialogs.import_conf_text = text;
@@ -1178,13 +1172,13 @@ fn render_import_conf_modal(
                 ui.label(
                     RichText::new(format!("Detected {} remote section(s):", sections.len()))
                         .small()
-                        .color(ACCENT_TEAL),
+                        .color(ThemePalette::of(ui).accent_teal),
                 );
                 for sec in sections.iter().take(6) {
                     ui.label(
                         RichText::new(format!("• [{}] ({}) {}", sec.name, sec.r#type, sec.endpoint))
                             .small()
-                            .color(TEXT_MUTED),
+                            .color(ThemePalette::of(ui).text_muted),
                     );
                 }
             }
@@ -1194,7 +1188,7 @@ fn render_import_conf_modal(
                 if ui
                     .add_enabled(
                         !dialogs.import_conf_text.trim().is_empty(),
-                        egui::Button::new(RichText::new("Import").color(ACCENT_PRIMARY).strong()),
+                        egui::Button::new(RichText::new("Import").color(ThemePalette::of(ui).accent_primary).strong()),
                     )
                     .clicked()
                 {
@@ -1237,7 +1231,7 @@ fn render_pq_vault_modal(
             ui.label(
                 RichText::new("Protected with Argon2id + XChaCha20-Poly1305. Compatible with mobile-rclone Android backups.")
                     .small()
-                    .color(TEXT_MUTED),
+                    .color(ThemePalette::of(ui).text_muted),
             );
             ui.horizontal(|ui| {
                 ui.label("Passphrase:");
@@ -1261,7 +1255,7 @@ fn render_pq_vault_modal(
             ui.separator();
             ui.label(RichText::new("Or Restore from .pqrclone Backup:").strong());
             ui.horizontal(|ui| {
-                if ui.button("📁 Open .pqrclone File…").clicked() {
+                if ui.add(Btn::tonal("Open .pqrclone file…").icon(icons::FOLDER_OPEN)).clicked() {
                     if let Some(path) = rfd::FileDialog::new().pick_file() {
                         if let Ok(text) = std::fs::read_to_string(&path) {
                             dialogs.pq_import_b64 = text.trim().to_string();
@@ -1284,7 +1278,7 @@ fn render_pq_vault_modal(
                         !dialogs.pq_passphrase.is_empty() && !dialogs.pq_import_b64.trim().is_empty(),
                         egui::Button::new(
                             RichText::new("Decrypt & Import")
-                                .color(ACCENT_TEAL)
+                                .color(ThemePalette::of(ui).accent_teal)
                                 .strong(),
                         ),
                     )

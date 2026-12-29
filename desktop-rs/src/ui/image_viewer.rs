@@ -1,6 +1,8 @@
 use crate::helpers::{format_bytes, join_path, media_cache_dir_path};
 use crate::state::DesktopAppState;
 use crate::theme::ThemePalette;
+use crate::ui::icons;
+use crate::ui::widgets::Btn;
 use egui::{Align, Color32, CornerRadius, Key, Layout, Rect, RichText, Sense, Stroke, TextureHandle, Vec2};
 use std::collections::HashMap;
 
@@ -72,7 +74,7 @@ pub fn render_image_viewer(
     let mut toggle_chrome = false;
     let mut delta_index: isize = 0;
 
-    let backdrop = Color32::from_rgb(7, 10, 16);
+    let backdrop = ThemePalette::DARK.media_bg;
     egui::CentralPanel::default()
         .frame(egui::Frame::new().fill(backdrop).inner_margin(0.0))
         .show(ctx, |ui| {
@@ -171,11 +173,11 @@ pub fn render_image_viewer(
                 );
                 ui.allocate_new_ui(egui::UiBuilder::new().max_rect(top_rect), |ui| {
                     egui::Frame::new()
-                        .fill(Color32::from_rgba_unmultiplied(12, 16, 24, 215))
+                        .fill(ThemePalette::DARK.media_scrim)
                         .inner_margin(egui::Margin::symmetric(12, 8))
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
-                                if ui.button("← Back").clicked() {
+                                if ui.add(Btn::ghost("Back").icon(icons::BACK)).clicked() {
                                     state.close_image_viewer();
                                     return;
                                 }
@@ -189,7 +191,7 @@ pub fn render_image_viewer(
                                         format_bytes(current.size)
                                     ))
                                     .small()
-                                    .color(Color32::from_rgb(185, 198, 216)),
+                                    .color(ThemePalette::DARK.on_media_muted),
                                 );
 
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -202,18 +204,18 @@ pub fn render_image_viewer(
                                         );
                                     }
                                     let cache_label = if viewer_snap.prefer_cached && has_cached {
-                                        "⚡ .img Preview ON"
+                                        ".img Preview ON"
                                     } else if viewer_snap.prefer_cached {
-                                        "⚡ .img ON (No Cache Yet)"
+                                        ".img ON (No Cache Yet)"
                                     } else {
-                                        "🖼 .img Cache OFF (Original)"
+                                        ".img Cache OFF (Original)"
                                     };
                                     let cache_btn_fill = if viewer_snap.prefer_cached && has_cached {
                                         palette.accent_teal_btn
                                     } else if viewer_snap.prefer_cached {
                                         palette.accent_primary_btn
                                     } else {
-                                        Color32::from_rgb(44, 54, 72)
+                                        ThemePalette::DARK.media_hover
                                     };
                                     if ui
                                         .add(
@@ -258,7 +260,7 @@ pub fn render_image_viewer(
                 );
                 ui.allocate_new_ui(egui::UiBuilder::new().max_rect(bot_rect), |ui| {
                     egui::Frame::new()
-                        .fill(Color32::from_rgba_unmultiplied(12, 16, 24, 215))
+                        .fill(ThemePalette::DARK.media_scrim)
                         .inner_margin(egui::Margin::symmetric(10, 6))
                         .show(ui, |ui| {
                             if viewer_snap.entries.len() > 1 {
@@ -266,7 +268,7 @@ pub fn render_image_viewer(
                                     if ui
                                         .add_enabled(
                                             viewer_snap.current_index > 0,
-                                            egui::Button::new("◀ Prev"),
+                                            Btn::tonal("Prev").icon(icons::CARET_LEFT),
                                         )
                                         .clicked()
                                     {
@@ -314,7 +316,7 @@ pub fn render_image_viewer(
                                                         ui.painter().rect_filled(
                                                             rect,
                                                             CornerRadius::same(6),
-                                                            Color32::from_rgb(28, 36, 50),
+                                                            ThemePalette::DARK.media_hover,
                                                         );
                                                     }
                                                     ui.painter().rect_stroke(
@@ -323,7 +325,7 @@ pub fn render_image_viewer(
                                                         if selected {
                                                             Stroke::new(2.5_f32, palette.accent_primary)
                                                         } else {
-                                                            Stroke::new(1.0_f32, Color32::from_rgb(60, 74, 96))
+                                                            Stroke::new(1.0_f32, ThemePalette::DARK.border_subtle)
                                                         },
                                                         egui::StrokeKind::Inside,
                                                     );
@@ -340,7 +342,7 @@ pub fn render_image_viewer(
                                         if ui
                                             .add_enabled(
                                                 viewer_snap.current_index + 1 < viewer_snap.entries.len(),
-                                                egui::Button::new("Next ▶"),
+                                                Btn::tonal("Next").icon(icons::CARET_RIGHT),
                                             )
                                             .clicked()
                                         {

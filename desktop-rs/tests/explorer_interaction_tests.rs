@@ -13,6 +13,7 @@ use mobile_rclone_desktop::state::DesktopAppState;
 use mobile_rclone_desktop::thumbnail_cache::ThumbnailCache;
 use mobile_rclone_desktop::ui::dialogs::ExplorerDialogState;
 use mobile_rclone_desktop::ui::explorer::render_explorer_screen;
+use mobile_rclone_desktop::ui::icons;
 use mobile_rclone_desktop::ui::DesktopApp;
 use mobile_rclone_desktop::vault_seed::DesktopPaths;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -349,8 +350,13 @@ impl Harness {
         }];
         state.entries = backend.fs.lock().unwrap().list("");
 
+        // Same fonts and style as the real app: the widgets use its font families.
+        let ctx = Context::default();
+        mobile_rclone_desktop::fonts::install_multilingual_fonts(&ctx);
+        mobile_rclone_desktop::theme::apply_theme(&ctx, ThemeMode::Dark);
+
         Self {
-            ctx: Context::default(),
+            ctx,
             rt,
             backend,
             state,
@@ -520,7 +526,7 @@ fn single_click_selects_double_click_navigates_and_three_dots_menu_works_on_ever
 
     let projects_pos = find_text_center(&out, "Projects").expect("Projects folder must render");
     let backups_pos = find_text_center(&out, "Backups").expect("Backups folder must render");
-    let dots = find_all_text_centers(&out, "•••");
+    let dots = find_all_text_centers(&out, icons::MORE);
     assert!(
         dots.len() >= 4,
         "every row must render its own ••• button, found {}",
@@ -542,7 +548,7 @@ fn single_click_selects_double_click_navigates_and_three_dots_menu_works_on_ever
     // Close menu by clicking empty space, then click ••• on row 1
     h.click_at(Pos2::new(500.0, 650.0), Modifiers::NONE);
     let out2 = h.step(vec![], Modifiers::NONE, 0.05);
-    let dots2 = find_all_text_centers(&out2, "•••");
+    let dots2 = find_all_text_centers(&out2, icons::MORE);
     h.click_at(dots2[1], Modifiers::NONE);
     let menu_out_1 = h.step(vec![], Modifiers::NONE, 0.05);
     assert!(
@@ -693,7 +699,7 @@ fn ctrl_c_x_v_z_a_f2_delete_and_drag_drop_move_with_undo() {
     h.state.clear_selection();
     h.state.view_mode = ExplorerViewMode::Grid;
     let grid_out = h.step(vec![], Modifiers::NONE, 0.5);
-    let grid_dots = find_all_text_centers(&grid_out, "•••");
+    let grid_dots = find_all_text_centers(&grid_out, icons::MORE);
     assert!(
         grid_dots.len() >= 2,
         "Grid View tiles must render ••• menu buttons, found {}",
