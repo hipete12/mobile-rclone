@@ -77,6 +77,20 @@ pub trait MediaCompressionEngine: Send + Sync {
     ) -> Result<CompressedOutput, String>;
 }
 
+/// Starts building an ffmpeg call. On Windows the app has no console of its own, so without
+/// `CREATE_NO_WINDOW` every call would flash a console window.
+fn ffmpeg_command() -> Command {
+    #[allow(unused_mut)]
+    let mut command = Command::new("ffmpeg");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command
+}
+
 /// Native Rust image compressor (`image` + `webp` crates) + `ffmpeg`-backed video
 /// compressor / HTTP-range poster extractor (gracefully degrading when ffmpeg is absent).
 #[derive(Debug, Default, Clone)]
@@ -84,7 +98,7 @@ pub struct RustMediaCompressor;
 
 impl RustMediaCompressor {
     pub fn has_ffmpeg() -> bool {
-        Command::new("ffmpeg")
+        ffmpeg_command()
             .arg("-version")
             .output()
             .map(|o| o.status.success())
@@ -209,7 +223,7 @@ impl MediaCompressionEngine for RustMediaCompressor {
                 fs::create_dir_all(parent).map_err(|e| e.to_string())?;
             }
             let tmp_png = dst.with_extension("frame.png");
-            let status = Command::new("ffmpeg")
+            let status = ffmpeg_command()
                 .args([
                     "-y",
                     "-loglevel",
@@ -227,7 +241,7 @@ impl MediaCompressionEngine for RustMediaCompressor {
             let ok = status.map(|s| s.success()).unwrap_or(false) && tmp_png.exists();
             if !ok {
                 // Retry at timestamp 0 for very short clips (< 1s)
-                let _ = Command::new("ffmpeg")
+                let _ = ffmpeg_command()
                     .args([
                         "-y",
                         "-loglevel",
@@ -322,7 +336,7 @@ impl MediaCompressionEngine for RustMediaCompressor {
                     "scale='min({},iw)':-2",
                     (max_width_px & !1).max(240)
                 );
-                let out = Command::new("ffmpeg")
+                let out = ffmpeg_command()
                     .args([
                         "-y",
                         "-loglevel",
