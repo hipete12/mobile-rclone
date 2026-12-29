@@ -35,6 +35,7 @@ import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -43,16 +44,21 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.mobilerclone.ui.theme.appColors
 import com.mobilerclone.ui.theme.tabular
+import kotlin.math.roundToInt
 
 /** Label above, [content] in the middle, [help] or [error] below: the frame of every form control. */
 @Composable
@@ -325,13 +331,18 @@ fun SliderRow(
     steps: Int = 0,
     help: String? = null,
     enabled: Boolean = true,
+    error: String? = null,
+    warning: String? = null,
+    valueField: (@Composable () -> Unit)? = null,
     onValueChangeFinished: (() -> Unit)? = null
 ) {
     val scheme = MaterialTheme.colorScheme
     Column(modifier.fillMaxWidth()) {
         Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
             Text(label, style = MaterialTheme.typography.labelLarge, color = scheme.onSurface, modifier = Modifier.weight(1f))
-            Text(valueText, style = MaterialTheme.typography.labelLarge.tabular(), color = scheme.onSurfaceVariant, maxLines = 1)
+            if (valueField != null) valueField() else {
+                Text(valueText, style = MaterialTheme.typography.labelLarge.tabular(), color = scheme.onSurfaceVariant, maxLines = 1)
+            }
         }
         val colors = SliderDefaults.colors(
             thumbColor = scheme.primary,
@@ -362,10 +373,68 @@ fun SliderRow(
                 )
             }
         )
+        if (error != null) {
+            Text(error, style = MaterialTheme.typography.bodySmall, color = scheme.error)
+        } else if (warning != null) {
+            Text(warning, style = MaterialTheme.typography.bodySmall, color = appColors.warn)
+        }
         if (!help.isNullOrEmpty()) {
             Text(help, style = MaterialTheme.typography.bodySmall, color = scheme.onSurfaceVariant)
         }
     }
+}
+
+/** The number in [text], or null when it is not a whole number within [range]. */
+fun parseCount(text: String, range: IntRange): Int? = text.trim().toIntOrNull()?.takeIf { it in range }
+
+/**
+ * Slider for a count, with a box that also takes numbers beyond the end of the slider, up to the end
+ * of [range]. Read the number with [parseCount]. [many] is the warning for numbers beyond the slider.
+ */
+@Composable
+fun NumberRow(
+    label: String,
+    text: String,
+    onTextChange: (String) -> Unit,
+    range: IntRange,
+    sliderMax: Int,
+    many: String,
+    modifier: Modifier = Modifier,
+    help: String? = null
+) {
+    val number = parseCount(text, range)
+    val focus = LocalFocusManager.current
+    // The slider stays where it was while the box holds something else than a number.
+    var position by remember { mutableIntStateOf(number ?: range.first) }
+    if (number != null) position = number
+    SliderRow(
+        label = label,
+        valueText = "$position",
+        value = position.coerceAtMost(sliderMax).toFloat(),
+        onValueChange = {
+            val chosen = it.roundToInt()
+            // The slider also reports its own end when it shows a larger number.
+            if (chosen != position.coerceAtMost(sliderMax)) onTextChange("$chosen")
+        },
+        valueRange = range.first.toFloat()..sliderMax.toFloat(),
+        modifier = modifier,
+        steps = sliderMax - range.first - 1,
+        help = help,
+        error = if (number == null) "Enter a whole number from ${range.first} to ${range.last}." else null,
+        warning = many.takeIf { position > sliderMax },
+        valueField = {
+            AppTextField(
+                value = text,
+                onValueChange = onTextChange,
+                contentDescription = "$label, number",
+                modifier = Modifier.width(88.dp),
+                isError = number == null,
+                textStyle = MaterialTheme.typography.bodyLarge.tabular().copy(textAlign = TextAlign.Center),
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number, imeAction = ImeAction.Done),
+                keyboardActions = KeyboardActions(onDone = { focus.clearFocus() })
+            )
+        }
+    )
 }
 
 /**

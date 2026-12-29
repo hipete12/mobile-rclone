@@ -164,6 +164,12 @@ object Scenarios {
         Scenario("37d_dialog_media_cache_folder", state = ::busyExplorer, act = {
             tapMenu("Media cache"); scrollTo("Pictures")
         }),
+        Scenario("37e_dialog_media_cache_many", state = ::busyExplorer, act = {
+            tapMenu("Media cache"); type("Files to convert at once, number", "100")
+        }),
+        Scenario("37f_dialog_media_cache_wrong_number", state = ::busyExplorer, act = {
+            tapMenu("Media cache"); type("Files to convert at once, number", "257")
+        }),
         Scenario("38_dialog_media_cache_end", state = ::busyExplorer, act = {
             tapMenu("Media cache"); scrollTo("Show .img folders")
         }),

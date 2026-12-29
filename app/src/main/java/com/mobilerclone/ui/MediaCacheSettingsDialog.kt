@@ -30,6 +30,7 @@ import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.mobilerclone.cache.AndroidMediaCompressor
 import com.mobilerclone.cache.BackgroundCacheStatus
 import com.mobilerclone.cache.CacheLocation
 import com.mobilerclone.cache.FolderCacheStatus
@@ -43,9 +44,11 @@ import com.mobilerclone.ui.components.ChoiceChips
 import com.mobilerclone.ui.components.EqualGrid
 import com.mobilerclone.ui.components.FieldFrame
 import com.mobilerclone.ui.components.FullScreenDialog
+import com.mobilerclone.ui.components.NumberRow
 import com.mobilerclone.ui.components.SliderRow
 import com.mobilerclone.ui.components.SwitchRow
 import com.mobilerclone.ui.components.TonalButton
+import com.mobilerclone.ui.components.parseCount
 import com.mobilerclone.ui.explorer.counted
 import kotlin.math.roundToInt
 
@@ -68,15 +71,19 @@ fun MediaCacheSettingsDialog(
     var config by remember(initialConfig) { mutableStateOf(initialConfig) }
     var imageQuality by remember(initialConfig) { mutableIntStateOf(initialConfig.imageQualityPercent) }
     var videoQuality by remember(initialConfig) { mutableIntStateOf(initialConfig.videoQualityPercent) }
-    var parallelJobs by remember(initialConfig) { mutableIntStateOf(initialConfig.parallelJobs) }
+    var parallelText by remember(initialConfig) { mutableStateOf("${initialConfig.parallelJobs}") }
+    val parallelRange = 1..MediaCacheConfig.MAX_PARALLEL_JOBS
+    val parallelJobs = parseCount(parallelText, parallelRange)
     fun result() = config.copy(
-        imageQualityPercent = imageQuality, videoQualityPercent = videoQuality, parallelJobs = parallelJobs
+        imageQualityPercent = imageQuality, videoQualityPercent = videoQuality,
+        parallelJobs = parallelJobs ?: config.parallelJobs
     )
 
     FullScreenDialog(
         title = "Media cache",
         onDismissRequest = onDismiss,
         confirmLabel = "Save",
+        confirmEnabled = parallelJobs != null,
         onConfirm = { onSave(result().normalized()) }
     ) {
         // Takes the initial focus, which would otherwise go to the first slider and scroll down to it.
@@ -94,15 +101,16 @@ fun MediaCacheSettingsDialog(
                 { config = config.copy(backgroundCrawlEnabled = it) },
                 supporting = backgroundText(backgroundStatus)
             )
-            SliderRow(
+            NumberRow(
                 label = "Files to convert at once",
-                valueText = "$parallelJobs",
-                value = parallelJobs.toFloat(),
-                onValueChange = { parallelJobs = it.roundToInt() },
-                valueRange = 1f..MediaCacheConfig.MAX_PARALLEL_JOBS.toFloat(),
+                text = parallelText,
+                onTextChange = { parallelText = it },
+                range = parallelRange,
+                sliderMax = MediaCacheConfig.SLIDER_PARALLEL_JOBS,
+                many = "This many need a lot of free space and can slow down your phone.",
                 modifier = Modifier.padding(top = 8.dp),
-                steps = MediaCacheConfig.MAX_PARALLEL_JOBS - 2,
-                help = "More is faster, but uses more battery and data."
+                help = "More is faster, but uses more battery and data. The phone works on at most " +
+                    "${AndroidMediaCompressor.MAX_CONVERTERS} at the same moment; the others load or save meanwhile."
             )
         }
 

@@ -20,8 +20,12 @@ import androidx.media3.transformer.ExportResult
 import androidx.media3.transformer.Transformer
 import androidx.media3.transformer.VideoEncoderSettings
 import com.mobilerclone.ui.ImageThumbnailCache
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import java.io.File
 import kotlin.coroutines.resume
@@ -81,13 +85,19 @@ class AndroidMediaCompressor(
     private val context: Context
 ) : MediaCompressionEngine {
 
+    /**
+     * Decoded pictures fill the memory of the app, and phones have few video encoders. When more
+     * files are converted at once, the others load or save in the meantime.
+     */
+    private val converters = Semaphore(MAX_CONVERTERS)
+
     override suspend fun compressImage(
         sourceFile: File,
         destFile: File,
         algorithm: ImageCompressionAlgorithm,
         qualityPercent: Int,
         maxDimensionPx: Int
-    ): CompressedOutput = withContext(Dispatchers.IO) {
+    ): CompressedOutput = onConverter(Dispatchers.IO) {
         val targetMax = if (maxDimensionPx > 0) maxDimensionPx else 8192
         val decoded = ImageThumbnailCache.decodeSampledBitmap(sourceFile, targetMax)
             ?: throw IllegalStateException("Unable to decode image ${sourceFile.name}")
@@ -127,7 +137,7 @@ class AndroidMediaCompressor(
         imageAlgorithm: ImageCompressionAlgorithm,
         qualityPercent: Int,
         maxDimensionPx: Int
-    ): CompressedOutput? = withContext(Dispatchers.IO) {
+    ): CompressedOutput? = onConverter(Dispatchers.IO) {
         val retriever = MediaMetadataRetriever()
         try {
             if (isHttpUrl) {
@@ -137,7 +147,7 @@ class AndroidMediaCompressor(
             }
 
             val posterMax = if (maxDimensionPx > 0) min(maxDimensionPx, 720) else 720
-            val rawFrame = extractRepresentativeFrame(retriever, posterMax) ?: return@withContext null
+            val rawFrame = extractRepresentativeFrame(retriever, posterMax) ?: return@onConverter null
             val scaled = scaleBitmapIfNeeded(rawFrame, posterMax)
             if (scaled !== rawFrame) {
                 rawFrame.recycle()
@@ -174,7 +184,7 @@ class AndroidMediaCompressor(
         algorithm: VideoCompressionAlgorithm,
         qualityPercent: Int,
         maxWidthPx: Int
-    ): CompressedOutput {
+    ): CompressedOutput = converters.withPermit {
         if (!algorithm.transcodesFullVideo) {
             throw IllegalArgumentException("Algorithm ${algorithm.name} does not transcode full video")
         }
@@ -233,7 +243,7 @@ class AndroidMediaCompressor(
             }
         }
 
-        return result.copy(sizeBytes = destFile.length())
+        result.copy(sizeBytes = destFile.length())
     }
 
     @OptIn(UnstableApi::class)
@@ -304,6 +314,9 @@ class AndroidMediaCompressor(
         }
     }
 
+    private suspend fun <T> onConverter(dispatcher: CoroutineDispatcher, block: suspend CoroutineScope.() -> T): T =
+        converters.withPermit { withContext(dispatcher, block) }
+
     private data class VideoProbe(
         val width: Int,
         val height: Int,
@@ -351,6 +364,9 @@ class AndroidMediaCompressor(
     }
 
     companion object {
+        /** How many files the phone itself works on at the same moment. */
+        const val MAX_CONVERTERS = 8
+
         internal fun scaleBitmapIfNeeded(bitmap: Bitmap, maxDimensionPx: Int): Bitmap {
             if (maxDimensionPx <= 0) return bitmap
             val longest = max(bitmap.width, bitmap.height)
