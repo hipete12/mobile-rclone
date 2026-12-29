@@ -462,19 +462,20 @@ private fun MediaCacheDetail(
                 ProgressRow(
                     progress = background.fraction,
                     label = when {
-                        background.paused != null -> background.paused.label
+                        background.paused != null -> ""
                         background.isScanning -> "Looking for more"
                         else -> "Making previews"
                     },
                     value = if (background.totalFiles > 0) background.summary else "",
                     modifier = Modifier.padding(top = 8.dp)
                 )
+                background.paused?.let { DialogText(it.label, Modifier.padding(top = 4.dp)) }
             } else {
                 DialogText(if (background.processedFiles > 0) "Done: ${background.summary}." else "Everything is up to date.")
             }
             Spacer(Modifier.padding(top = 24.dp))
             SectionHeader("This folder", contentPadding = header) {
-                if (folder != null) RunBadge(folder.isSyncing, "Up to date")
+                if (folder != null && background.paused == null) RunBadge(folder.isSyncing, "Up to date")
             }
             Text(
                 "${state.currentRemote}:/${state.currentPath}",

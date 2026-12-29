@@ -145,6 +145,9 @@ object Scenarios {
             )
         }, act = { tapMenu("Media cache"); scrollTo("Add the open folder") }),
         Scenario("37c_dialog_media_cache_local", act = { tapMenu("Media cache"); scrollTo("Cache now") }),
+        Scenario("37d_dialog_media_cache_folder", state = ::busyExplorer, act = {
+            tapMenu("Media cache"); scrollTo("Pictures")
+        }),
         Scenario("38_dialog_media_cache_end", state = ::busyExplorer, act = {
             tapMenu("Media cache"); scrollTo("Show .img folders")
         }),

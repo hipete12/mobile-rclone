@@ -119,7 +119,7 @@ private fun cacheActivity(state: MainUiState, controller: MainController, onOpen
         val paused = background.paused
         return Activity(
             if (paused == null) Icons.Outlined.PhotoLibrary else Icons.Outlined.PauseCircle,
-            if (paused == null) "Previews: ${background.summary}" else "Previews: ${background.summary}. ${paused.label}",
+            if (paused == null) "Previews: ${background.summary}" else "Previews paused, ${background.summary}",
             onClick = open,
             iconButton = Triple(Icons.Filled.Stop, "Stop caching") { controller.cancelCurrentFolderCacheSync() },
             progress = background.fraction
