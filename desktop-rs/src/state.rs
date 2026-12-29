@@ -1803,7 +1803,7 @@ impl DesktopAppState {
 
             let res: Result<i64, String> = if is_download {
                 if let Some(parent) = PathBuf::from(&local_dest).parent() {
-                    let _ = tokio::fs::create_dir_all(parent).await;
+                    let _ = std::fs::create_dir_all(parent);
                 }
                 backend
                     .download_local_tracked_with_id(
@@ -2289,7 +2289,7 @@ impl DesktopAppState {
             }
 
             for d in dirs_to_create {
-                let _ = tokio::fs::create_dir_all(&d).await;
+                let _ = std::fs::create_dir_all(&d);
             }
 
             let mut prepared = initial;
