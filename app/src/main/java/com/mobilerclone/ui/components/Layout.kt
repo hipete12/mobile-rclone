@@ -113,7 +113,8 @@ fun IconTile(
 }
 
 /**
- * Standard list row: [leading] (normally an [IconTile] or a 40dp thumbnail), a one-line headline, a
+ * Standard list row: [leading] (normally an [IconTile] or a 40dp thumbnail), a one-line headline
+ * (more with [headlineMaxLines]), a
  * supporting line and a [trailing] slot. The leading element and trailing icon glyphs sit on the page
  * gutter; if [trailing] ends with an icon button leave [trailingIsIconButton] set.
  *
@@ -135,7 +136,8 @@ fun ListRow(
     supportingColor: Color = MaterialTheme.colorScheme.onSurfaceVariant,
     supportingMaxLines: Int = 1,
     supportingStyle: TextStyle = MaterialTheme.typography.bodySmall,
-    horizontalPadding: Dp = Dimens.gutter
+    horizontalPadding: Dp = Dimens.gutter,
+    headlineMaxLines: Int = 1
 ) {
     val endPadding = if (trailing != null && trailingIsIconButton) {
         (horizontalPadding - 12.dp).coerceAtLeast(0.dp)
@@ -168,7 +170,7 @@ fun ListRow(
                 style = MaterialTheme.typography.bodyLarge,
                 fontWeight = FontWeight.Medium,
                 color = MaterialTheme.colorScheme.onSurface.copy(alpha = if (enabled) 1f else 0.38f),
-                maxLines = 1,
+                maxLines = headlineMaxLines,
                 overflow = TextOverflow.Ellipsis
             )
             if (!supporting.isNullOrEmpty()) {
