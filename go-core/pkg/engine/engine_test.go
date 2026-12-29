@@ -605,3 +605,45 @@ func TestPortablePQVaultExportImportAndSecretRedaction(t *testing.T) {
 	}
 	_ = time.Second
 }
+
+func TestListRemotesFindsRemotesStoredOnThisDevice(t *testing.T) {
+	dir := t.TempDir()
+	eng, _, err := NewEngine(filepath.Join(dir, "vault.pq"), nil, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = eng.Close() }()
+	set := func(name string, kv ...string) {
+		for i := 0; i < len(kv); i += 2 {
+			eng.storage.SetValue(name, kv[i], kv[i+1])
+		}
+	}
+	set("disk", "type", "local")
+	set("s3", "type", "s3", "endpoint", "https://s3.example.com")
+	set("path-alias", "type", "alias", "remote", "/mnt/photos")
+	set("inline-alias", "type", "alias", "remote", ":local:/mnt/photos")
+	set("cloud-alias", "type", "alias", "remote", "s3:bucket")
+	set("local-crypt", "type", "crypt", "remote", "path-alias:vault")
+	set("cloud-crypt", "type", "crypt", "remote", "cloud-alias:vault")
+	set("mixed-union", "type", "union", "upstreams", "s3:a disk:b:ro")
+	set("cloud-union", "type", "union", "upstreams", "s3:a cloud-crypt:b")
+	set("local-combine", "type", "combine", "upstreams", "a=s3:a b=/mnt/b")
+	set("cloud-combine", "type", "combine", "upstreams", "a=s3:a b=cloud-alias:b")
+	set("loop", "type", "alias", "remote", "loop:x")
+
+	want := map[string]bool{
+		"local": true, "disk": true, "path-alias": true, "inline-alias": true, "local-crypt": true,
+		"mixed-union": true, "local-combine": true,
+		"s3": false, "cloud-alias": false, "cloud-crypt": false, "cloud-union": false,
+		"cloud-combine": false, "loop": false,
+	}
+	remotes := eng.ListRemotes()
+	if len(remotes) != len(want) {
+		t.Fatalf("got %d remotes, want %d", len(remotes), len(want))
+	}
+	for _, r := range remotes {
+		if r.IsLocalStorage != want[r.Name] {
+			t.Errorf("%s: IsLocalStorage = %v, want %v", r.Name, r.IsLocalStorage, want[r.Name])
+		}
+	}
+}

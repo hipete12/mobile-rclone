@@ -13,6 +13,7 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -22,6 +23,7 @@ import (
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/cache"
 	"github.com/rclone/rclone/fs/config"
+	"github.com/rclone/rclone/fs/fspath"
 	"github.com/rclone/rclone/fs/operations"
 	rcloneSync "github.com/rclone/rclone/fs/sync"
 )
@@ -32,14 +34,16 @@ var validRemoteNameRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
 
 // RemoteInfo summarizes a configured rclone remote for the UI.
 type RemoteInfo struct {
-	Name              string `json:"name"`
-	Type              string `json:"type"`
-	TargetRemote      string `json:"target_remote,omitempty"`
-	Endpoint          string `json:"endpoint,omitempty"`
-	IsDefaultLocal    bool   `json:"is_default_local"`
-	IsCrypt           bool   `json:"is_crypt"`
-	SupportsOAuth     bool   `json:"supports_oauth"`
-	HasCustomEndpoint bool   `json:"has_custom_endpoint"`
+	Name           string `json:"name"`
+	Type           string `json:"type"`
+	TargetRemote   string `json:"target_remote,omitempty"`
+	Endpoint       string `json:"endpoint,omitempty"`
+	IsDefaultLocal bool   `json:"is_default_local"`
+	// IsLocalStorage is true when the files are on this device, also through an alias, crypt or union.
+	IsLocalStorage    bool `json:"is_local_storage"`
+	IsCrypt           bool `json:"is_crypt"`
+	SupportsOAuth     bool `json:"supports_oauth"`
+	HasCustomEndpoint bool `json:"has_custom_endpoint"`
 }
 
 // FileEntry represents a file or directory on any rclone remote.
@@ -197,6 +201,45 @@ func (e *Engine) ensureDefaultLocalRemote() error {
 	return nil
 }
 
+// isLocalStorage reports whether a remote keeps its files on this device, directly or through
+// remotes that wrap others (alias, crypt, union, ...). One local part is enough.
+func (e *Engine) isLocalStorage(name string, seen []string) bool {
+	if name == DefaultLocalRemoteName || name == ":local" {
+		return true
+	}
+	if slices.Contains(seen, name) {
+		return false
+	}
+	seen = append(seen, name)
+	typ, _ := e.storage.GetValue(name, "type")
+	if typ == "local" {
+		return true
+	}
+	target, _ := e.storage.GetValue(name, "remote")
+	upstreams, _ := e.storage.GetValue(name, "upstreams")
+	var targets fs.SpaceSepList
+	if err := targets.Set(upstreams); err != nil {
+		targets = strings.Fields(upstreams)
+	}
+	if target != "" {
+		targets = append(targets, target)
+	}
+	for _, t := range targets {
+		if _, value, ok := strings.Cut(t, "="); ok && typ == "combine" { // combine: "dir=remote:path"
+			t = value
+		}
+		parsed, err := fspath.Parse(t)
+		if err != nil {
+			continue
+		}
+		// No remote name means a plain path on this device.
+		if parsed.Name == "" || e.isLocalStorage(parsed.Name, seen) {
+			return true
+		}
+	}
+	return false
+}
+
 // ListRemotes returns all configured remotes, with the default local remote listed first.
 func (e *Engine) ListRemotes() []RemoteInfo {
 	sections := e.storage.GetSectionList()
@@ -223,6 +266,7 @@ func (e *Engine) ListRemotes() []RemoteInfo {
 			TargetRemote:      target,
 			Endpoint:          endpoint,
 			IsDefaultLocal:    name == DefaultLocalRemoteName,
+			IsLocalStorage:    e.isLocalStorage(name, nil),
 			IsCrypt:           typ == "crypt",
 			SupportsOAuth:     typ == "drive" || typ == "onedrive" || typ == "dropbox" || typ == "box",
 			HasCustomEndpoint: endpoint != "",
