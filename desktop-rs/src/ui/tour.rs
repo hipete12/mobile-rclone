@@ -378,6 +378,7 @@ const STATE_STEPS: &[Step] = &[
     Step::new("42_batch_detail_failed.png", |app| {
         app.state.active_tab = AppTab::Transfers;
         inject_transfers(app);
+        app.state.batches[2].items.rotate_left(16);
         app.state.progress_detail_target = Some(ProgressDetailTarget::Batch("b3".into()));
         true
     }),
@@ -385,6 +386,37 @@ const STATE_STEPS: &[Step] = &[
         app.state.active_tab = AppTab::Transfers;
         inject_transfers(app);
         app.state.progress_detail_target = Some(ProgressDetailTarget::Job("j3".into()));
+        true
+    }),
+    Step::new("44_batch_detail_paused.png", |app| {
+        app.state.active_tab = AppTab::Transfers;
+        inject_transfers(app);
+        app.state.progress_detail_target = Some(ProgressDetailTarget::Batch("b4".into()));
+        true
+    }),
+    Step::new("45_transfers_completed.png", |app| {
+        app.state.active_tab = AppTab::Transfers;
+        inject_transfers(app);
+        true
+    })
+    .click(&["Completed"]),
+    Step::new("46_transfers_none_failed.png", |app| {
+        app.state.active_tab = AppTab::Transfers;
+        true
+    })
+    .click(&["Failed"]),
+    Step::new("47_preview_cache_detail.png", |app| {
+        app.state.active_tab = AppTab::Transfers;
+        inject_cache_sync(app);
+        app.state.progress_detail_target = Some(ProgressDetailTarget::MediaCache);
+        true
+    }),
+    Step::new("48_preview_cache_card.png", |app| {
+        app.state.active_tab = AppTab::Transfers;
+        inject_cache_sync(app);
+        inject_transfers(app);
+        app.state.transfers.rotate_left(2);
+        app.state.batches.clear();
         true
     }),
     // Remotes
@@ -488,6 +520,69 @@ const STATE_STEPS: &[Step] = &[
         });
         true
     }),
+    // Editor
+    Step::new("70_editor_saved.png", |app| {
+        open_editor(app, "# README\n\nThis file has no changes.\n");
+        if let Some(doc) = &mut app.state.editor_doc {
+            doc.original_content = doc.content.clone();
+            doc.is_new = false;
+        }
+        true
+    }),
+    Step::new("71_editor_long_save_error.png", |app| {
+        let line = "- A long line that has to wrap at the window edge, 中文内容也要正确换行, because notes are often written without any line breaks at all and the text must stay readable.\n\tindented\n";
+        open_editor(app, &line.repeat(40));
+        app.state.error_message = Some("Failed to save: operation error S3: PutObject, https response error StatusCode: 403, api error AccessDenied".into());
+        true
+    }),
+    // Image viewer
+    Step::new("75_viewer_portrait.png", |app| open_viewer(app, "portrait"))
+        .frames(30)
+        .ready(viewer_ready),
+    Step::new("76_viewer_many.png", |app| {
+        if !open_viewer(app, "dunes") {
+            return false;
+        }
+        if let Some(viewer) = &mut app.state.image_viewer {
+            viewer.entries = vec![viewer.entries.clone(); 7].concat();
+        }
+        app.state.set_image_viewer_index(20);
+        true
+    })
+    .frames(30)
+    .ready(viewer_ready),
+    Step::new("77_viewer_failed.png", |app| {
+        let Some(entry) = app.state.entries.iter().find(|e| e.name == "README.md").cloned() else {
+            return false;
+        };
+        app.state.open_image_viewer(entry.clone(), false);
+        if let Some(viewer) = &mut app.state.image_viewer {
+            viewer.entries = vec![entry];
+            viewer.current_index = 0;
+        }
+        app.state.request_viewer_images_around();
+        true
+    })
+    .frames(30)
+    .ready(viewer_ready),
+    Step::new("78_viewer_loading.png", |app| {
+        if !open_viewer(app, "alps") {
+            return false;
+        }
+        if let Some(viewer) = &mut app.state.image_viewer {
+            viewer.entries[viewer.current_index].path = "still/loading.jpg".into();
+        }
+        true
+    }),
+    Step::new("79_viewer_no_bars.png", |app| {
+        let opened = open_viewer(app, "forest");
+        if let Some(viewer) = &mut app.state.image_viewer {
+            viewer.show_chrome = false;
+        }
+        opened
+    })
+    .frames(30)
+    .ready(viewer_ready),
     // The component kit itself
     Step::new("90_kit_controls.png", |_| true).gallery(Gallery::Controls),
     Step::new("91_kit_dialog.png", |_| true).gallery(Gallery::Dialog),
@@ -578,6 +673,30 @@ fn many_remotes() -> Vec<RemoteInfo> {
         remote("backup-nas", "smb", "nas.local", ""),
         remote("b2-cold", "b2", "", ""),
     ]
+}
+
+fn open_editor(app: &mut DesktopApp, text: &str) {
+    app.state.create_new_text_file("Harbour survey notes 港口调查.md");
+    if let Some(doc) = &mut app.state.editor_doc {
+        doc.content = text.into();
+    }
+}
+
+fn open_viewer(app: &mut DesktopApp, name: &str) -> bool {
+    let picture = app
+        .state
+        .visible_entries()
+        .into_iter()
+        .find(|e| e.name.contains(name) && crate::helpers::is_image_entry(e));
+    let found = picture.is_some();
+    if let Some(entry) = picture {
+        app.state.open_image_viewer(entry, false);
+    }
+    found
+}
+
+fn viewer_ready(app: &DesktopApp) -> bool {
+    settled(app) && app.state.in_flight_viewer_images.is_empty()
 }
 
 const MB: i64 = 1024 * 1024;
@@ -713,6 +832,19 @@ fn inject_transfers(app: &mut DesktopApp) {
         job("j5", "download", ("gdrive-personal", "Music/interview.mp3"), ("device", "Downloads/interview.mp3"), "cancelled", (0, 3)),
         job("j6", "upload", ("device", "README.md"), ("gdrive-personal", "README.md"), "pending", (0, 0)),
     ];
+}
+
+fn inject_cache_sync(app: &mut DesktopApp) {
+    app.state.folder_cache_status = Some(FolderCacheStatus {
+        is_syncing: true,
+        processed_count: 14,
+        total_to_process: 120,
+        cached_item_count: 86,
+        total_original_bytes: 912 * MB,
+        total_cached_bytes: 23 * MB,
+        current_file_name: "dunes_wide_panorama_export_final_v3_color_graded_4k_reviewed.jpg".into(),
+        ..Default::default()
+    });
 }
 
 /// What the state steps overwrite, restored before each of them.
@@ -958,6 +1090,9 @@ fn drive(app: &mut DesktopApp, tour: &mut TourRunner, ctx: &Context) {
             }
             if let Some(baseline) = &tour.baseline {
                 reset(app, baseline);
+                ctx.data_mut(|d| {
+                    d.remove::<super::transfers::TransferFilter>(super::transfers::filter_id())
+                });
             }
         }
         if !(step.setup)(app) {
