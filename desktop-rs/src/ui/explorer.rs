@@ -57,6 +57,10 @@ pub fn render_explorer_screen(
             .show_inside(ui, |ui| {
                 render_selection_bar(ui, state, dialogs);
             });
+    } else {
+        // Keep the ids of everything below stable: a right click selects the row, and if the bar
+        // that appears then shifted the row's id, its context menu would close at once.
+        ui.skip_ahead_auto_ids(1);
     }
 
     // 4. Loading indicator
