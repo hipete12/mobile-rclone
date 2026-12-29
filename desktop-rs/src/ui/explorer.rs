@@ -18,6 +18,7 @@ use crate::ui::dialogs::{
 };
 use crate::ui::icons::{self, FileKind};
 use crate::ui::widgets::{
+    progress_banner,
     banner, checkbox, elided_galley, empty_state, icon_button, icon_button_small,
     menu_separator, menu_style, paint_icon, paint_row_bg, paint_text, search_input, section_title,
     segmented, select, split_row, use_media_style, Btn, BtnKind, MenuItem, Tone,
@@ -838,12 +839,7 @@ fn render_undo_and_refresh(ui: &mut egui::Ui, state: &mut DesktopAppState) {
     }
 }
 
-fn folder_label(remote: &str, path: &str) -> String {
-    format!("{remote}:/{path}")
-}
-
-/// Transfers, streaming and media cache in progress, one line each.
-/// [`banner`] that also reacts to a click beside its buttons. The click area is registered before
+/// [`progress_banner`] that also reacts to a click beside its buttons. The click area is registered before
 /// the buttons, so that it lies beneath them and doesn't take their clicks.
 fn clickable_banner<R>(
     ui: &mut egui::Ui,
@@ -851,15 +847,17 @@ fn clickable_banner<R>(
     tone: Tone,
     icon: &str,
     title: &str,
+    progress: Option<f32>,
     actions: impl FnOnce(&mut egui::Ui) -> R,
 ) -> (R, bool) {
     let scope = ui.scope_builder(
         egui::UiBuilder::new().id_salt(("banner", salt)).sense(Sense::click()),
-        |ui| banner(ui, salt, tone, icon, title, None, actions).inner,
+        |ui| progress_banner(ui, salt, tone, icon, title, None, progress, actions).inner,
     );
     (scope.inner, scope.response.clicked())
 }
 
+/// Transfers, streaming and media cache in progress, one line each.
 fn render_explorer_banners(
     ctx: &egui::Context,
     ui: &mut egui::Ui,
@@ -879,12 +877,10 @@ fn render_explorer_banners(
     let folder_cache = state
         .folder_cache_status
         .clone()
-        .filter(|s| cache_on && (s.is_syncing || s.cached_item_count > 0 || s.read_only_skipped));
+        .filter(|s| cache_on && !s.is_syncing && (s.cached_item_count > 0 || s.read_only_skipped));
     let background = state.background_cache_status.clone();
-    let folder_syncing = state.folder_cache_status.as_ref().is_some_and(|s| s.is_syncing);
-    let show_background =
-        cache_on && background.is_running && !folder_syncing && folder_cache.is_none();
-    if batch.is_none() && stream.is_none() && folder_cache.is_none() && !show_background {
+    let show_progress = cache_on && background.is_visible();
+    if batch.is_none() && stream.is_none() && folder_cache.is_none() && !show_progress {
         return;
     }
 
@@ -919,7 +915,7 @@ fn render_explorer_banners(
                 _ if upload => (Tone::Neutral, icons::UPLOAD),
                 _ => (Tone::Neutral, icons::DOWNLOAD),
             };
-            let (details, clicked) = clickable_banner(ui, "batch", tone, icon, &title, |ui| {
+            let (details, clicked) = clickable_banner(ui, "batch", tone, icon, &title, None, |ui| {
                 ui.spacing_mut().item_spacing.x = SPACE_XS;
                 if batch.status.is_active() {
                     if Btn::ghost("Pause").small().show(ui).clicked() {
@@ -949,63 +945,49 @@ fn render_explorer_banners(
             });
         }
 
-        // The open folder comes first; the background queue shows while that is idle.
+        // One line for all folders while work goes on, otherwise what the open folder has.
         let mut open_detail = false;
-        if let Some(status) = folder_cache {
-            let (tone, icon, title) = if status.is_syncing {
-                let mut title = format!(
-                    "Caching {} of {} pictures and videos",
-                    status.processed_count, status.total_to_process
-                );
-                if !status.current_file_name.is_empty() {
-                    title = format!("{title} – {}", status.current_file_name);
+        if show_progress {
+            let title = match background.paused {
+                Some(reason) => {
+                    format!("Previews: {}. {}", background.summary(), reason.label())
                 }
-                (Tone::Neutral, icons::CACHE, title)
-            } else if status.read_only_skipped {
+                None => format!("Making previews: {}", background.summary()),
+            };
+            let icon = if background.paused.is_some() { icons::PAUSE } else { icons::CACHE };
+            let (details, clicked) = clickable_banner(
+                ui,
+                "cache",
+                Tone::Neutral,
+                icon,
+                &title,
+                background.fraction(),
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = SPACE_XS;
+                    if Btn::ghost("Stop").small().show(ui).clicked() {
+                        state.cancel_current_folder_cache_sync();
+                    }
+                    Btn::ghost("Details").small().show(ui).clicked()
+                },
+            );
+            open_detail |= details || clicked;
+        } else if let Some(status) = folder_cache {
+            let (tone, icon, title) = if status.read_only_skipped {
                 let title = "Media cache skipped: this storage is read-only".to_string();
                 (Tone::Warn, icons::WARNING, title)
             } else {
-                let mut title = format!(
+                let title = format!(
                     "{} cached in .img ({}), saves about {} per view",
                     count(status.cached_item_count, "file"),
                     format_bytes(status.total_cached_bytes),
                     format_bytes(status.saved_bytes()),
                 );
-                if background.is_running {
-                    let folder = folder_label(&background.active_remote, &background.active_path);
-                    title = format!(
-                        "{title}. Now caching {folder}, {} queued",
-                        background.queued_folders
-                    );
-                }
                 (Tone::Neutral, icons::CACHE, title)
             };
-            let (details, clicked) = clickable_banner(ui, "cache", tone, icon, &title, |ui| {
+            let (details, clicked) = clickable_banner(ui, "cache", tone, icon, &title, None, |ui| {
                 ui.spacing_mut().item_spacing.x = SPACE_XS;
-                if status.is_syncing {
-                    if Btn::ghost("Stop").small().show(ui).clicked() {
-                        state.cancel_current_folder_cache_sync();
-                    }
-                } else if Btn::ghost("Options").small().show(ui).clicked() {
+                if Btn::ghost("Options").small().show(ui).clicked() {
                     dialogs.open_media_cache(&state.media_cache_config);
-                }
-                Btn::ghost("Details").small().show(ui).clicked()
-            });
-            open_detail |= details || clicked;
-        }
-        if show_background {
-            let mut title = format!(
-                "Caching {} in the background, {} queued",
-                folder_label(&background.active_remote, &background.active_path),
-                background.queued_folders
-            );
-            if !background.active_file_name.is_empty() {
-                title = format!("{title} – {}", background.active_file_name);
-            }
-            let (details, clicked) = clickable_banner(ui, "background", Tone::Neutral, icons::CACHE, &title, |ui| {
-                ui.spacing_mut().item_spacing.x = SPACE_XS;
-                if Btn::ghost("Stop").small().show(ui).clicked() {
-                    state.cancel_current_folder_cache_sync();
                 }
                 Btn::ghost("Details").small().show(ui).clicked()
             });
@@ -1969,6 +1951,11 @@ fn render_entry_action_menu(
             if let Some(dest_dir) = rfd::FileDialog::new().pick_folder() {
                 state.download_remote_entries_to_dir(vec![entry.clone()], dest_dir);
             }
+        }
+        if state.caches_folder(&state.current_remote, &entry.path)
+            && clicked(ui, MenuItem::new(icons::CACHE, "Refresh cached copies"))
+        {
+            state.refresh_folder_cache(&entry.path);
         }
     } else {
         if clicked(ui, MenuItem::new(icons::OPEN, "Open").shortcut("Enter")) {

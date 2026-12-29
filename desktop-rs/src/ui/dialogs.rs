@@ -12,6 +12,7 @@ use crate::theme::{
 };
 use crate::ui::icons;
 use crate::ui::widgets::{
+    help_text,
     checkbox, checkbox_row, dialog, dialog_with, elided_label, field, list_row, note, paint_icon,
     paint_text, section_title, segmented_fill, slider_row, split_row, switch_row, text_area, Btn,
     BtnKind, TextInput, Tone,
@@ -230,6 +231,7 @@ struct MediaCacheClicks {
     save: bool,
     cancel: bool,
     sync: bool,
+    refresh: bool,
     clear: bool,
     places: bool,
 }
@@ -273,6 +275,11 @@ pub fn render_media_cache_modal(
     } else if clicks.places {
         state.update_media_cache_config(dialogs.draft_media_cache.clone());
         state.select_tab(AppTab::Settings);
+    } else if clicks.refresh {
+        let cfg = MediaCacheConfig { enabled: true, ..dialogs.draft_media_cache.clone() };
+        state.update_media_cache_config(cfg);
+        let path = state.current_path.clone();
+        state.refresh_folder_cache(&path);
     } else if clicks.clear {
         state.clear_current_folder_cache();
     } else if clicks.save {
@@ -322,15 +329,8 @@ fn media_cache_form(
             .clicked();
     });
     let bg = &state.background_cache_status;
-    if bg.is_running {
-        let text = format!(
-            "Now caching {}:/{}. Folders queued: {}, done: {}.",
-            bg.active_remote, bg.active_path, bg.queued_folders, bg.completed_folders
-        );
-        note(ui, Tone::Info, &text);
-    } else if bg.completed_folders > 0 {
-        let text = format!("Folders cached in this session: {}.", bg.completed_folders);
-        note(ui, Tone::Neutral, &text);
+    if bg.is_visible() {
+        note(ui, Tone::Info, &format!("Making previews: {}.", bg.summary()));
     }
 
     group(ui, "Pictures");
@@ -408,8 +408,13 @@ fn media_cache_form(
             note(ui, Tone::Secure, &text);
         }
     }
+    help_text(
+        ui,
+        "Copies made with other settings or by your other devices are kept and used. Refresh them \
+         to make all of them again, in this folder and its subfolders, with these settings.",
+    );
     ui.add_space(SPACE_XS);
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         let (label, tip) = if covered || local {
             (
                 "Save and cache now",
@@ -423,6 +428,10 @@ fn media_cache_form(
         };
         let sync = Btn::tonal(label).icon(icons::REFRESH).tooltip(tip);
         clicks.sync = ui.add_enabled_ui(!local, |ui| sync.show(ui).clicked()).inner;
+        let refresh = Btn::tonal("Refresh all copies").icon(icons::CACHE).tooltip(
+            "Saves these settings and makes every copy in this folder and its subfolders again",
+        );
+        clicks.refresh = ui.add_enabled_ui(!local && covered, |ui| refresh.show(ui).clicked()).inner;
         clicks.clear = Btn::danger("Clear cached copies")
             .icon(icons::DELETE)
             .tooltip("Deletes the .img folder in this folder. Your own files stay.")
@@ -515,6 +524,9 @@ pub fn render_open_with_modal(
 
     if out.close || cancelled {
         state.pending_open_with = None;
+        if pending.is_stream {
+            state.stop_active_stream_silent();
+        }
     }
     if let Some(cmd_opt) = launch_app {
         let always = dialogs.open_with_always;

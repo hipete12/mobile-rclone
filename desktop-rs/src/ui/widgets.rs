@@ -1522,6 +1522,21 @@ pub fn banner<R>(
     detail: Option<&str>,
     actions: impl FnOnce(&mut Ui) -> R,
 ) -> InnerResponse<R> {
+    progress_banner(ui, salt, tone, icon, title, detail, None, actions)
+}
+
+/// [`banner`] with a progress bar along its lower edge.
+#[allow(clippy::too_many_arguments)]
+pub fn progress_banner<R>(
+    ui: &mut Ui,
+    salt: impl Hash,
+    tone: Tone,
+    icon: &str,
+    title: &str,
+    detail: Option<&str>,
+    progress: Option<f32>,
+    actions: impl FnOnce(&mut Ui) -> R,
+) -> InnerResponse<R> {
     let p = ThemePalette::of(ui);
     let fill = if tone == Tone::Neutral { p.bg_card } else { tone.fill(&p) };
     Frame::new()
@@ -1536,7 +1551,7 @@ pub fn banner<R>(
         .show(ui, |ui| {
             let detail = detail.unwrap_or("");
             let h = if detail.is_empty() { CONTROL_H_SM } else { 40.0 };
-            split_row(
+            let result = split_row(
                 ui,
                 salt,
                 h,
@@ -1549,7 +1564,14 @@ pub fn banner<R>(
                 },
                 actions,
             )
-            .1
+            .1;
+            if let Some(fraction) = progress {
+                ui.add_space(2.0);
+                Frame::new().inner_margin(Margin { right: 4, bottom: 2, ..Margin::ZERO }).show(ui, |ui| {
+                    progress_bar(ui, Some(fraction), Tone::Info);
+                });
+            }
+            result
         })
 }
 

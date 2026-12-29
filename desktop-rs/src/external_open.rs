@@ -102,3 +102,17 @@ pub fn trim_open_cache(dir: &Path, max_bytes: u64) {
         }
     }
 }
+
+/// Deletes videos and sound files that were loaded to open them in another app. They are large, and
+/// after a restart nothing uses them any more.
+pub fn remove_opened_media(dir: &Path) {
+    for file in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let entry = crate::models::FileEntry {
+            name: file.file_name().to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        if crate::helpers::is_video_entry(&entry) || crate::helpers::is_audio_entry(&entry) {
+            let _ = fs::remove_file(file.path());
+        }
+    }
+}

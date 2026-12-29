@@ -547,8 +547,7 @@ pub fn render_transfers_screen(ui: &mut Ui, state: &mut DesktopAppState) {
         .into_iter()
         .filter(|j| filter.shows_job(&j.status))
         .collect();
-    let show_cache = state.folder_cache_status.as_ref().is_some_and(|s| s.is_syncing)
-        || state.background_cache_status.is_running;
+    let show_cache = state.background_cache_status.is_visible();
 
     if batches.is_empty() && jobs.is_empty() && !show_cache {
         let (icon, title, text) = filter.empty();
@@ -646,34 +645,25 @@ fn render_header(
 }
 
 fn render_cache_card(ui: &mut Ui, state: &mut DesktopAppState) {
-    let status = state.folder_cache_status.clone().unwrap_or_default();
     let bg = &state.background_cache_status;
-    let mut view = CardView {
+    let status = match bg.paused {
+        Some(_) => (Tone::Neutral, icons::PAUSE, "Paused".into()),
+        None => (Tone::Info, icons::TRANSFER, "Running".into()),
+    };
+    let from = match bg.paused {
+        Some(reason) => reason.label(),
+        None => "Making small copies of your pictures and videos",
+    };
+    let view = CardView {
         icon: icons::CACHE,
         title: "Preview cache".into(),
-        status: Some((Tone::Info, icons::TRANSFER, "Running".into())),
+        status: Some(status),
+        from: from.into(),
+        fraction: bg.fraction(),
+        amount: bg.summary(),
         ..Default::default()
     };
-    if status.is_syncing {
-        view.from = "Making small previews of the pictures and videos in this folder".into();
-        view.fraction = Some(if status.total_to_process > 0 {
-            status.processed_count as f32 / status.total_to_process as f32
-        } else {
-            0.0
-        });
-        view.amount = format!("{} of {} files", status.processed_count, status.total_to_process);
-        view.detail = status.current_file_name.clone();
-    } else {
-        view.from = format!("In the background: {}:{}", bg.active_remote, bg.active_path);
-        view.busy = true;
-        view.amount = format!("{} folders waiting", bg.queued_folders);
-    }
-    let actions: &[CardAction] = if status.is_syncing {
-        &[CardAction::Stop, CardAction::Details]
-    } else {
-        &[CardAction::Details]
-    };
-    match transfer_card(ui, "media_cache", &view, actions) {
+    match transfer_card(ui, "media_cache", &view, &[CardAction::Stop, CardAction::Details]) {
         Some(CardAction::Stop) => state.cancel_current_folder_cache_sync(),
         Some(_) => state.open_progress_detail(ProgressDetailTarget::MediaCache),
         None => {}
