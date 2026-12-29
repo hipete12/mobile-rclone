@@ -176,7 +176,6 @@ fn grid_view_orders_pictures_at_top_and_media_cache_diff_images_first() {
     use mobile_rclone_desktop::models::{ExplorerViewMode, MediaCacheManifest};
     use mobile_rclone_desktop::state::DesktopAppState;
     use mobile_rclone_desktop::thumbnail_cache::ThumbnailCache;
-    use std::collections::HashSet;
     use std::sync::Arc;
 
     let tmp = TempDir::new().unwrap();
