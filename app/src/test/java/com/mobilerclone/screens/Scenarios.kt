@@ -38,6 +38,10 @@ object Scenarios {
 
     private val images = DemoData.album.filter { it.mimeType.startsWith("image/") }
 
+    /** An action of the folder: in the top bar where there is room, else in its menu. */
+    private fun Robot.tapMenu(label: String) =
+        if (runCatching { tap(label) }.isFailure) { tap("More options"); tap(label) } else Unit
+
     private fun viewer(index: Int): (MainUiState) -> MainUiState = {
         it.inAlbum().copy(
             imageViewer = ImageViewerState("公司网盘", "Camera", images, index),
@@ -83,23 +87,35 @@ object Scenarios {
         }),
         Scenario("13_files_empty", state = { it.copy(currentPath = "Empty", entries = emptyList()) }),
         Scenario("14_files_loading", state = { it.copy(entries = emptyList(), isLoadingFiles = true) }),
+        Scenario("14b_files_reloading", state = { it.copy(isLoadingFiles = true) }),
+        Scenario("14c_files_error", state = { it.copy(entries = emptyList(), isLoadingFiles = true) }, act = {
+            setState { it.copy(isLoadingFiles = false, errorMessage = "couldn't list files: dial tcp 192.168.1.20:22: connect: no route to host") }
+        }),
         Scenario("15_files_permission", storagePermission = false),
-        Scenario("16_files_all_banners", storagePermission = false, state = ::busyExplorer),
+        Scenario("15b_files_permission_empty", storagePermission = false, state = { it.copy(entries = emptyList()) }),
+        Scenario("16_files_all_banners", storagePermission = false, state = { busyExplorer(it).copy(currentRemote = "local") }),
         Scenario("17_files_banners", state = ::busyExplorer),
+        Scenario("17b_files_cached", state = {
+            it.inAlbum().copy(
+                mediaCacheConfig = MediaCacheConfig(enabled = true),
+                folderCacheStatus = FolderCacheStatus("公司网盘", "Camera", cachedItemCount = 8, totalOriginalBytes = 40_000_000, totalCachedBytes = 3_000_000),
+                uploadBatches = DemoData.batches.filter { batch -> batch.id == "b-paused" }
+            )
+        }, act = { waitForImages() }),
         Scenario("18_files_selection", state = { s -> s.copy(selectedPaths = s.entries.take(5).map(FileEntry::path).toSet()) }),
         Scenario("19_files_search", act = { tap("Search"); setState { it.copy(searchQuery = "notes") } }),
         Scenario("19b_files_search_none", act = { tap("Search"); setState { it.copy(searchQuery = "zzz no such file") } }),
-        Scenario("20_menu_remote", act = { tap("Switch remote") }),
+        Scenario("20_menu_remote", act = { tap("Switch storage") }),
         Scenario("21_menu_more", act = { tap("More options") }),
         Scenario("22_menu_add", act = { tap("Create or upload") }),
         Scenario("23_menu_file", state = { it.inAlbum() }, act = { tap("Actions", 2) }),
         Scenario("24_menu_folder", act = { tap("Actions") }),
-        Scenario("25_dialog_new_folder", act = { tap("Create or upload"); tap("New Folder") }),
-        Scenario("26_dialog_new_file", act = { tap("Create or upload"); tapAny("New Note / Text File", "New text file", "New note or text file") }),
-        Scenario("27_dialog_rename", act = { tap("Actions", 4); tap("Rename") }),
-        Scenario("28_dialog_delete", state = { s -> s.copy(selectedPaths = s.entries.map(FileEntry::path).toSet()) }, act = { tap("Delete") }),
+        Scenario("25_dialog_new_folder", act = { tap("Create or upload"); tap("New folder") }),
+        Scenario("26_dialog_new_file", act = { tap("Create or upload"); tap("New note or text file") }),
+        Scenario("27_dialog_rename", act = { scrollListTo("build.gradle.kts"); tap("Actions", 3); tap("Rename") }),
+        Scenario("28_dialog_delete", state = { s -> s.copy(selectedPaths = s.entries.map(FileEntry::path).toSet()) }, act = { tapMenu("Delete") }),
         Scenario("29_dialog_device_upload", state = { it.inAlbum() }, act = {
-            tap("Create or upload"); tapAny("Upload from Device (Select All)", "Upload from device"); waitForImages()
+            tap("Create or upload"); tap("Upload from this device…"); waitForImages()
         }),
         Scenario("30_grid", state = { it.inAlbum(grid = true) }, act = { waitForImages() }),
         Scenario("31_grid_no_labels", state = {
@@ -115,10 +131,22 @@ object Scenarios {
             it.inAlbum(grid = true).copy(selectedPaths = DemoData.album.drop(1).take(3).map(FileEntry::path).toSet())
         }, act = { waitForImages() }),
         Scenario("35_grid_fullscreen", state = { it.inAlbum(grid = true).copy(isGridFullScreen = true) }, act = { waitForImages() }),
-        Scenario("36_dialog_grid_config", act = { tap("Open grid view") }),
-        Scenario("37_dialog_media_cache", state = ::busyExplorer, act = { tap("Folder media cache (.img) settings") }),
+        Scenario("36_dialog_grid_config", state = { it.inAlbum(grid = true) }, act = { waitForImages(); tapMenu("Grid layout") }),
+        Scenario("37_dialog_media_cache", state = ::busyExplorer, act = { tapMenu("Media cache") }),
         Scenario("38_dialog_media_cache_end", state = ::busyExplorer, act = {
-            tap("Folder media cache (.img) settings"); scrollTo("Show hidden .img folders")
+            tapMenu("Media cache"); scrollTo("Show .img folders")
+        }),
+
+        Scenario("39_files_list_end", act = { swipeUp(); swipeUp(); swipeUp() }),
+        Scenario("39b_menu_more_grid", state = { it.inAlbum(grid = true) }, act = { waitForImages(); tap("More options") }),
+        Scenario("39c_grid_end", state = { it.inAlbum(grid = true) }, act = { waitForImages(); swipeUp(); swipeUp() }),
+        Scenario("39d_dialog_delete_one", act = { scrollListTo("build.gradle.kts"); tap("Actions", 3); tap("Delete") }),
+        Scenario("39e_menu_selection", state = { s -> s.copy(selectedPaths = s.entries.take(5).map(FileEntry::path).toSet()) }, act = {
+            tapAny("More options", "Select all")
+        }),
+        Scenario("39f_grid_root", state = { it.copy(viewMode = ExplorerViewMode.GRID) }, act = { waitForImages() }),
+        Scenario("39g_device_upload_picked", state = { it.inAlbum() }, act = {
+            tap("Create or upload"); tap("Upload from this device…"); waitForImages(); tap("Camera"); waitForImages(); tap("Select all")
         }),
 
         // Remotes
@@ -159,12 +187,15 @@ object Scenarios {
         Scenario("70_editor", state = editor()),
         Scenario("71_editor_new", state = editor(isNew = true, name = "a-new-note-with-a-really-long-file-name-that-does-not-fit.md")),
         Scenario("72_editor_saving", state = { editor(dirty = true)(it).copy(isSavingEditor = true) }),
+        Scenario("72b_editor_dirty", state = editor(dirty = true)),
+        Scenario("72c_editor_menu", state = editor(), act = { tap("More options") }),
         Scenario("73_editor_unsaved", state = editor(dirty = true), act = { tap("Close editor") }),
 
         // Image viewer
         Scenario("80_viewer", state = viewer(0), act = { waitForImages() }),
         Scenario("81_viewer_portrait", state = viewer(1), act = { waitForImages() }),
         Scenario("82_viewer_error", state = viewer(images.lastIndex), act = { waitForImages() }),
+        Scenario("83_viewer_menu", state = viewer(4), act = { waitForImages(); tap("More options") }),
 
         // Component kit
         Scenario("90_kit_controls", content = { ComponentSheet.Controls() }),
