@@ -9,6 +9,7 @@ import com.mobilerclone.rclone.ClipboardEntry
 import com.mobilerclone.rclone.ClipboardMode
 import com.mobilerclone.rclone.ClipboardState
 import com.mobilerclone.rclone.FileEntry
+import com.mobilerclone.rclone.RcloneConfigHelper
 import com.mobilerclone.rclone.StreamRegistration
 import com.mobilerclone.ui.AppTab
 import com.mobilerclone.ui.EditorDocument
@@ -17,6 +18,7 @@ import com.mobilerclone.ui.GridViewConfig
 import com.mobilerclone.ui.ImageViewerState
 import com.mobilerclone.ui.MainUiState
 import com.mobilerclone.ui.ProgressDetailTarget
+import com.mobilerclone.ui.VideoPlayerState
 
 /** Every screen, dialog, sheet and menu. The numeric prefix groups the gallery by area. */
 object Scenarios {
@@ -48,6 +50,20 @@ object Scenarios {
         it.inAlbum().copy(
             imageViewer = ImageViewerState("公司网盘", "Camera", images, index),
             currentFolderCacheManifest = DemoData.albumManifest
+        )
+    }
+
+    private fun video(ready: Boolean = true, copy: Boolean = false): (MainUiState) -> MainUiState = {
+        val entry = DemoData.root.first(RcloneConfigHelper::isVideoEntry)
+        it.copy(
+            videoPlayer = VideoPlayerState(
+                "local", entry,
+                copy = if (copy) entry.copy(name = "small.mp4", size = 48L * 1024 * 1024) else null,
+                showCopy = copy,
+                stream = if (ready) StreamRegistration("t", "http://127.0.0.1:1/stream/t/clip.mp4", "video/mp4", 1, "clip.mp4") else null,
+                startMs = 245_000,
+                loaded = listOf(0f..0.02f, 0.28f..0.46f)
+            )
         )
     }
 
@@ -242,6 +258,21 @@ object Scenarios {
         Scenario("81_viewer_portrait", state = viewer(1), act = { waitForImages() }),
         Scenario("82_viewer_error", state = viewer(images.lastIndex), act = { waitForImages() }),
         Scenario("83_viewer_menu", state = viewer(4), act = { waitForImages(); tap("More options") }),
+
+        // Video player
+        Scenario("85_video", state = video()),
+        Scenario("85b_video_paused", state = video(copy = true), act = { playback!!.pause(); settle() }),
+        Scenario("85c_video_playing_plain", state = video(), act = { waitUntilHidden() }),
+        Scenario("86_video_loading", state = video(ready = false)),
+        Scenario("86b_video_ended", state = video(), act = {
+            playback!!.run { positionMs = durationMs; playing = false; ended = true }
+            settle()
+        }),
+        Scenario("87_video_menu", state = video(copy = true), act = { tap("More options") }),
+        Scenario("88_video_error", state = video(), act = {
+            playback!!.error = "The file may be damaged, or in a format that this phone can't play."
+            settle()
+        }),
 
         // Component kit
         Scenario("90_kit_controls", content = { ComponentSheet.Controls() }),

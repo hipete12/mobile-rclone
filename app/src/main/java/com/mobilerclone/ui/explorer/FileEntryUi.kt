@@ -144,6 +144,9 @@ internal fun ColumnScope.FileMenuItems(
         if (RcloneConfigHelper.isImageEntry(entry)) {
             AppMenuItem("Open in image viewer", { close(); controller.openImageViewer(entry) }, icon = AppIcons.Image)
         }
+        if (RcloneConfigHelper.isVideoEntry(entry)) {
+            AppMenuItem("Play in video player", { close(); controller.openVideoPlayer(entry) }, icon = AppIcons.Video)
+        }
         if (hasCachedVersion) {
             AppMenuItem(
                 "Open original, full quality",

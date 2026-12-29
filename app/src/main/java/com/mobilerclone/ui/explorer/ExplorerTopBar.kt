@@ -256,6 +256,12 @@ private fun ColumnScope.FolderMenu(
         icon = AppIcons.Image,
         selected = state.useBuiltinImageViewer
     )
+    AppMenuItem(
+        "Built-in video player",
+        { close(); controller.setUseBuiltinVideoPlayer(!state.useBuiltinVideoPlayer) },
+        icon = AppIcons.Video,
+        selected = state.useBuiltinVideoPlayer
+    )
     HorizontalDivider(Modifier.padding(vertical = 4.dp))
     Text(
         "Sort by",

@@ -19,6 +19,10 @@ A fast, native Android file explorer powered by an embedded **Go `rclone`** core
   - Fast Jetpack Compose explorer with clickable breadcrumb bar, multi-select, search/sort, and persistent clipboard bar.
   - Copy, cut, move, rename, delete, mkdir, and **cross-remote transfers** (including Local ↔ Cloud ↔ Crypt).
   - Create new files and edit text/markdown/code notes directly in-app and save back to any remote.
+- **Built-In Video Player (Android & Desktop)**
+  - Plays videos from any remote, also through `crypt`, without downloading them first. Double-tap to skip 10 seconds, drag sideways to move through the video, swipe down to close. The time line shows which parts are loaded.
+  - Reads ahead in memory only (64 MiB on phones, 128 MiB on computers); closing the player ends the stream and drops it.
+  - Can play the small copy from the media cache instead of the original. The desktop app needs `ffmpeg` on the `PATH`.
 - **Stream-as-you-go Media & External Apps**
   - Embedded local HTTP Range server (`127.0.0.1` with per-session random auth token & rclone VFS) serves `206 Partial Content` streams directly to VLC, MPV, MX Player, etc. without downloading the full video first—including through `crypt` remotes.
   - Seekable `ContentProvider` (`ProxyFileDescriptor`) + cache fallback for external PDF/image/document apps.
