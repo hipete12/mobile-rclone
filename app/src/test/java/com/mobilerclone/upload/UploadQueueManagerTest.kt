@@ -670,8 +670,7 @@ class UploadQueueManagerTest {
         id = manager.enqueueRemoteDownload("drive", "", entries, dest.absolutePath)
         waitUntil { backend.running.size == 6 }
         (0..5).forEach { backend.finish("$it.jpg") }
-        waitUntil { backend.transfers.size == 3 }
-        assertEquals(listOf("6.jpg", "7.jpg", "7.jpg"), backend.running)
+        waitUntil { backend.running == listOf("6.jpg", "7.jpg", "7.jpg") }
         finishAll()
         // Two files called 7.jpg do not overwrite each other.
         assertEquals((0..7).map { "$it.jpg" }.plus("7 (1).jpg").sorted(), dest.list()!!.sorted())
