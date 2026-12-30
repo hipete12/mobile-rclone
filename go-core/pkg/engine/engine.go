@@ -761,7 +761,47 @@ func (e *Engine) Delete(ctx context.Context, remote, relPath string, isDir bool)
 
 // Rename moves a file or directory to a new path within the same remote.
 func (e *Engine) Rename(ctx context.Context, remote, oldPath, newPath string, isDir bool) error {
+	from, to := cleanRelPath(oldPath), cleanRelPath(newPath)
+	// Another file with the new name would be replaced without a word. Where upper and lower case
+	// are the same, a file is found under both names when only the case changes.
+	if to != "" && !strings.EqualFold(from, to) {
+		taken, err := e.exists(ctx, remote, to)
+		if err != nil {
+			return err
+		}
+		if taken {
+			return fmt.Errorf("engine: %q already exists", path.Base(to))
+		}
+	}
 	return e.Move(ctx, remote, oldPath, remote, newPath, isDir)
+}
+
+// exists tells whether there is a file or folder with this path.
+func (e *Engine) exists(ctx context.Context, remote, relPath string) (bool, error) {
+	f, err := e.getFs(ctx, remote)
+	if err != nil {
+		return false, err
+	}
+	if _, err := f.NewObject(ctx, relPath); err == nil || errors.Is(err, fs.ErrorIsDir) {
+		return true, nil
+	}
+	parent := path.Dir(relPath)
+	if parent == "." {
+		parent = ""
+	}
+	entries, err := f.List(ctx, parent)
+	if errors.Is(err, fs.ErrorDirNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("engine: list %s:%s: %w", remote, parent, err)
+	}
+	for _, entry := range entries {
+		if entry.Remote() == relPath {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // Copy copies a file or directory between any two remotes (including same-remote or cross-remote).

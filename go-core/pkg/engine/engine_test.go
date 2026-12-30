@@ -777,3 +777,37 @@ func TestDescribeEntryNames(t *testing.T) {
 		}
 	}
 }
+
+func TestRenameNeverReplacesAnything(t *testing.T) {
+	ctx := context.Background()
+	e, _, _ := newVaultEngine(t)
+	for _, name := range []string{"a.txt", "b.txt", "one/x.txt", "two/y.txt"} {
+		if err := e.WriteFileText(ctx, "local", name, name); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, c := range []struct {
+		from, to string
+		isDir    bool
+	}{{"a.txt", "b.txt", false}, {"a.txt", "one", false}, {"one", "two", true}, {"one", "b.txt", true}} {
+		if err := e.Rename(ctx, "local", c.from, c.to, c.isDir); err == nil || !strings.Contains(err.Error(), "already exists") {
+			t.Errorf("%s -> %s: %v", c.from, c.to, err)
+		}
+	}
+	for _, name := range []string{"a.txt", "b.txt", "one/x.txt", "two/y.txt"} {
+		if text, err := e.ReadFileText(ctx, "local", name, 0); err != nil || text != name {
+			t.Errorf("%s: %q, %v", name, text, err)
+		}
+	}
+	for _, c := range [][2]string{{"a.txt", "A.txt"}, {"A.txt", "c.txt"}, {"c.txt", "new/d.txt"}} {
+		if err := e.Rename(ctx, "local", c[0], c[1], false); err != nil {
+			t.Errorf("%s -> %s: %v", c[0], c[1], err)
+		}
+	}
+	if err := e.Rename(ctx, "local", "one", "three", true); err != nil {
+		t.Error(err)
+	}
+	if text, err := e.ReadFileText(ctx, "local", "three/x.txt", 0); err != nil || text != "one/x.txt" {
+		t.Errorf("%q, %v", text, err)
+	}
+}
