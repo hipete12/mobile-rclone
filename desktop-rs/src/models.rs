@@ -793,12 +793,15 @@ impl Default for MediaKind {
 
 impl CachedMediaEntry {
     /// The copy was made from this file as it is now, with whatever settings.
+    ///
+    /// The same file can have another date when the storage is reached in another way, or none (0).
+    /// So another date only matters when it is later than the copy.
     pub fn describes(&self, entry: &FileEntry) -> bool {
-        if self.source_name != entry.name || self.source_size != entry.size {
-            return false;
-        }
-        (self.source_mod_time_millis - entry.mod_time_millis).abs()
-            <= MediaCacheManifest::MOD_TIME_TOLERANCE_MS
+        self.source_name == entry.name
+            && self.source_size == entry.size
+            && ((self.source_mod_time_millis - entry.mod_time_millis).abs()
+                <= MediaCacheManifest::MOD_TIME_TOLERANCE_MS
+                || entry.mod_time_millis <= self.updated_at_millis)
     }
 
     pub fn preferred_thumbnail_file_name(&self) -> &str {
@@ -857,6 +860,8 @@ pub struct BackgroundCacheStatus {
     pub total_files: usize,
     /// Folders are still being looked through, so the total may grow.
     pub is_scanning: bool,
+    /// The open folder is done, the work is for other ones.
+    pub elsewhere: bool,
 }
 
 impl BackgroundCacheStatus {
@@ -867,6 +872,11 @@ impl BackgroundCacheStatus {
 
     pub fn is_visible(&self) -> bool {
         self.is_running && self.total_files > 0
+    }
+
+    /// What is being done, for in front of the numbers.
+    pub fn label(&self) -> &'static str {
+        if self.elsewhere { "Making previews in other folders" } else { "Making previews" }
     }
 
     pub fn summary(&self) -> String {

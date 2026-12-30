@@ -330,7 +330,7 @@ fn media_cache_form(
     });
     let bg = &state.background_cache_status;
     if bg.is_visible() {
-        note(ui, Tone::Info, &format!("Making previews: {}.", bg.summary()));
+        note(ui, Tone::Info, &format!("{}: {}.", bg.label(), bg.summary()));
     }
 
     group(ui, "Pictures");

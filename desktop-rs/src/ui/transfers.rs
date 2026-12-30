@@ -652,6 +652,7 @@ fn render_cache_card(ui: &mut Ui, state: &mut DesktopAppState) {
     };
     let from = match bg.paused {
         Some(reason) => reason.label(),
+        None if bg.elsewhere => bg.label(),
         None => "Making small copies of your pictures and videos",
     };
     let view = CardView {

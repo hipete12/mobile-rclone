@@ -173,12 +173,17 @@ data class CachedMediaEntry(
     @SerialName("updated_at_millis")
     val updatedAtMillis: Long = 0L
 ) {
-    /** The copy was made from this file as it is now, with whatever settings. */
+    /**
+     * The copy was made from this file as it is now, with whatever settings.
+     *
+     * The same file can have another date when the storage is reached in another way, or none (0).
+     * So another date only matters when it is later than the copy.
+     */
     fun describes(entry: FileEntry): Boolean {
         if (sourceName != entry.name) return false
         if (sourceSize != entry.size) return false
         val modDelta = kotlin.math.abs(sourceModTimeMillis - entry.modTimeMillis)
-        return modDelta <= MediaCacheManifest.MOD_TIME_TOLERANCE_MS
+        return modDelta <= MediaCacheManifest.MOD_TIME_TOLERANCE_MS || entry.modTimeMillis <= updatedAtMillis
     }
 
     /** Relative path inside `.img/` best suited for a Grid View thumbnail preview. */
@@ -237,12 +242,17 @@ data class BackgroundCacheStatus(
     val processedFiles: Int = 0,
     val totalFiles: Int = 0,
     /** Folders are still being looked through, so the total may grow. */
-    val isScanning: Boolean = false
+    val isScanning: Boolean = false,
+    /** The open folder is done, the work is for other ones. */
+    val elsewhere: Boolean = false
 ) {
     val isVisible: Boolean get() = isRunning && totalFiles > 0
 
     /** Null as long as the number of files is not known. */
     val fraction: Float? get() = if (totalFiles > 0) processedFiles.toFloat() / totalFiles else null
+
+    /** What is being done, for in front of the numbers. */
+    val label: String get() = if (elsewhere) "Making previews in other folders" else "Making previews"
 
     val summary: String
         get() = if (totalFiles == 0) {

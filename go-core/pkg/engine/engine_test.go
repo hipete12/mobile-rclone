@@ -18,6 +18,7 @@ import (
 	"github.com/hipete12/mobile-rclone/go-core/pkg/pqvault"
 	"github.com/rclone/gofakes3"
 	"github.com/rclone/gofakes3/s3mem"
+	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/config/obscure"
 	"golang.org/x/net/webdav"
 )
@@ -645,5 +646,27 @@ func TestListRemotesFindsRemotesStoredOnThisDevice(t *testing.T) {
 		if r.IsLocalStorage != want[r.Name] {
 			t.Errorf("%s: IsLocalStorage = %v, want %v", r.Name, r.IsLocalStorage, want[r.Name])
 		}
+	}
+}
+
+type datedObject struct {
+	fs.Object
+	modTime time.Time
+}
+
+func (o datedObject) ModTime(context.Context) time.Time { return o.modTime }
+
+func TestUnknownFileDatesAreNotReportedAsNow(t *testing.T) {
+	ctx := context.Background()
+	// Backends return time.Now() when they can't read a date.
+	if got := fileModTime(ctx, datedObject{modTime: time.Now()}); got != 0 {
+		t.Errorf("unknown date reported as %d", got)
+	}
+	if got := fileModTime(ctx, datedObject{}); got != 0 {
+		t.Errorf("zero date reported as %d", got)
+	}
+	saved := time.UnixMilli(time.Now().UnixMilli())
+	if got := fileModTime(ctx, datedObject{modTime: saved}); got != saved.UnixMilli() {
+		t.Errorf("got %d, want %d", got, saved.UnixMilli())
 	}
 }

@@ -905,7 +905,7 @@ fn cache_progress(paused: Option<CachePause>) -> BackgroundCacheStatus {
         paused,
         processed_files: 1_204,
         total_files: 5_310,
-        is_scanning: false,
+        ..Default::default()
     }
 }
 

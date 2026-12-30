@@ -97,7 +97,13 @@ impl State {
     fn status(&self) -> BackgroundCacheStatus {
         let is_running = self.active() && self.has_work();
         let operation = (self.file_operations > 0).then_some(CachePause::FileOperation);
+        let mut tasks = (self.open.iter().chain(&self.scanning).chain(&self.queue))
+            .chain(self.ready.iter().map(|(task, _)| task))
+            .chain(self.running.iter().map(|r| &r.task));
+        let open_folder_waits =
+            tasks.any(|t| self.open_key.as_ref().is_none_or(|open| *open == t.key()));
         BackgroundCacheStatus {
+            elsewhere: is_running && !open_folder_waits,
             is_running,
             paused: operation.or(self.pauses.first().copied()).filter(|_| is_running),
             processed_files: self.processed,

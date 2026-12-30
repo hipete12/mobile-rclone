@@ -961,7 +961,7 @@ fn render_explorer_banners(
                 Some(reason) => {
                     format!("Previews: {}. {}", background.summary(), reason.label())
                 }
-                None => format!("Making previews: {}", background.summary()),
+                None => format!("{}: {}", background.label(), background.summary()),
             };
             let icon = if background.paused.is_some() { icons::PAUSE } else { icons::CACHE };
             let (details, clicked) = clickable_banner(

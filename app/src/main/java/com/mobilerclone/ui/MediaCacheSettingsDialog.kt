@@ -330,7 +330,7 @@ private fun CurrentFolder(
 
 private fun backgroundText(status: BackgroundCacheStatus): String {
     if (!status.isVisible) return "Also caches visited folders and their subfolders while the app is open. The open folder goes first."
-    return "Making previews: ${status.summary}."
+    return "${status.label}: ${status.summary}."
 }
 
 private fun imageFormatName(algorithm: ImageCompressionAlgorithm): String = when (algorithm) {

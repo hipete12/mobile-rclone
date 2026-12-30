@@ -180,7 +180,7 @@ class RcloneDocumentsProvider : DocumentsProvider() {
         row.add(Document.COLUMN_DOCUMENT_ID, docId)
         row.add(Document.COLUMN_MIME_TYPE, mime)
         row.add(Document.COLUMN_DISPLAY_NAME, entry.name)
-        row.add(Document.COLUMN_LAST_MODIFIED, entry.modTimeMillis)
+        row.add(Document.COLUMN_LAST_MODIFIED, entry.modTimeMillis.takeIf { it > 0 })
         row.add(Document.COLUMN_FLAGS, flags)
         row.add(Document.COLUMN_SIZE, entry.size)
     }

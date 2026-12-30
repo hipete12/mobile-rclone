@@ -498,6 +498,17 @@ func (e *Engine) TestRemoteConnection(ctx context.Context, remote string) error 
 	return err
 }
 
+// fileModTime returns the date of a file, or 0 when it is unknown. Many backends answer time.Now()
+// when they can't read a date, which would make a file look changed each time. Only such times carry
+// a monotonic clock reading, which Round(0) strips.
+func fileModTime(ctx context.Context, o fs.Object) int64 {
+	t := o.ModTime(ctx)
+	if t != t.Round(0) {
+		return 0
+	}
+	return max(t.UnixMilli(), 0)
+}
+
 // List returns files and directories directly inside `remote:relPath`.
 func (e *Engine) List(ctx context.Context, remote, relPath string) ([]FileEntry, error) {
 	f, err := e.getFs(ctx, remote)
@@ -533,7 +544,7 @@ func (e *Engine) List(ctx context.Context, remote, relPath string) ([]FileEntry,
 				Path:     remotePath,
 				Size:     x.Size(),
 				MimeType: detectMimeType(ctx, x, name),
-				ModTime:  x.ModTime(ctx).UnixMilli(),
+				ModTime:  fileModTime(ctx, x),
 				IsDir:    false,
 			})
 		}
@@ -574,7 +585,7 @@ func (e *Engine) Stat(ctx context.Context, remote, relPath string) (*FileEntry, 
 			Path:     clean,
 			Size:     obj.Size(),
 			MimeType: detectMimeType(ctx, obj, name),
-			ModTime:  obj.ModTime(ctx).UnixMilli(),
+			ModTime:  fileModTime(ctx, obj),
 			IsDir:    false,
 		}, nil
 	}

@@ -464,7 +464,7 @@ private fun MediaCacheDetail(
                     label = when {
                         background.paused != null -> ""
                         background.isScanning -> "Looking for more"
-                        else -> "Making previews"
+                        else -> background.label
                     },
                     value = if (background.totalFiles > 0) background.summary else "",
                     modifier = Modifier.padding(top = 8.dp)

@@ -113,13 +113,15 @@ class PriorityMediaCacheScheduler(
     private fun <T> update(change: () -> T): T = synchronized(lock) {
         change().also {
             val isRunning = isActive && hasWork
+            val tasks = listOfNotNull(open, scanning, running?.task) + queue + ready.map { it.first }
             val reason = if (fileOperations > 0) CachePause.FILE_OPERATION else pauses.firstOrNull()
             _backgroundStatus.value = BackgroundCacheStatus(
                 isRunning = isRunning,
                 paused = reason.takeIf { isRunning },
                 processedFiles = processed,
                 totalFiles = total,
-                isScanning = isRunning && (open != null || scanning != null || queue.isNotEmpty())
+                isScanning = isRunning && (open != null || scanning != null || queue.isNotEmpty()),
+                elsewhere = isRunning && openKey != null && tasks.none { it.key == openKey }
             )
             changes.value++
         }
