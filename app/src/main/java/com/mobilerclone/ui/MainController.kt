@@ -633,6 +633,8 @@ class MainController(
                     activeTab = AppTab.EXPLORER,
                     currentRemote = remote,
                     currentPath = path,
+                    // Or a tap would do something to files with the same names on the other remote.
+                    entries = if (it.currentRemote == remote) it.entries else emptyList(),
                     folderCacheStatus = null,
                     currentFolderCacheManifest = MediaCacheManifest(),
                     selectedPaths = emptySet(),

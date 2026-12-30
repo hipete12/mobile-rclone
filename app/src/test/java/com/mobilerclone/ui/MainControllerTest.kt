@@ -1381,6 +1381,25 @@ class MainControllerTest {
     }
 
     @Test
+    fun `files of another remote are gone at once`() = runTest {
+        val fake = FakeRcloneBackend()
+        fake.configs["cloud"] = linkedMapOf("type" to "s3")
+        fake.files["cloud"] = linkedMapOf("a/b.txt" to ByteArray(1))
+        val backend = SlowBackend(fake)
+        val controller = MainController(backend, dispatcher = StandardTestDispatcher(testScheduler))
+        controller.start()
+        advanceUntilIdle()
+        val slow = CompletableDeferred<Unit>().also { backend.gates["a"] = it }
+        controller.openRemote("cloud", "a")
+        advanceUntilIdle()
+        assertTrue(controller.state.value.entries.isEmpty())
+        slow.complete(Unit)
+        advanceUntilIdle()
+        assertEquals(listOf("b.txt"), controller.state.value.entries.map { it.name })
+        controller.dispose()
+    }
+
+    @Test
     fun `removing the open remote opens another one`() = runTest {
         val fake = FakeRcloneBackend()
         fake.configs["cloud"] = linkedMapOf("type" to "s3")
