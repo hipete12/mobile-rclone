@@ -3,6 +3,7 @@ package com.mobilerclone.upload
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.os.SystemClock
 import android.provider.DocumentsContract
 import android.provider.OpenableColumns
 import com.mobilerclone.rclone.RcloneConfigHelper
@@ -135,31 +136,39 @@ class AndroidUploadSourceBridge(
         }
     }
 
+    private val treeLock = Any()
+
+    /** The files of the folders that are downloaded to, by name. Listing one again for every file takes ages. */
+    private val treeFolders = HashMap<Uri, TreeFolder>()
+
+    private class TreeFolder(val documentIds: MutableMap<String, String>, val listedAt: Long)
+
     override fun copyFileToSafTree(localFile: File, treeUriString: String, relativePath: String): Long {
         val treeUri = Uri.parse(treeUriString)
         val rootDocId = DocumentsContract.getTreeDocumentId(treeUri)
-        val cleanRel = relativePath.trim().trimStart('/')
+        val cleanRel = relativePath.trimStart('/')
         val parts = cleanRel.split('/').filter { it.isNotBlank() }
         if (parts.isEmpty()) {
             throw IllegalArgumentException("Empty destination relative path")
         }
 
-        var parentDocId = rootDocId
-        for (dirName in parts.dropLast(1)) {
-            parentDocId = findOrCreateSafDir(treeUri, parentDocId, dirName)
-        }
         val fileName = parts.last()
-        findChildDocId(treeUri, parentDocId, fileName)?.let { existingId ->
-            val existingUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, existingId)
-            runCatching { DocumentsContract.deleteDocument(context.contentResolver, existingUri) }
-        }
-        val parentUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, parentDocId)
-        val createdUri = DocumentsContract.createDocument(
-            context.contentResolver,
-            parentUri,
-            guessMimeForName(fileName),
-            fileName
-        ) ?: throw IllegalStateException("Unable to create $fileName in selected folder")
+        // One at a time, or two files that need the same new folder would both create it.
+        val createdUri = synchronized(treeLock) {
+            val create = {
+                val folder = parts.dropLast(1).fold(rootDocId) { parent, name -> findOrCreateSafDir(treeUri, parent, name) }
+                createInTree(treeUri, folder, guessMimeForName(fileName), fileName, replace = true)
+            }
+            val known = treeFolders.isNotEmpty()
+            val created = runCatching(create)
+            if (created.getOrNull() == null && known) {
+                // A folder may have been removed since it was listed.
+                treeFolders.clear()
+                create()
+            } else {
+                created.getOrThrow()
+            }
+        } ?: throw IllegalStateException("Unable to create $fileName in selected folder")
 
         var copied = 0L
         val out = context.contentResolver.openOutputStream(createdUri, "wt")
@@ -174,36 +183,45 @@ class AndroidUploadSourceBridge(
     }
 
     private fun findOrCreateSafDir(treeUri: Uri, parentDocId: String, dirName: String): String {
-        findChildDocId(treeUri, parentDocId, dirName)?.let { return it }
-        val parentUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, parentDocId)
-        val created = DocumentsContract.createDocument(
-            context.contentResolver,
-            parentUri,
-            DocumentsContract.Document.MIME_TYPE_DIR,
-            dirName
-        ) ?: throw IllegalStateException("Unable to create folder $dirName")
+        treeFolder(treeUri, parentDocId).documentIds[dirName]?.let { return it }
+        val created = createInTree(treeUri, parentDocId, DocumentsContract.Document.MIME_TYPE_DIR, dirName)
+            ?: throw IllegalStateException("Unable to create folder $dirName")
         return DocumentsContract.getDocumentId(created)
     }
 
-    private fun findChildDocId(treeUri: Uri, parentDocId: String, displayName: String): String? {
+    private fun createInTree(treeUri: Uri, parentDocId: String, type: String, name: String, replace: Boolean = false): Uri? {
+        val names = treeFolder(treeUri, parentDocId).documentIds
+        val resolver = context.contentResolver
+        if (replace) {
+            names.remove(name)?.let { existing ->
+                runCatching {
+                    DocumentsContract.deleteDocument(resolver, DocumentsContract.buildDocumentUriUsingTree(treeUri, existing))
+                }
+            }
+        }
+        val parentUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, parentDocId)
+        return DocumentsContract.createDocument(resolver, parentUri, type, name)
+            ?.also { names[name] = DocumentsContract.getDocumentId(it) }
+    }
+
+    private fun treeFolder(treeUri: Uri, parentDocId: String): TreeFolder {
         val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId)
+        val now = SystemClock.elapsedRealtime()
+        treeFolders[childrenUri]?.takeIf { now - it.listedAt < TREE_FOLDER_KNOWN_MS }?.let { return it }
+        treeFolders.values.removeAll { now - it.listedAt >= TREE_FOLDER_KNOWN_MS }
         val projection = arrayOf(
             DocumentsContract.Document.COLUMN_DOCUMENT_ID,
             DocumentsContract.Document.COLUMN_DISPLAY_NAME
         )
-        return runCatching {
+        val names = HashMap<String, String>()
+        runCatching {
             context.contentResolver.query(childrenUri, projection, null, null, null)?.use { cursor ->
-                val idCol = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
-                val nameCol = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
                 while (cursor.moveToNext()) {
-                    val name = cursor.getString(nameCol)
-                    if (name == displayName) {
-                        return@use cursor.getString(idCol)
-                    }
+                    names[cursor.getString(1) ?: continue] = cursor.getString(0) ?: continue
                 }
-                null
             }
-        }.getOrNull()
+        }
+        return TreeFolder(names, now).also { treeFolders[childrenUri] = it }
     }
 
     private fun guessMimeForName(name: String): String {
@@ -226,7 +244,7 @@ class AndroidUploadSourceBridge(
 
     override fun localStorageFile(relPath: String): File? {
         val root = localStorageRoot ?: return null
-        val cleaned = relPath.trim().trimStart('/')
+        val cleaned = relPath.trimStart('/')
         val candidate = if (cleaned.isEmpty()) root else File(root, cleaned)
         val rootCanonical = runCatching { root.canonicalFile }.getOrNull() ?: return null
         val candCanonical = runCatching { candidate.canonicalFile }.getOrNull() ?: return null
@@ -277,5 +295,9 @@ class AndroidUploadSourceBridge(
             if (candidate !in used) return candidate
             counter++
         }
+    }
+
+    private companion object {
+        const val TREE_FOLDER_KNOWN_MS = 60_000L
     }
 }

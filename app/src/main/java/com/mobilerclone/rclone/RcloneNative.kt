@@ -12,6 +12,10 @@ object RcloneNative {
         }
     }
 
-    external fun callJson(method: String, payload: String): String
+    fun callJson(method: String, payload: String): String =
+        callJsonBytes(method.encodeToByteArray(), payload.encodeToByteArray())?.decodeToString()
+            ?: throw OutOfMemoryError("No memory for the answer of $method")
+
+    private external fun callJsonBytes(method: ByteArray, payload: ByteArray): ByteArray?
     external fun readHandleBytes(handleId: Long, offset: Long, length: Int): ByteArray?
 }

@@ -120,7 +120,7 @@ fn main() -> eframe::Result<()> {
         &paths.cache_dir,
         Some(paths.default_local_root.clone()),
         4,
-        256,
+        128 * 1024 * 1024,
         64 * 1024 * 1024,
     ));
     let media_cache_manager = Arc::new(FolderMediaCacheManager::new(

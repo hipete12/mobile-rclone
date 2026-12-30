@@ -8,6 +8,7 @@ import com.mobilerclone.cache.FolderMediaCacheManager
 import com.mobilerclone.rclone.NativeRcloneBackend
 import com.mobilerclone.rclone.RcloneBackend
 import com.mobilerclone.rclone.SecuritySummary
+import com.mobilerclone.rclone.TransferLimits
 import com.mobilerclone.security.KeystoreSeedStore
 import com.mobilerclone.service.TransferAndStreamService
 import com.mobilerclone.ui.ImageThumbnailCache
@@ -50,8 +51,21 @@ class MobileRcloneApp : Application() {
             onNeedForegroundService = {
                 runCatching { TransferAndStreamService.notifyTransfersActive(this) }
             }
-        )
+        ).also { it.setTransferLimits(transferLimits) }
     }
+
+    /** Here and not in the activity, because transfers also go on without one. */
+    var transferLimits: TransferLimits
+        get() = getSharedPreferences(PREFS_NAME, MODE_PRIVATE).run {
+            TransferLimits(
+                uploads = getInt(KEY_PARALLEL_UPLOADS, TransferLimits.DEFAULT),
+                downloads = getInt(KEY_PARALLEL_DOWNLOADS, TransferLimits.DEFAULT)
+            ).normalized()
+        }
+        set(limits) = getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit()
+            .putInt(KEY_PARALLEL_UPLOADS, limits.uploads)
+            .putInt(KEY_PARALLEL_DOWNLOADS, limits.downloads)
+            .apply()
     private val initMutex = Mutex()
     private val sessionLock = Any()
 
@@ -142,8 +156,13 @@ class MobileRcloneApp : Application() {
         initMutex.withLock {
             if (!isEngineReady) {
                 val seedStore = KeystoreSeedStore(this)
-                val existingSeed = runCatching { seedStore.loadSeedJsonOrEmpty() }.getOrDefault("")
                 val vaultFile = File(noBackupFilesDir, "rclone.pqvault")
+                val hadVault = vaultFile.length() > 0
+                val existingSeed = runCatching { seedStore.loadSeedJsonOrEmpty() }.getOrElse { err ->
+                    // A new key would not open the remotes that are stored already.
+                    if (hadVault) throw IllegalStateException("The key for your remotes can't be read: ${err.message}", err)
+                    ""
+                }
                 val defaultLocalRoot = runCatching {
                     Environment.getExternalStorageDirectory()?.absolutePath
                 }.getOrNull()?.takeIf { it.isNotBlank() } ?: filesDir.absolutePath
@@ -154,9 +173,16 @@ class MobileRcloneApp : Application() {
                     defaultLocalRoot = defaultLocalRoot
                 )
                 if (existingSeed.isBlank() && res.keypairSeedJson.isNotBlank()) {
-                    seedStore.saveSeedJson(res.keypairSeedJson)
+                    try {
+                        seedStore.saveSeedJson(res.keypairSeedJson)
+                    } catch (err: Exception) {
+                        // Nobody could open it later on.
+                        if (!hadVault) vaultFile.delete()
+                        throw err
+                    }
                 }
                 securitySummary = res.security
+                runCatching { backend.setTransferLimits(transferLimits) }
                 isEngineReady = true
             }
         }
@@ -170,6 +196,10 @@ class MobileRcloneApp : Application() {
     }
 
     companion object {
+        const val PREFS_NAME = "mobile_rclone_prefs"
+        private const val KEY_PARALLEL_UPLOADS = "parallel_uploads"
+        private const val KEY_PARALLEL_DOWNLOADS = "parallel_downloads"
+
         @Volatile
         lateinit var instance: MobileRcloneApp
             private set

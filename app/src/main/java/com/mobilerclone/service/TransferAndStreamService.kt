@@ -103,6 +103,17 @@ class TransferAndStreamService : Service() {
         return START_STICKY
     }
 
+    /** Android 15 gives a service for transfers six hours a day, and ends an app that ignores this call. */
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        pollJob?.cancel()
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        getSystemService(NotificationManager::class.java)?.notify(
+            NOTIFICATION_ID,
+            buildNotification("Open the app to go on with your transfers", "Android stopped them after six hours in the background", ongoing = false)
+        )
+        stopSelf()
+    }
+
     private fun endStream(revoke: Boolean) {
         val token = activeStreamToken
         activeStreamTitle = null
@@ -208,7 +219,7 @@ class TransferAndStreamService : Service() {
         nm?.notify(NOTIFICATION_ID, buildNotification(title, content))
     }
 
-    private fun buildNotification(title: String, content: String): Notification {
+    private fun buildNotification(title: String, content: String, ongoing: Boolean = true): Notification {
         val openIntent = PendingIntent.getActivity(
             this,
             0,
@@ -221,10 +232,10 @@ class TransferAndStreamService : Service() {
             .setSmallIcon(android.R.drawable.stat_sys_download)
             .setContentTitle(title)
             .setContentText(content)
-            .setOngoing(true)
+            .setOngoing(ongoing)
             .setContentIntent(openIntent)
             .setPriority(NotificationCompat.PRIORITY_LOW)
-        if (activeStreamTitle != null) {
+        if (ongoing && activeStreamTitle != null) {
             val stopIntent = PendingIntent.getService(
                 this,
                 1,

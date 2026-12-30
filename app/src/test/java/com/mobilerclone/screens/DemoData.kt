@@ -19,6 +19,7 @@ import com.mobilerclone.rclone.RcloneBackend
 import com.mobilerclone.rclone.RcloneException
 import com.mobilerclone.rclone.RemoteInfo
 import com.mobilerclone.rclone.TransferJob
+import com.mobilerclone.rclone.TransferLimits
 import com.mobilerclone.ui.FakeRcloneBackend
 import com.mobilerclone.upload.TransferBatchDirection
 import com.mobilerclone.upload.UploadBatch
@@ -251,7 +252,7 @@ object DemoData {
             failedFiles = failed,
             totalBytes = 640 * MB,
             completedBytes = 640 * MB * done / total,
-            activeFileName = if (status == UploadBatchStatus.UPLOADING) "IMG_20251208_183142_HDR_portrait_original_unedited.jpg" else "",
+            activeFileName = if (status == UploadBatchStatus.UPLOADING) "IMG_20251208_183142_HDR_portrait_original_unedited.jpg and 3 more" else "",
             activeFileIndex = if (status == UploadBatchStatus.UPLOADING) done else -1,
             activeFileTransferredBytes = if (status == UploadBatchStatus.UPLOADING) 5 * MB else 0,
             activeFileTotalBytes = if (status == UploadBatchStatus.UPLOADING) 9 * MB else 0,
@@ -327,6 +328,12 @@ class DemoBackend(private val base: FakeRcloneBackend = FakeRcloneBackend()) : R
             path.endsWith("Empty") -> emptyList()
             else -> DemoData.root.map { it.copy(path = "$path/${it.name}") }
         }
+    }
+
+    var limits: TransferLimits? = null
+
+    override suspend fun setTransferLimits(limits: TransferLimits) {
+        this.limits = limits
     }
 
     override suspend fun supportedBackends() = DemoData.templates

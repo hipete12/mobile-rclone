@@ -9,15 +9,19 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/hipete12/mobile-rclone/go-core/pkg/pqvault"
 	"github.com/rclone/gofakes3"
 	"github.com/rclone/gofakes3/s3mem"
+	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/config/obscure"
 	"golang.org/x/net/webdav"
 )
@@ -645,5 +649,165 @@ func TestListRemotesFindsRemotesStoredOnThisDevice(t *testing.T) {
 		if r.IsLocalStorage != want[r.Name] {
 			t.Errorf("%s: IsLocalStorage = %v, want %v", r.Name, r.IsLocalStorage, want[r.Name])
 		}
+	}
+}
+
+type datedObject struct {
+	fs.Object
+	modTime time.Time
+}
+
+func (o datedObject) ModTime(context.Context) time.Time { return o.modTime }
+
+func TestUnknownFileDatesAreNotReportedAsNow(t *testing.T) {
+	ctx := context.Background()
+	// Backends return time.Now() when they can't read a date.
+	if got := fileModTime(ctx, datedObject{modTime: time.Now()}); got != 0 {
+		t.Errorf("unknown date reported as %d", got)
+	}
+	if got := fileModTime(ctx, datedObject{}); got != 0 {
+		t.Errorf("zero date reported as %d", got)
+	}
+	saved := time.UnixMilli(time.Now().UnixMilli())
+	if got := fileModTime(ctx, datedObject{modTime: saved}); got != saved.UnixMilli() {
+		t.Errorf("got %d, want %d", got, saved.UnixMilli())
+	}
+}
+
+func TestListingAsksForManyFileDatesAtOnce(t *testing.T) {
+	ctx := context.Background()
+	const files, delay = 200, 20 * time.Millisecond
+	s3 := startFakeS3Server(t, "photos")
+	target, err := url.Parse(s3.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxy := httputil.NewSingleHostReverseProxy(target)
+	var heads atomic.Int64
+	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodHead {
+			heads.Add(1)
+			time.Sleep(delay)
+		}
+		proxy.ServeHTTP(w, r)
+	}))
+	defer slow.Close()
+
+	e, _, _ := newVaultEngine(t)
+	params := func(endpoint string) map[string]string {
+		return map[string]string{
+			"provider": "Other", "endpoint": endpoint, "access_key_id": "a", "secret_access_key": "b",
+		}
+	}
+	for name, endpoint := range map[string]string{"direct": s3.URL, "slow": slow.URL} {
+		if err := e.CreateOrUpdateRemote(name, "s3", params(endpoint), nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := range files {
+		if err := e.WriteFileBytes(ctx, "direct", fmt.Sprintf("photos/a/%03d.jpg", i), []byte("x")); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	start := time.Now()
+	list, err := e.List(ctx, "slow", "photos/a")
+	took := time.Since(start)
+	if err != nil || len(list) != files {
+		t.Fatalf("%d files, %v", len(list), err)
+	}
+	for i, f := range list {
+		if f.Name != fmt.Sprintf("%03d.jpg", i) || f.ModTime == 0 || f.Size != 1 {
+			t.Fatalf("file %d: %+v", i, f)
+		}
+	}
+	if heads.Load() < files {
+		t.Skip("the server got no request per file")
+	}
+	if took > files*delay/4 {
+		t.Fatalf("took %v for %d files", took, files)
+	}
+}
+
+func TestPathsStayInsideTheRemoteAndKeepTheirSpaces(t *testing.T) {
+	for path, want := range map[string]string{
+		"/a/b/": "a/b", ".": "", "a/../..": "", "../../etc/passwd": "etc/passwd", "a/..b/c": "a/..b/c",
+		`..\x`: "x", " a / b ": " a / b ", "a//b": "a//b",
+	} {
+		if got := cleanRelPath(path); got != want {
+			t.Errorf("cleanRelPath(%q) = %q, want %q", path, got, want)
+		}
+	}
+
+	ctx := context.Background()
+	e, _, _ := newVaultEngine(t)
+	if err := e.WriteFileText(ctx, "local", " Trip /note .txt", "hello"); err != nil {
+		t.Fatal(err)
+	}
+	folders, err := e.List(ctx, "local", "")
+	if err != nil || len(folders) != 1 || folders[0].Path != " Trip " {
+		t.Fatalf("%+v, %v", folders, err)
+	}
+	files, err := e.List(ctx, "local", folders[0].Path)
+	if err != nil || len(files) != 1 || files[0].Path != " Trip /note .txt" {
+		t.Fatalf("%+v, %v", files, err)
+	}
+	if text, err := e.ReadFileText(ctx, "local", files[0].Path, 0); err != nil || text != "hello" {
+		t.Fatalf("%q, %v", text, err)
+	}
+	if err := e.Delete(ctx, "local", " Trip /..", true); err == nil {
+		t.Fatal("deleted the whole remote")
+	}
+}
+
+// namedEntry is a file with a name that only a hostile server would send.
+type namedEntry struct {
+	fs.Object
+	name string
+}
+
+func (n namedEntry) Remote() string                    { return n.name }
+func (n namedEntry) Size() int64                       { return 1 }
+func (n namedEntry) ModTime(context.Context) time.Time { return time.Unix(1, 0) }
+
+func TestDescribeEntryNames(t *testing.T) {
+	for remote, want := range map[string]string{"a/..": "..", "..": "..", "a/b": "b", `a\..\b.txt`: "b.txt", "": ""} {
+		if got := describeEntry(context.Background(), namedEntry{name: remote}).Name; got != want {
+			t.Errorf("%q: name %q, want %q", remote, got, want)
+		}
+	}
+}
+
+func TestRenameNeverReplacesAnything(t *testing.T) {
+	ctx := context.Background()
+	e, _, _ := newVaultEngine(t)
+	for _, name := range []string{"a.txt", "b.txt", "one/x.txt", "two/y.txt"} {
+		if err := e.WriteFileText(ctx, "local", name, name); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, c := range []struct {
+		from, to string
+		isDir    bool
+	}{{"a.txt", "b.txt", false}, {"a.txt", "one", false}, {"one", "two", true}, {"one", "b.txt", true}} {
+		if err := e.Rename(ctx, "local", c.from, c.to, c.isDir); err == nil || !strings.Contains(err.Error(), "already exists") {
+			t.Errorf("%s -> %s: %v", c.from, c.to, err)
+		}
+	}
+	for _, name := range []string{"a.txt", "b.txt", "one/x.txt", "two/y.txt"} {
+		if text, err := e.ReadFileText(ctx, "local", name, 0); err != nil || text != name {
+			t.Errorf("%s: %q, %v", name, text, err)
+		}
+	}
+	for _, c := range [][2]string{{"a.txt", "A.txt"}, {"A.txt", "c.txt"}, {"c.txt", "new/d.txt"}} {
+		if err := e.Rename(ctx, "local", c[0], c[1], false); err != nil {
+			t.Errorf("%s -> %s: %v", c[0], c[1], err)
+		}
+	}
+	if err := e.Rename(ctx, "local", "one", "three", true); err != nil {
+		t.Error(err)
+	}
+	if text, err := e.ReadFileText(ctx, "local", "three/x.txt", 0); err != nil || text != "one/x.txt" {
+		t.Errorf("%q, %v", text, err)
 	}
 }

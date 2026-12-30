@@ -89,24 +89,7 @@ class RcloneStreamContentProvider : ContentProvider() {
         val app = ctx.applicationContext as? MobileRcloneApp ?: throw FileNotFoundException("App unavailable")
         app.ensureEngineInitializedBlocking()
 
-        val storageManager = ctx.getSystemService(StorageManager::class.java)
-            ?: throw FileNotFoundException("StorageManager unavailable")
-        val handle = runCatching { runBlocking { app.backend.openHandle(remote, relPath) } }
-            .getOrElse { err -> throw FileNotFoundException(err.message ?: "Failed to open $remote:$relPath") }
-
-        val thread = HandlerThread("RcloneProxy-${handle.handleId}").apply { start() }
-        val callback = RemoteProxyCallback(
-            backend = app.backend,
-            handleId = handle.handleId,
-            fileSize = handle.size,
-            onReleased = { thread.quitSafely() }
-        )
-        val pfd = storageManager.openProxyFileDescriptor(
-            ParcelFileDescriptor.MODE_READ_ONLY,
-            callback,
-            Handler(thread.looper)
-        )
-        return pfd to handle.size
+        return openRemoteFile(ctx, app.backend, remote, relPath)
     }
 
     override fun insert(uri: Uri, values: ContentValues?): Uri? = null
@@ -117,6 +100,35 @@ class RcloneStreamContentProvider : ContentProvider() {
         val remote = uri.pathSegments.firstOrNull()?.takeIf { it.isNotBlank() } ?: return null
         val relPath = uri.getQueryParameter("path").orEmpty()
         return remote to relPath
+    }
+}
+
+/**
+ * Opens a remote file for another app, and returns its size too. Every open file gets a thread of its
+ * own, so that a slow one does not hold up the others.
+ */
+internal fun openRemoteFile(
+    context: Context,
+    backend: RcloneBackend,
+    remote: String,
+    relPath: String
+): Pair<ParcelFileDescriptor, Long> {
+    val storageManager = context.getSystemService(StorageManager::class.java)
+        ?: throw FileNotFoundException("StorageManager unavailable")
+    val handle = runCatching { runBlocking { backend.openHandle(remote, relPath) } }
+        .getOrElse { err -> throw FileNotFoundException(err.message ?: "Failed to open $remote:$relPath") }
+    val thread = HandlerThread("RcloneProxy-${handle.handleId}").apply { start() }
+    val callback = RemoteProxyCallback(backend, handle.handleId, handle.size) { thread.quitSafely() }
+    try {
+        val file = storageManager.openProxyFileDescriptor(
+            ParcelFileDescriptor.MODE_READ_ONLY,
+            callback,
+            Handler(thread.looper)
+        )
+        return file to handle.size
+    } catch (err: Exception) {
+        callback.onRelease()
+        throw err
     }
 }
 

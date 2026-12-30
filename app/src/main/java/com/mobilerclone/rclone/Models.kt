@@ -105,6 +105,19 @@ data class FileEntry(
     @SerialName("is_dir") val isDir: Boolean = false
 )
 
+/** How many files are uploaded and downloaded at the same time, over all transfers. */
+data class TransferLimits(val uploads: Int = DEFAULT, val downloads: Int = DEFAULT) {
+    fun normalized() = TransferLimits(uploads.coerceIn(1, MAX), downloads.coerceIn(1, MAX))
+
+    companion object {
+        const val DEFAULT = 4
+
+        /** The end of the slider. Larger numbers can be typed. */
+        const val SLIDER_MAX = 64
+        const val MAX = 1000
+    }
+}
+
 /** Answer to an upload that skips files which are the same on the remote. */
 @Serializable
 data class UploadResult(val uploaded: Boolean = true)

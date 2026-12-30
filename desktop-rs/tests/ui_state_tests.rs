@@ -156,7 +156,7 @@ fn desktop_settings_clamping_and_always_use_app_persistence() {
 
     // Seed permission check on Unix
     paths.save_seed("{\"seed\":\"secret\"}").expect("save seed");
-    assert_eq!(paths.load_seed_or_empty(), "{\"seed\":\"secret\"}");
+    assert_eq!(paths.load_seed().unwrap(), "{\"seed\":\"secret\"}");
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -167,6 +167,15 @@ fn desktop_settings_clamping_and_always_use_app_persistence() {
             & 0o777;
         assert_eq!(mode, 0o600, "PQ seed file must be owner-read/write only (0600)");
     }
+
+    // A vault whose key is lost must not be replaced by a new one.
+    std::fs::write(paths.vault_path(), "vault").unwrap();
+    std::fs::write(paths.seed_path(), "").unwrap();
+    assert!(paths.load_seed().is_err());
+    std::fs::remove_file(paths.seed_path()).unwrap();
+    assert!(paths.load_seed().is_err());
+    std::fs::remove_file(paths.vault_path()).unwrap();
+    assert_eq!(paths.load_seed().unwrap(), "");
 }
 
 #[test]
@@ -249,7 +258,7 @@ fn grid_view_orders_pictures_at_top_and_media_cache_diff_images_first() {
 
     // List View keeps folders first, then files sorted alphabetically.
     app.view_mode = ExplorerViewMode::List;
-    let list_names: Vec<String> = app.visible_entries().into_iter().map(|e| e.name).collect();
+    let list_names: Vec<String> = app.visible_entries().iter().map(|e| e.name.clone()).collect();
     assert_eq!(
         list_names,
         vec!["AlbumFolder", "a_photo.jpg", "clip.mp4", "notes.md", "z_photo.png"]
@@ -257,7 +266,7 @@ fn grid_view_orders_pictures_at_top_and_media_cache_diff_images_first() {
 
     // Grid View renders pictures first at the top, followed by videos, folders, then other files.
     app.enter_grid_view(GridViewConfig::default(), false);
-    let grid_names: Vec<String> = app.visible_entries().into_iter().map(|e| e.name).collect();
+    let grid_names: Vec<String> = app.visible_entries().iter().map(|e| e.name.clone()).collect();
     assert_eq!(
         grid_names,
         vec!["a_photo.jpg", "z_photo.png", "clip.mp4", "AlbumFolder", "notes.md"]
@@ -655,7 +664,7 @@ fn update_uploads_only_new_and_changed_files() {
         Arc::clone(&backend),
         paths,
         rt.handle().clone(),
-        Arc::new(ThumbnailCache::new(Arc::clone(&backend), &cache_dir, None, 2, 16, 1024)),
+        Arc::new(ThumbnailCache::new(Arc::clone(&backend), &cache_dir, None, 2, 1 << 24, 1024)),
         Arc::new(FolderMediaCacheManager::new(
             Arc::clone(&backend),
             Arc::new(RustMediaCompressor),

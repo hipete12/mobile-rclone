@@ -93,7 +93,10 @@ class Scenario(
 class Robot(private val rule: ComposeTestRule, val device: Device) {
     lateinit var controller: MainController
         private set
-    private lateinit var activity: ComponentActivity
+    lateinit var backend: DemoBackend
+        private set
+    lateinit var activity: ComponentActivity
+        private set
 
     /** The player on the screen, or the last one. */
     var playback: FakePlayback? = null
@@ -208,7 +211,7 @@ class Robot(private val rule: ComposeTestRule, val device: Device) {
                 handler.post { posted = false; Snapshot.sendApplyNotifications() }
             }
         }
-        val backend = DemoBackend().apply(scenario.backend)
+        backend = DemoBackend().apply(scenario.backend)
         controller = MainController(backend, initialThemeMode = theme)
         if (!scenario.initializing) controller.start()
         val thumbs = ImageThumbnailCache(backend, File(app.cacheDir, "ui-${System.nanoTime()}"))

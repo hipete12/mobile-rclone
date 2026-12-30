@@ -20,13 +20,11 @@ import androidx.compose.material.icons.outlined.ArrowDropDown
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.ContentCut
-import androidx.compose.material.icons.outlined.DarkMode
 import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.FileDownload
 import androidx.compose.material.icons.outlined.Folder
 import androidx.compose.material.icons.outlined.Fullscreen
 import androidx.compose.material.icons.outlined.GridView
-import androidx.compose.material.icons.outlined.LightMode
 import androidx.compose.material.icons.outlined.PhotoLibrary
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Search
@@ -65,7 +63,6 @@ import com.mobilerclone.ui.MainController
 import com.mobilerclone.ui.MainUiState
 import com.mobilerclone.ui.SortOrder
 import com.mobilerclone.ui.components.AppIconButton
-import com.mobilerclone.ui.components.AppIcons
 import com.mobilerclone.ui.components.AppMenu
 import com.mobilerclone.ui.components.AppMenuItem
 import com.mobilerclone.ui.components.AppTextField
@@ -74,7 +71,6 @@ import com.mobilerclone.ui.components.BackButton
 import com.mobilerclone.ui.components.BarAction
 import com.mobilerclone.ui.components.CloseButton
 import com.mobilerclone.ui.components.remoteIcon
-import com.mobilerclone.ui.theme.AppThemeMode
 import com.mobilerclone.ui.theme.Dimens
 
 /**
@@ -243,24 +239,6 @@ private fun ColumnScope.FolderMenu(
             state.cachesCurrentFolder -> "On"
             else -> "Not for this folder"
         }
-    )
-    AppMenuItem(
-        "Theme",
-        { close(); controller.cycleThemeMode() },
-        icon = if (state.themeMode == AppThemeMode.LIGHT) Icons.Outlined.LightMode else Icons.Outlined.DarkMode,
-        supporting = state.themeMode.displayName
-    )
-    AppMenuItem(
-        "Built-in image viewer",
-        { close(); controller.setUseBuiltinImageViewer(!state.useBuiltinImageViewer) },
-        icon = AppIcons.Image,
-        selected = state.useBuiltinImageViewer
-    )
-    AppMenuItem(
-        "Built-in video player",
-        { close(); controller.setUseBuiltinVideoPlayer(!state.useBuiltinVideoPlayer) },
-        icon = AppIcons.Video,
-        selected = state.useBuiltinVideoPlayer
     )
     HorizontalDivider(Modifier.padding(vertical = 4.dp))
     Text(

@@ -1,8 +1,11 @@
 package com.mobilerclone.upload
 
 import com.mobilerclone.rclone.FileEntry
+import com.mobilerclone.rclone.JobLimiter
 import com.mobilerclone.rclone.RcloneBackend
 import com.mobilerclone.rclone.RcloneConfigHelper
+import com.mobilerclone.rclone.TransferJob
+import com.mobilerclone.rclone.TransferLimits
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
@@ -10,6 +13,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -26,6 +30,8 @@ import kotlinx.serialization.json.Json
 import java.io.File
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ConcurrentSkipListMap
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.coroutines.coroutineContext
 import kotlin.math.abs
 
@@ -85,7 +91,11 @@ class UploadQueueManager(
     private val batchMap = LinkedHashMap<String, UploadBatch>()
     private val pauseRequested = ConcurrentHashMap<String, Boolean>()
     private val cancelRequested = ConcurrentHashMap<String, Boolean>()
-    private val activeTransferIds = ConcurrentHashMap<String, String>()
+
+    /** The batch that is being transferred. */
+    private val runs = ConcurrentHashMap<String, BatchRun>()
+    private val uploadSlots = JobLimiter(TransferLimits.DEFAULT)
+    private val downloadSlots = JobLimiter(TransferLimits.DEFAULT)
     private val wakeupChannel = Channel<Unit>(Channel.CONFLATED)
 
     private val _batches = MutableStateFlow<List<UploadBatch>>(emptyList())
@@ -102,6 +112,12 @@ class UploadQueueManager(
 
     init {
         loadPersistedBatchesFromDisk()
+    }
+
+    /** Applies right away. With a smaller number, files in transfer are still finished. */
+    fun setTransferLimits(limits: TransferLimits) {
+        uploadSlots.setLimit(limits.uploads)
+        downloadSlots.setLimit(limits.downloads)
     }
 
     fun hasActiveBatches(): Boolean = _batches.value.any { it.isActive }
@@ -300,9 +316,7 @@ class UploadQueueManager(
     fun pauseBatch(batchId: String) {
         scope.launch {
             pauseRequested[batchId] = true
-            activeTransferIds[batchId]?.let { txId ->
-                runCatching { backend.cancelTransfer(txId) }
-            }
+            runs[batchId]?.let { stop(it) }
             stateMutex.withLock {
                 val cur = batchMap[batchId] ?: return@withLock
                 if (cur.isActive) {
@@ -387,9 +401,7 @@ class UploadQueueManager(
         scope.launch {
             cancelRequested[batchId] = true
             pauseRequested.remove(batchId)
-            activeTransferIds[batchId]?.let { txId ->
-                runCatching { backend.cancelTransfer(txId) }
-            }
+            runs[batchId]?.let { stop(it) }
             stateMutex.withLock {
                 val cur = batchMap[batchId] ?: return@withLock
                 val updated = cur.copy(
@@ -411,9 +423,7 @@ class UploadQueueManager(
     fun removeBatch(batchId: String) {
         scope.launch {
             cancelRequested[batchId] = true
-            activeTransferIds[batchId]?.let { txId ->
-                runCatching { backend.cancelTransfer(txId) }
-            }
+            runs[batchId]?.let { stop(it) }
             stateMutex.withLock {
                 batchMap.remove(batchId)
                 File(batchesDir, "$batchId.json").delete()
@@ -707,13 +717,18 @@ class UploadQueueManager(
                 val dirs = linkedSetOf<String>()
                 val items = mutableListOf<UploadBatchItem>()
 
+                /** Names that differ only in what the phone can't store must not end up in the same file. */
+                fun localName(entry: FileEntry, taken: MutableSet<String>): String =
+                    RcloneConfigHelper.freeName(RcloneConfigHelper.localFileName(entry.name), taken).also(taken::add)
+
                 suspend fun walkRemoteDir(remoteDirPath: String, relPrefix: String) {
                     dirs += relPrefix
                     val children = backend.list(batch.srcRemote, remoteDirPath)
                         .filterNot { RcloneConfigHelper.isHiddenMediaCacheFolder(it) }
                         .sortedBy { it.name.lowercase() }
+                    val names = HashSet<String>()
                     for (child in children) {
-                        val childRel = RcloneConfigHelper.joinPath(relPrefix, child.name)
+                        val childRel = RcloneConfigHelper.joinPath(relPrefix, localName(child, names))
                         if (child.isDir) {
                             walkRemoteDir(child.path, childRel)
                         } else {
@@ -728,14 +743,15 @@ class UploadQueueManager(
                     }
                 }
 
+                val names = HashSet<String>()
                 for (entry in batch.sourceRemoteEntries) {
                     if (entry.isDir) {
-                        walkRemoteDir(entry.path, entry.name)
+                        walkRemoteDir(entry.path, localName(entry, names))
                     } else {
                         items += UploadBatchItem(
                             index = items.size,
                             displayName = entry.name,
-                            relativePath = entry.name,
+                            relativePath = localName(entry, names),
                             remotePath = entry.path,
                             sizeBytes = entry.size.coerceAtLeast(0L)
                         )
@@ -848,7 +864,7 @@ class UploadQueueManager(
                 updateBatch(batch.id) { cur ->
                     recomputeMetrics(
                         cur.copy(
-                            items = mutableItems.toList(),
+                            items = keepCompleted(cur, mutableItems),
                             statusDetail = "Preparing files ($stagedSoFar/${mutableItems.size} ready)…"
                         )
                     )
@@ -858,12 +874,18 @@ class UploadQueueManager(
 
         return if (changed) {
             updateBatch(batch.id) { cur ->
-                recomputeMetrics(cur.copy(items = mutableItems.toList()))
+                recomputeMetrics(cur.copy(items = keepCompleted(cur, mutableItems)))
             } ?: batch.copy(items = mutableItems.toList())
         } else {
             batch
         }
     }
+
+    /** After a quick pause and resume, the last files may have been completed in the meantime. */
+    private fun keepCompleted(batch: UploadBatch, items: List<UploadBatchItem>): List<UploadBatchItem> =
+        items.mapIndexed { i, item ->
+            batch.items.getOrNull(i)?.takeIf { it.status == UploadItemStatus.COMPLETED } ?: item
+        }
 
     private suspend fun runWorkerLoop() {
         while (coroutineContext.isActive) {
@@ -935,226 +957,29 @@ class UploadQueueManager(
             return
         }
 
-        var consecutiveFailures = 0
-        val batchStagingDir = File(stagingRootDir, batchId).apply { mkdirs() }
-
-        val pendingIndices = batch.items.indices.filter { batch.items[it].status != UploadItemStatus.COMPLETED }
-        for (idx in pendingIndices) {
-            if (pauseRequested[batchId] == true || cancelRequested[batchId] == true) {
-                finalizePausedOrCancelled(batchId)
-                return
-            }
-
-            val currentBatch = stateMutex.withLock { batchMap[batchId] } ?: return
-            var item = currentBatch.items.getOrNull(idx) ?: continue
-            if (item.status == UploadItemStatus.COMPLETED) continue
-
-            val uploadFile: File
-            val isTemporaryStaging: Boolean
-            if (currentBatch.isDownload) {
-                if (currentBatch.destTreeUri.isNotBlank()) {
-                    uploadFile = stagedFileForItem(batchStagingDir, item)
-                    isTemporaryStaging = true
-                } else {
-                    val destRoot = File(currentBatch.destLocalDirPath.ifBlank { stagingRootDir.absolutePath })
-                    uploadFile = File(destRoot, item.relativePath)
-                    uploadFile.parentFile?.mkdirs()
-                    isTemporaryStaging = false
-                }
-            } else {
-                // Resolve local file (or stage just-in-time if storage limit deferred pre-staging).
-                val resolvedFileResult = runCatching {
-                    resolveUploadSourceFile(currentBatch, item, batchStagingDir)
-                }
-                if (resolvedFileResult.isFailure) {
-                    val err = resolvedFileResult.exceptionOrNull()!!
-                    if (err is CancellationException) throw err
-                    val shortErr = summarizeError(err)
-                    item = item.copy(status = UploadItemStatus.FAILED, error = shortErr)
-                    updateItem(batchId, idx, item)
-                    consecutiveFailures++
-                    if (consecutiveFailures >= 2 || isConnectionOrAuthError(shortErr)) {
-                        pauseAsInterrupted(batchId, shortErr)
-                        return
-                    }
-                    continue
-                }
-                val pair = resolvedFileResult.getOrThrow()
-                uploadFile = pair.first
-                isTemporaryStaging = pair.second
-            }
-
-            var transferredOk = false
-            var lastItemError: String? = null
-
-            for (attempt in 1..(retryDelaysMs.size + 1)) {
-                if (pauseRequested[batchId] == true || cancelRequested[batchId] == true) {
-                    finalizePausedOrCancelled(batchId)
-                    return
-                }
-
-                val transferId = "${batchId}_i${item.index}_a$attempt"
-                activeTransferIds[batchId] = transferId
-
-                item = item.copy(status = UploadItemStatus.UPLOADING, attempts = item.attempts + 1, error = "")
-                updateBatch(batchId) { cur ->
-                    val list = cur.items.toMutableList()
-                    if (idx < list.size) list[idx] = item
-                    recomputeMetrics(
-                        cur.copy(
-                            items = list,
-                            activeFileName = item.relativePath,
-                            activeFileIndex = idx,
-                            activeFileTransferredBytes = 0L,
-                            activeFileTotalBytes = item.sizeBytes,
-                            statusDetail = "${cur.verbPresent} ${cur.completedFiles}/${cur.totalFiles}: ${item.displayName}"
-                        )
-                    )
-                }
-
-                val poller = scope.launch {
-                    while (isActive) {
-                        delay(350)
-                        val job = runCatching { backend.getTransfer(transferId) }.getOrNull() ?: continue
-                        updateBatch(batchId) { cur ->
-                            if (cur.status != UploadBatchStatus.UPLOADING || cur.activeFileIndex != idx) {
-                                cur
-                            } else {
-                                cur.copy(
-                                    activeFileTransferredBytes = job.transferredBytes,
-                                    activeFileTotalBytes = if (job.totalBytes > 0L) job.totalBytes else cur.activeFileTotalBytes,
-                                    speedBytesPerSec = job.speedBytesPerSec
-                                )
-                            }
-                        }
-                    }
-                }
-
-                val transferResult = try {
-                    runCatching {
-                        if (currentBatch.isDownload) {
-                            val bytesDownloaded = backend.downloadLocalTrackedWithId(
-                                remote = currentBatch.srcRemote,
-                                path = item.remotePath,
-                                destLocalPath = uploadFile.absolutePath,
-                                transferId = transferId,
-                                hiddenFromList = true
-                            )
-                            if (currentBatch.destTreeUri.isNotBlank()) {
-                                sourceBridge.copyFileToSafTree(uploadFile, currentBatch.destTreeUri, item.relativePath)
-                            }
-                            bytesDownloaded
-                        } else if (currentBatch.onlyChanged) {
-                            val uploaded = backend.uploadLocalIfDifferentWithId(
-                                localPath = uploadFile.absolutePath,
-                                remote = currentBatch.dstRemote,
-                                path = item.remotePath,
-                                transferId = transferId,
-                                hiddenFromList = true
-                            )
-                            item = item.copy(unchanged = !uploaded)
-                            item.sizeBytes
-                        } else {
-                            backend.uploadLocalTrackedWithId(
-                                localPath = uploadFile.absolutePath,
-                                remote = currentBatch.dstRemote,
-                                path = item.remotePath,
-                                transferId = transferId,
-                                hiddenFromList = true
-                            )
-                            item.sizeBytes
-                        }
-                    }
-                } finally {
-                    poller.cancel()
-                    activeTransferIds.remove(batchId)
-                }
-
-                if (pauseRequested[batchId] == true || cancelRequested[batchId] == true) {
-                    val resetStatus = if (item.stagedPath.isNotBlank() && File(item.stagedPath).exists()) {
-                        UploadItemStatus.STAGED
-                    } else {
-                        UploadItemStatus.PENDING
-                    }
-                    updateItem(batchId, idx, item.copy(status = resetStatus))
-                    finalizePausedOrCancelled(batchId)
-                    return
-                }
-
-                if (transferResult.isSuccess) {
-                    if (isTemporaryStaging) {
-                        runCatching { uploadFile.delete() }
-                    }
-                    val actualSize = transferResult.getOrNull()?.takeIf { it > 0L } ?: item.sizeBytes
-                    item = item.copy(
-                        sizeBytes = if (item.sizeBytes > 0L) item.sizeBytes else actualSize,
-                        status = UploadItemStatus.COMPLETED,
-                        stagedPath = "",
-                        error = ""
-                    )
-                    updateItem(batchId, idx, item, clearActive = true)
-                    transferredOk = true
-                    consecutiveFailures = 0
-                    break
-                } else {
-                    if (isTemporaryStaging) {
-                        runCatching { uploadFile.delete() }
-                    }
-                    val err = transferResult.exceptionOrNull()
-                    if (err is CancellationException) throw err
-                    lastItemError = summarizeError(err)
-                    if (attempt <= retryDelaysMs.size) {
-                        val backoff = retryDelaysMs[attempt - 1]
-                        updateBatch(batchId) { cur ->
-                            cur.copy(
-                                activeFileTransferredBytes = 0L,
-                                speedBytesPerSec = 0.0,
-                                statusDetail = "Connection hiccup on ${item.displayName}, retrying…"
-                            )
-                        }
-                        var slept = 0L
-                        while (slept < backoff) {
-                            if (pauseRequested[batchId] == true || cancelRequested[batchId] == true) {
-                                val resetStatus = if (item.stagedPath.isNotBlank() && File(item.stagedPath).exists()) {
-                                    UploadItemStatus.STAGED
-                                } else {
-                                    UploadItemStatus.PENDING
-                                }
-                                updateItem(batchId, idx, item.copy(status = resetStatus))
-                                finalizePausedOrCancelled(batchId)
-                                return
-                            }
-                            val chunk = minOf(250L, backoff - slept)
-                            delay(chunk)
-                            slept += chunk
-                        }
-                    }
-                }
-            }
-
-            if (!transferredOk) {
-                val shortErr = lastItemError ?: "${if (currentBatch.isDownload) "Download" else "Upload"} failed"
-                val hasStaged = item.stagedPath.isNotBlank() && File(item.stagedPath).exists()
-                item = item.copy(
-                    status = UploadItemStatus.FAILED,
-                    stagedPath = if (hasStaged) item.stagedPath else "",
-                    error = shortErr
-                )
-                updateItem(batchId, idx, item, clearActive = true)
-                consecutiveFailures++
-                if (consecutiveFailures >= 2 || isConnectionOrAuthError(shortErr)) {
-                    pauseAsInterrupted(batchId, shortErr)
-                    return
-                }
-            }
+        val run = BatchRun(batchId, File(stagingRootDir, batchId).apply { mkdirs() })
+        runs[batchId] = run
+        try {
+            // Requests from before the run was there.
+            if (pauseRequested[batchId] == true || cancelRequested[batchId] == true) run.stopped = true
+            transferFiles(run, batch)
+        } finally {
+            runs.remove(batchId)
+        }
+        val interruption = run.interruption
+        if (interruption != null) {
+            pauseAsInterrupted(batchId, interruption)
+            return
+        }
+        if (run.stopped) {
+            finalizePausedOrCancelled(batchId)
+            return
         }
 
         // Batch finished!
         val finalBatch = stateMutex.withLock {
             val cur = batchMap[batchId] ?: return
-            if (cur.status == UploadBatchStatus.CANCELLED || cur.status == UploadBatchStatus.PAUSED) {
-                return
-            }
+            if (cur.status != UploadBatchStatus.UPLOADING) return
             val recomputed = recomputeMetrics(
                 cur.copy(
                     activeFileName = "",
@@ -1210,6 +1035,295 @@ class UploadQueueManager(
         }
     }
 
+    /** A file while it is being transferred. */
+    private class ActiveFile(val name: String, val path: String, val sizeBytes: Long) {
+        /** Empty while it is prepared or waits for the next attempt. */
+        @Volatile
+        var transferId = ""
+
+        @Volatile
+        var progress: TransferJob? = null
+
+        @Volatile
+        var note = ""
+    }
+
+    /** The files of a batch that are being transferred now. */
+    private class BatchRun(val batchId: String, val stagingDir: File) {
+        val active = ConcurrentSkipListMap<Int, ActiveFile>()
+
+        /** No new file or attempt is started any more. Set for good, a resumed batch gets a new run. */
+        @Volatile
+        var stopped = false
+
+        /** The error that stopped it. */
+        @Volatile
+        var interruption: String? = null
+        val failuresInARow = AtomicInteger()
+
+        /** Two files can have the same target. The later one waits. */
+        val targets = ConcurrentHashMap<String, Mutex>()
+
+        /** Room for files that are copied through this app, by index. */
+        val reserved = HashMap<Int, Long>()
+
+        /** Guarded by `stateMutex`. */
+        var unsaved = false
+        var nextSaveNanos = System.nanoTime()
+    }
+
+    private suspend fun stop(run: BatchRun) {
+        run.stopped = true
+        for (file in run.active.values) {
+            val id = file.transferId
+            if (id.isNotEmpty()) runCatching { backend.cancelTransfer(id) }
+        }
+    }
+
+    private suspend fun transferFiles(run: BatchRun, batch: UploadBatch) = coroutineScope {
+        val progress = launch {
+            while (true) {
+                delay(350)
+                // Also catches transfers that started while the others were cancelled.
+                if (run.stopped) stop(run)
+                for (file in run.active.values) {
+                    val id = file.transferId
+                    if (id.isEmpty()) continue
+                    val job = runCatching { backend.getTransfer(id) }.getOrNull()
+                    if (job != null && file.transferId == id) file.progress = job
+                }
+                updateRun(run)
+            }
+        }
+        val slots = if (batch.isDownload) downloadSlots else uploadSlots
+        coroutineScope {
+            for (item in batch.items.filter { it.status != UploadItemStatus.COMPLETED }) {
+                slots.acquire()
+                if (run.stopped) {
+                    slots.release()
+                    break
+                }
+                launch {
+                    try {
+                        transferItem(run, batch, item)
+                    } finally {
+                        slots.release()
+                    }
+                }
+            }
+        }
+        progress.cancel()
+    }
+
+    private suspend fun transferItem(run: BatchRun, batch: UploadBatch, item: UploadBatchItem) {
+        val file = ActiveFile(item.displayName, item.relativePath, item.sizeBytes)
+        val target = if (batch.isDownload) item.relativePath else item.remotePath
+        val done = run.targets.computeIfAbsent(target) { Mutex() }
+            .withLock { transferWithRetries(run, batch, item, file) }
+        updateRun(run, done, finished = true)
+        if (done.status == UploadItemStatus.COMPLETED) {
+            run.failuresInARow.set(0)
+        } else if (done.status == UploadItemStatus.FAILED) {
+            val several = run.failuresInARow.incrementAndGet() >= 2
+            if (!run.stopped && (several || isConnectionOrAuthError(done.error))) {
+                run.interruption = done.error
+                stop(run)
+            }
+        }
+    }
+
+    /** Returns the item as it is afterwards: completed, failed, or ready for another run. */
+    private suspend fun transferWithRetries(
+        run: BatchRun,
+        batch: UploadBatch,
+        original: UploadBatchItem,
+        file: ActiveFile
+    ): UploadBatchItem {
+        var item = original
+        var temporary: File? = null
+        var completed = false
+        try {
+            val viaApp = if (batch.isDownload) {
+                batch.destTreeUri.isNotBlank()
+            } else {
+                item.contentUri.isNotBlank() && !(item.stagedPath.isNotBlank() && File(item.stagedPath).exists())
+            }
+            if (viaApp) reserveSpace(run, item)
+            if (run.stopped) return waitingAgain(item)
+            val local = try {
+                if (!batch.isDownload) {
+                    // Resolve local file (or stage just-in-time if storage limit deferred pre-staging).
+                    val (source, isTemporary) = resolveUploadSourceFile(batch, item, run.stagingDir)
+                    if (isTemporary) temporary = source
+                    source
+                } else if (viaApp) {
+                    stagedFileForItem(run.stagingDir, item).also { temporary = it }
+                } else {
+                    val root = File(batch.destLocalDirPath.ifBlank { stagingRootDir.absolutePath })
+                    File(root, item.relativePath).also { it.parentFile?.mkdirs() }
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                return item.copy(status = UploadItemStatus.FAILED, error = summarizeError(t))
+            }
+
+            var error = ""
+            for (attempt in 0..retryDelaysMs.size) {
+                if (run.stopped) return waitingAgain(item)
+                item = item.copy(status = UploadItemStatus.UPLOADING, attempts = item.attempts + 1, error = "")
+                val transferId = "${run.batchId}_i${item.index}_a${item.attempts}"
+                file.note = ""
+                file.transferId = transferId
+                run.active[item.index] = file
+                updateRun(run, item)
+                val result = runCatching { transferOnce(batch, item, local, transferId) }
+                file.transferId = ""
+                result.onSuccess { (bytes, uploaded) ->
+                    completed = true
+                    return item.copy(
+                        sizeBytes = if (item.sizeBytes > 0L) item.sizeBytes else bytes.coerceAtLeast(0L),
+                        status = UploadItemStatus.COMPLETED,
+                        unchanged = !uploaded,
+                        stagedPath = "",
+                        error = ""
+                    )
+                }
+                val failure = result.exceptionOrNull()
+                if (failure is CancellationException) throw failure
+                if (run.stopped) return waitingAgain(item)
+                error = summarizeError(failure)
+                file.progress = null
+                file.note = "Connection hiccup on ${item.displayName}, retrying…"
+                var left = retryDelaysMs.getOrElse(attempt) { 0L }
+                while (left > 0L && !run.stopped) {
+                    delay(minOf(250L, left))
+                    left -= 250L
+                }
+            }
+            return item.copy(status = UploadItemStatus.FAILED, error = error)
+        } finally {
+            // A copy made in advance is still needed for the next attempt.
+            temporary?.takeIf { completed || it.absolutePath != original.stagedPath }?.delete()
+            synchronized(run.reserved) { run.reserved.remove(item.index) }
+        }
+    }
+
+    private fun waitingAgain(item: UploadBatchItem): UploadBatchItem {
+        val hasStaged = item.stagedPath.isNotBlank() && File(item.stagedPath).exists()
+        return item.copy(status = if (hasStaged) UploadItemStatus.STAGED else UploadItemStatus.PENDING)
+    }
+
+    /** Returns the size, and whether anything had to be sent. */
+    private suspend fun transferOnce(
+        batch: UploadBatch,
+        item: UploadBatchItem,
+        local: File,
+        transferId: String
+    ): Pair<Long, Boolean> {
+        if (batch.isDownload) {
+            val bytes = backend.downloadLocalTrackedWithId(
+                remote = batch.srcRemote,
+                path = item.remotePath,
+                destLocalPath = local.absolutePath,
+                transferId = transferId,
+                hiddenFromList = true
+            )
+            if (batch.destTreeUri.isNotBlank()) {
+                sourceBridge.copyFileToSafTree(local, batch.destTreeUri, item.relativePath)
+            }
+            return bytes to true
+        }
+        if (batch.onlyChanged) {
+            val uploaded = backend.uploadLocalIfDifferentWithId(
+                localPath = local.absolutePath,
+                remote = batch.dstRemote,
+                path = item.remotePath,
+                transferId = transferId,
+                hiddenFromList = true
+            )
+            return item.sizeBytes to uploaded
+        }
+        backend.uploadLocalTrackedWithId(
+            localPath = local.absolutePath,
+            remote = batch.dstRemote,
+            path = item.remotePath,
+            transferId = transferId,
+            hiddenFromList = true
+        )
+        return item.sizeBytes to true
+    }
+
+    /**
+     * Files that go through the storage of this app wait here while there is too little of it for
+     * all of them. One is always let through.
+     */
+    private suspend fun reserveSpace(run: BatchRun, item: UploadBatchItem) {
+        while (!run.stopped) {
+            synchronized(run.reserved) {
+                val free = stagingRootDir.usableSpace
+                val left = free - run.reserved.values.sum() - item.sizeBytes
+                if (run.reserved.isEmpty() || free <= 0L || left >= minStagingHeadroomBytes) {
+                    run.reserved[item.index] = item.sizeBytes
+                    return
+                }
+            }
+            delay(200)
+        }
+    }
+
+    /**
+     * Shows the progress of all files in transfer, after changing [item]. A [finished] one is also
+     * saved on disk. That takes long for a batch of many files, so then it is done less often.
+     */
+    private suspend fun updateRun(run: BatchRun, item: UploadBatchItem? = null, finished: Boolean = false) {
+        stateMutex.withLock {
+            if (item != null && finished) run.active.remove(item.index)
+            val cur = batchMap[run.batchId] ?: return
+            val changed = if (item == null) {
+                cur
+            } else {
+                recomputeMetrics(cur.copy(items = cur.items.map { if (it.index == item.index) item else it }))
+            }
+            val next = showActive(changed, run).copy(updatedAtMillis = System.currentTimeMillis())
+            run.unsaved = run.unsaved || finished
+            val start = System.nanoTime()
+            if (run.unsaved && start >= run.nextSaveNanos) {
+                saveBatchLocked(next)
+                run.unsaved = false
+                run.nextSaveNanos = System.nanoTime().let { it + (it - start) * 10 }
+            } else {
+                batchMap[next.id] = next
+            }
+            publishBatchesLocked()
+        }
+    }
+
+    private fun showActive(batch: UploadBatch, run: BatchRun): UploadBatch {
+        // Paused by the user, while the last files end.
+        if (batch.status != UploadBatchStatus.UPLOADING) return batch
+        val files = run.active.toList()
+        val (index, first) = files.firstOrNull() ?: return withoutActive(batch)
+        val more = if (files.size > 1) " and ${files.size - 1} more" else ""
+        val note = files.firstNotNullOfOrNull { (_, file) -> file.note.ifEmpty { null } }
+        return batch.copy(
+            activeFileName = first.path + more,
+            activeFileIndex = index,
+            activeFileTransferredBytes = files.sumOf { (_, file) -> file.progress?.transferredBytes ?: 0L },
+            activeFileTotalBytes = files.sumOf { (_, file) -> file.progress?.totalBytes?.takeIf { it > 0L } ?: file.sizeBytes },
+            speedBytesPerSec = files.sumOf { (_, file) -> file.progress?.speedBytesPerSec ?: 0.0 },
+            statusDetail = note ?: "${batch.verbPresent} ${batch.completedFiles}/${batch.totalFiles}: ${first.name}$more"
+        )
+    }
+
+    private fun withoutActive(batch: UploadBatch) = batch.copy(
+        activeFileName = "",
+        activeFileIndex = -1,
+        activeFileTransferredBytes = 0L,
+        activeFileTotalBytes = 0L,
+        speedBytesPerSec = 0.0
+    )
+
     private suspend fun resolveUploadSourceFile(
         batch: UploadBatch,
         item: UploadBatchItem,
@@ -1245,8 +1359,18 @@ class UploadQueueManager(
 
     private suspend fun finalizePausedOrCancelled(batchId: String) {
         stateMutex.withLock {
-            val cur = batchMap[batchId] ?: return@withLock
+            val cur = batchMap[batchId]
+            if (cur == null) {
+                // Removed from the list.
+                cleanupBatchStagingDir(batchId)
+                return@withLock
+            }
             val isCancelled = cancelRequested[batchId] == true || cur.status == UploadBatchStatus.CANCELLED
+            if (!isCancelled && cur.status != UploadBatchStatus.UPLOADING) {
+                // The pause is shown already, or it even goes on again. The last files may be new.
+                saveBatchLocked(cur)
+                return@withLock
+            }
             val next = recomputeMetrics(
                 cur.copy(
                     status = if (isCancelled) UploadBatchStatus.CANCELLED else UploadBatchStatus.PAUSED,
@@ -1270,6 +1394,8 @@ class UploadQueueManager(
 
     private suspend fun pauseAsInterrupted(batchId: String, shortErr: String) {
         val paused = updateBatch(batchId) { cur ->
+            // Paused or cancelled by the user meanwhile.
+            if (cur.status != UploadBatchStatus.UPLOADING) return@updateBatch cur
             recomputeMetrics(
                 cur.copy(
                     status = UploadBatchStatus.INTERRUPTED,
@@ -1283,40 +1409,13 @@ class UploadQueueManager(
                 )
             )
         }
-        if (paused != null) {
+        if (paused?.status == UploadBatchStatus.INTERRUPTED) {
             _events.tryEmit(
                 UploadQueueEvent.BatchNotice(
                     "Upload paused at ${paused.completedFiles}/${paused.totalFiles}: $shortErr",
                     isError = true
                 )
             )
-        }
-    }
-
-    private suspend fun updateItem(
-        batchId: String,
-        idx: Int,
-        item: UploadBatchItem,
-        clearActive: Boolean = false
-    ) {
-        updateBatch(batchId) { cur ->
-            val list = cur.items.toMutableList()
-            if (idx < list.size) {
-                list[idx] = item
-            }
-            val updated = if (clearActive) {
-                cur.copy(
-                    items = list,
-                    activeFileName = "",
-                    activeFileIndex = -1,
-                    activeFileTransferredBytes = 0L,
-                    activeFileTotalBytes = 0L,
-                    speedBytesPerSec = 0.0
-                )
-            } else {
-                cur.copy(items = list)
-            }
-            recomputeMetrics(updated)
         }
     }
 
@@ -1387,7 +1486,7 @@ class UploadQueueManager(
     }
 
     private fun stagedFileForItem(batchStagingDir: File, item: UploadBatchItem): File {
-        val safeName = item.displayName.replace(Regex("[^A-Za-z0-9._-]"), "_").ifBlank { "file" }
+        val safeName = item.displayName.replace(Regex("[^A-Za-z0-9._-]"), "_").takeLast(120).ifBlank { "file" }
         return File(batchStagingDir, "${item.index}_$safeName")
     }
 

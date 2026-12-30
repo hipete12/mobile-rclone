@@ -173,7 +173,8 @@ const BASE_STEPS: &[Step] = &[
         let image = app
             .state
             .visible_entries()
-            .into_iter()
+            .to_vec()
+        .into_iter()
             .find(|e| !e.is_dir && crate::helpers::is_image_entry(e));
         match image {
             Some(entry) => {
@@ -219,7 +220,7 @@ const STATE_STEPS: &[Step] = &[
     }),
     Step::new("28_delete_dialog.png", |app| {
         let entries = app.state.visible_entries();
-        app.explorer_dialogs.delete_targets = Some(entries.into_iter().take(12).collect());
+        app.explorer_dialogs.delete_targets = Some(entries.iter().take(12).cloned().collect());
         true
     }),
     Step::new("29_new_folder_dialog.png", |app| {
@@ -427,7 +428,7 @@ const STATE_STEPS: &[Step] = &[
     Step::new("42_batch_detail_failed.png", |app| {
         app.state.active_tab = AppTab::Transfers;
         inject_transfers(app);
-        app.state.batches[2].items.rotate_left(16);
+        std::sync::Arc::make_mut(&mut app.state.batches[2].items).rotate_left(16);
         app.state.progress_detail_target = Some(ProgressDetailTarget::Batch("b3".into()));
         true
     }),
@@ -578,6 +579,11 @@ const STATE_STEPS: &[Step] = &[
         }
         true
     }),
+    Step::new("70b_editor_close_question.png", |app| {
+        open_editor(app, "# README\n\nThis text isn't saved.\n");
+        app.state.request_close_editor();
+        true
+    }),
     Step::new("71_editor_long_save_error.png", |app| {
         let line = "- A long line that has to wrap at the window edge, 中文内容也要正确换行, because notes are often written without any line breaks at all and the text must stay readable.\n\tindented\n";
         open_editor(app, &line.repeat(40));
@@ -593,7 +599,7 @@ const STATE_STEPS: &[Step] = &[
             return false;
         }
         if let Some(viewer) = &mut app.state.image_viewer {
-            viewer.entries = vec![viewer.entries.clone(); 7].concat();
+            viewer.entries = vec![viewer.entries.to_vec(); 7].concat().into();
         }
         app.state.set_image_viewer_index(20);
         true
@@ -606,7 +612,7 @@ const STATE_STEPS: &[Step] = &[
         };
         app.state.open_image_viewer(entry.clone(), false);
         if let Some(viewer) = &mut app.state.image_viewer {
-            viewer.entries = vec![entry];
+            viewer.entries = vec![entry].into();
             viewer.current_index = 0;
         }
         app.state.request_viewer_images_around();
@@ -619,7 +625,7 @@ const STATE_STEPS: &[Step] = &[
             return false;
         }
         if let Some(viewer) = &mut app.state.image_viewer {
-            viewer.entries[viewer.current_index].path = "still/loading.jpg".into();
+            std::sync::Arc::make_mut(&mut viewer.entries)[viewer.current_index].path = "still/loading.jpg".into();
         }
         true
     }),
@@ -650,6 +656,7 @@ fn select_some(app: &mut DesktopApp, n: usize) {
 fn longest_name(app: &DesktopApp) -> Option<FileEntry> {
     app.state
         .visible_entries()
+        .to_vec()
         .into_iter()
         .max_by_key(|e| e.name.len())
 }
@@ -659,6 +666,7 @@ fn set_clipboard(app: &mut DesktopApp, mode: ClipboardMode) {
     let items = app
         .state
         .visible_entries()
+        .to_vec()
         .into_iter()
         .take(2)
         .map(|entry| ClipboardEntry {
@@ -678,7 +686,7 @@ fn inject_cached_folder(app: &mut DesktopApp) {
         total_cached_bytes: 3 * MB,
         ..Default::default()
     });
-    for entry in app.state.visible_entries() {
+    for entry in app.state.visible_entries().iter() {
         if crate::helpers::is_image_entry(&entry) {
             let record = CachedMediaEntry {
                 source_name: entry.name.clone(),
@@ -736,6 +744,7 @@ fn open_viewer(app: &mut DesktopApp, name: &str) -> bool {
     let picture = app
         .state
         .visible_entries()
+        .to_vec()
         .into_iter()
         .find(|e| e.name.contains(name) && crate::helpers::is_image_entry(e));
     let found = picture.is_some();
@@ -825,7 +834,7 @@ fn batch(
         speed_bytes_per_sec: if active { 11.8 * MB as f64 } else { 0.0 },
         only_changed: false,
         unchanged_files: 0,
-        items,
+        items: items.into(),
     }
 }
 
@@ -905,7 +914,7 @@ fn cache_progress(paused: Option<CachePause>) -> BackgroundCacheStatus {
         paused,
         processed_files: 1_204,
         total_files: 5_310,
-        is_scanning: false,
+        ..Default::default()
     }
 }
 

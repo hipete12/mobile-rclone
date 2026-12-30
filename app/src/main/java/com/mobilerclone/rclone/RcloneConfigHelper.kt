@@ -34,6 +34,8 @@ object RcloneConfigHelper {
         "application/pdf"
     )
 
+    private val unsafeCharacters = Regex("[^A-Za-z0-9._-]")
+
     const val MEDIA_CACHE_DIR_NAME = ".img"
     const val MEDIA_CACHE_MANIFEST_NAME = ".manifest.json"
 
@@ -132,7 +134,7 @@ object RcloneConfigHelper {
      * Returns true if any segment of [path] is `.img`, preventing infinite `.img/.img` recursion.
      */
     fun isInsideMediaCachePath(path: String): Boolean {
-        val clean = path.trim().trim('/')
+        val clean = path.trim('/')
         if (clean.isEmpty()) return false
         return clean.split('/').any { it == MEDIA_CACHE_DIR_NAME }
     }
@@ -181,7 +183,7 @@ object RcloneConfigHelper {
 
     fun cacheKeyFileName(remote: String, entry: FileEntry): String {
         val keyHash = "${remote}:${entry.path}:${entry.modTimeMillis}:${entry.size}".hashCode().toUInt().toString(16)
-        val safeName = entry.name.replace(Regex("[^A-Za-z0-9._-]"), "_")
+        val safeName = entry.name.replace(unsafeCharacters, "_").takeLast(120)
         return "${keyHash}_$safeName"
     }
 
@@ -192,8 +194,8 @@ object RcloneConfigHelper {
     }
 
     fun joinPath(parent: String, childName: String): String {
-        val p = parent.trim().trim('/')
-        val c = childName.trim().trim('/')
+        val p = parent.trim('/')
+        val c = childName.trim('/')
         return when {
             p.isEmpty() -> c
             c.isEmpty() -> p
@@ -201,15 +203,29 @@ object RcloneConfigHelper {
         }
     }
 
+    /** A name that every storage of a phone takes. Shared storage refuses the characters that Windows refuses. */
+    fun localFileName(name: String): String =
+        name.map { if (it < ' ' || it in "\\/:*?\"<>|") '_' else it }.joinToString("")
+            .let { if (it.isBlank() || it == "." || it == "..") "_" else it }
+
+    /** [name], or the first free one of "name (1).txt", "name (2).txt" and so on. */
+    fun freeName(name: String, taken: Set<String>): String {
+        if (name !in taken) return name
+        val dot = name.lastIndexOf('.').takeIf { it > 0 } ?: name.length
+        return generateSequence(1) { it + 1 }
+            .map { "${name.substring(0, dot)} ($it)${name.substring(dot)}" }
+            .first { it !in taken }
+    }
+
     fun parentPath(path: String): String {
-        val clean = path.trim().trim('/')
+        val clean = path.trim('/')
         if (clean.isEmpty() || !clean.contains('/')) return ""
         return clean.substringBeforeLast('/')
     }
 
     fun breadcrumbs(remote: String, path: String): List<Pair<String, String>> {
         val result = mutableListOf(remote to "")
-        val clean = path.trim().trim('/')
+        val clean = path.trim('/')
         if (clean.isEmpty()) return result
         val acc = StringBuilder()
         clean.split('/').filter { it.isNotEmpty() }.forEach { seg ->
@@ -250,7 +266,7 @@ object RcloneConfigHelper {
      * Encodes/decodes Android DocumentsProvider document IDs cleanly as "remote::relPath".
      */
     fun encodeDocumentId(remote: String, relPath: String): String {
-        val clean = relPath.trim().trim('/')
+        val clean = relPath.trim('/')
         return "$remote::$clean"
     }
 
@@ -261,6 +277,8 @@ object RcloneConfigHelper {
         }
         val remote = documentId.substring(0, idx)
         val relPath = documentId.substring(idx + 2).trim('/')
+        // Another app can send any text. An app that may use one folder must not get out of it.
+        require(relPath.split('/').none { it == "." || it == ".." }) { "Invalid document" }
         return remote to relPath
     }
 }

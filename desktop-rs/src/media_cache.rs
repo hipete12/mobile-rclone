@@ -12,6 +12,7 @@ use crate::models::{
 use crate::thumbnail_cache::resolve_safe_local_file;
 use async_trait::async_trait;
 use futures_util::stream::{FuturesUnordered, StreamExt};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -427,6 +428,9 @@ impl MediaCompressionEngine for RustMediaCompressor {
 /// The manifest is saved after this many new copies, and at the end.
 const SAVE_EVERY: usize = 8;
 
+/// Room for the records of more than 100,000 files.
+const MAX_MANIFEST_BYTES: i64 = 64 * 1024 * 1024;
+
 /// Why a file got no copy.
 #[derive(Debug)]
 enum CacheError {
@@ -534,6 +538,71 @@ struct ActiveRun {
     gate: Arc<RwLock<()>>,
 }
 
+/// Files that could not be converted. They are not tried again until the user asks for it. Once they
+/// failed after two starts of the app, it also waits a week over further starts.
+struct FailedFiles {
+    /// Next to the other files of this device: another one may well be able to convert them.
+    /// Contains hashes, because names on an encrypted remote are private.
+    path: PathBuf,
+    now: HashSet<String>,
+    earlier: BTreeMap<String, Failure>,
+}
+
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
+struct Failure {
+    starts: u32,
+    at_millis: i64,
+}
+
+impl FailedFiles {
+    const WAIT_MILLIS: i64 = 7 * 24 * 60 * 60 * 1000;
+
+    fn load(path: PathBuf) -> Self {
+        let mut earlier: BTreeMap<String, Failure> =
+            fs::read(&path).ok().and_then(|raw| serde_json::from_slice(&raw).ok()).unwrap_or_default();
+        earlier.retain(|_, f| (0..Self::WAIT_MILLIS).contains(&(now_millis() - f.at_millis)));
+        Self { path, now: HashSet::new(), earlier }
+    }
+
+    fn folder(remote: &str, folder: &str) -> String {
+        let digest = Sha256::digest(format!("{remote}::{}", folder.trim_matches('/')));
+        hex::encode(&digest[..8])
+    }
+
+    fn key(remote: &str, folder: &str, entry: &FileEntry) -> String {
+        let file = format!("{}|{}|{}", entry.name, entry.size, entry.mod_time_millis);
+        format!("{}/{}", Self::folder(remote, folder), hex::encode(&Sha256::digest(file)[..12]))
+    }
+
+    fn contains(&self, key: &str) -> bool {
+        self.now.contains(key) || self.earlier.get(key).is_some_and(|f| f.starts >= 2)
+    }
+
+    fn add(&mut self, key: String) {
+        if self.now.insert(key.clone()) {
+            let starts = self.earlier.get(&key).map_or(0, |f| f.starts) + 1;
+            self.earlier.insert(key, Failure { starts, at_millis: now_millis() });
+            self.save();
+        }
+    }
+
+    fn forget_folder(&mut self, remote: &str, folder: &str) {
+        let prefix = Self::folder(remote, folder) + "/";
+        self.now.retain(|key| !key.starts_with(&prefix));
+        let before = self.earlier.len();
+        self.earlier.retain(|key, _| !key.starts_with(&prefix));
+        if self.earlier.len() != before {
+            self.save();
+        }
+    }
+
+    fn save(&self) {
+        if let Ok(raw) = serde_json::to_vec(&self.earlier) {
+            let _ = fs::write(&self.path, raw);
+        }
+    }
+}
+
 /// Who works on folders, and which paths file operations are changing right now.
 #[derive(Default)]
 struct FolderAccess {
@@ -631,8 +700,7 @@ pub struct FolderMediaCacheManager {
     folder_locks: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
     manifests: Mutex<HashMap<String, MediaCacheManifest>>,
     read_only_remotes: Mutex<HashSet<String>>,
-    /// Files that could not be converted. They are not tried again until the user asks for it.
-    broken: Mutex<HashSet<String>>,
+    failed: Mutex<FailedFiles>,
     access: Mutex<FolderAccess>,
     jobs: JobLimiter,
 }
@@ -663,14 +731,14 @@ impl FolderMediaCacheManager {
             folder_locks: Mutex::new(HashMap::new()),
             manifests: Mutex::new(HashMap::new()),
             read_only_remotes: Mutex::new(HashSet::new()),
-            broken: Mutex::new(HashSet::new()),
+            failed: Mutex::new(FailedFiles::load(work_root.join("media_cache_failed.json"))),
             access: Mutex::new(FolderAccess::default()),
             jobs: JobLimiter::new(MediaCacheConfig::DEFAULT_PARALLEL_JOBS),
         }
     }
 
     fn folder_key(remote: &str, folder_path: &str) -> String {
-        format!("{}::{}", remote, folder_path.trim().trim_matches('/'))
+        format!("{}::{}", remote, folder_path.trim_matches('/'))
     }
 
     pub fn backend(&self) -> Arc<dyn RcloneBackend> {
@@ -734,7 +802,7 @@ impl FolderMediaCacheManager {
     }
 
     pub async fn clear_folder_cache(&self, remote: &str, folder_path: &str) -> bool {
-        let clean = folder_path.trim().trim_matches('/');
+        let clean = folder_path.trim_matches('/');
         if is_inside_media_cache_path(clean) {
             return false;
         }
@@ -768,7 +836,7 @@ impl FolderMediaCacheManager {
         folder_path: &str,
         folder_entries: &[FileEntry],
     ) -> MediaCacheManifest {
-        let clean = folder_path.trim().trim_matches('/').to_string();
+        let clean = folder_path.trim_matches('/').to_string();
         // Copies that an older version left on this device are not kept up to date: ignore them.
         if is_inside_media_cache_path(&clean)
             || !folder_entries.iter().any(is_hidden_media_cache_folder)
@@ -793,7 +861,8 @@ impl FolderMediaCacheManager {
                 return cached.clone();
             }
         }
-        let parsed = self.read_manifest(remote, &media_cache_dir_path(&clean)).await;
+        let parsed =
+            self.read_manifest(remote, &media_cache_dir_path(&clean)).await.unwrap_or_default();
         if !parsed.entries.is_empty() {
             if let Ok(mut map) = self.manifests.lock() {
                 map.insert(key, parsed.clone());
@@ -818,7 +887,7 @@ impl FolderMediaCacheManager {
         on_manifest: &mut (dyn FnMut(MediaCacheManifest) + Send),
     ) -> Planned {
         let cfg = config.normalized();
-        let clean = folder_path.trim().trim_matches('/').to_string();
+        let clean = folder_path.trim_matches('/').to_string();
         let nothing = FolderCacheStatus {
             remote: remote.to_string(),
             folder_path: clean.clone(),
@@ -829,9 +898,7 @@ impl FolderMediaCacheManager {
         }
         if retry {
             self.read_only_remotes.lock().unwrap().remove(remote);
-            let prefix = Self::folder_key(remote, &join_path(&clean, "x"));
-            let prefix = prefix.trim_end_matches('x');
-            self.broken.lock().unwrap().retain(|key| !key.starts_with(prefix));
+            self.failed.lock().unwrap().forget_folder(remote, &clean);
         }
         if self.is_remote_read_only(remote) {
             return Planned::Done(FolderCacheStatus {
@@ -861,12 +928,13 @@ impl FolderMediaCacheManager {
             return Planned::Done(nothing);
         }
 
-        let mut existing_files = self.backend.list(remote, &cache_dir).await.unwrap_or_default();
-        existing_files.retain(|e| !e.is_dir);
-        let manifest = if existing_files.iter().any(|e| e.name == MEDIA_CACHE_MANIFEST_NAME) {
-            self.read_manifest(remote, &cache_dir).await
-        } else {
-            MediaCacheManifest::default()
+        let expected = has_cache_dir || self.has_manifest(remote, &clean);
+        let (existing_files, manifest) = match self.read_cache_dir(remote, &cache_dir, expected).await {
+            Ok(found) => found,
+            Err(err) => {
+                let known = self.manifests.lock().unwrap().get(&key).cloned().unwrap_or_default();
+                return Planned::Done(build_status(remote, &clean, &known, false, 0, 0, Some(err)));
+            }
         };
 
         let mut diff = Self::compute_folder_diff(
@@ -877,9 +945,9 @@ impl FolderMediaCacheManager {
             refresh_before,
         );
         {
-            let broken = self.broken.lock().unwrap();
+            let failed = self.failed.lock().unwrap();
             diff.to_process.retain(|e| {
-                !broken.contains(&Self::source_key(remote, e))
+                !failed.contains(&FailedFiles::key(remote, &clean, e))
                     && (is_image_entry(e) || self.compressor.handles_videos())
             });
         }
@@ -1000,7 +1068,7 @@ impl FolderMediaCacheManager {
                 }
                 Some(Err(CacheError::Gone)) => {}
                 Some(Err(CacheError::Broken(err))) => {
-                    self.broken.lock().unwrap().insert(Self::source_key(remote, entry));
+                    self.failed.lock().unwrap().add(FailedFiles::key(remote, path, entry));
                     last_error = Some(format!("{}: {}", entry.name, err));
                 }
                 Some(Err(CacheError::Storage(err))) => {
@@ -1090,7 +1158,7 @@ impl FolderMediaCacheManager {
         FM: FnMut(MediaCacheManifest),
     {
         let cfg = config.normalized();
-        let clean = folder_path.trim().trim_matches('/').to_string();
+        let clean = folder_path.trim_matches('/').to_string();
         if entry.is_dir
             || !is_image_entry(entry)
             || is_inside_media_cache_path(&clean)
@@ -1103,9 +1171,8 @@ impl FolderMediaCacheManager {
         let key = Self::folder_key(remote, &clean);
         let cache_dir = media_cache_dir_path(&clean);
         if !self.has_manifest(remote, &clean) {
-            let listed = self.backend.list(remote, &cache_dir).await.unwrap_or_default();
-            if listed.iter().any(|e| !e.is_dir && e.name == MEDIA_CACHE_MANIFEST_NAME) {
-                let stored = self.read_manifest(remote, &cache_dir).await;
+            let (_, stored) = self.read_cache_dir(remote, &cache_dir, true).await.ok()?;
+            if !stored.entries.is_empty() {
                 self.manifests.lock().unwrap().entry(key.clone()).or_insert(stored);
             }
         }
@@ -1183,18 +1250,36 @@ impl FolderMediaCacheManager {
         Some(RunGuard { manager: self, run })
     }
 
-    fn source_key(remote: &str, entry: &FileEntry) -> String {
-        format!("{}::{}|{}|{}", remote, entry.path, entry.size, entry.mod_time_millis)
+    /// The files in `.img` and what the manifest says about them. An error means that this can't be
+    /// told right now. That is not the same as an empty cache, which would be made all over again.
+    async fn read_cache_dir(
+        &self,
+        remote: &str,
+        cache_dir: &str,
+        expected: bool,
+    ) -> Result<(Vec<FileEntry>, MediaCacheManifest), String> {
+        let mut files = match self.backend.list(remote, cache_dir).await {
+            Ok(files) => files,
+            Err(e) if expected && !is_missing_error(&e.to_string()) => return Err(e.to_string()),
+            Err(_) => Vec::new(),
+        };
+        files.retain(|e| !e.is_dir);
+        let manifest = if files.iter().any(|e| e.name == MEDIA_CACHE_MANIFEST_NAME) {
+            self.read_manifest(remote, cache_dir).await?
+        } else {
+            MediaCacheManifest::default()
+        };
+        Ok((files, manifest))
     }
 
-    async fn read_manifest(&self, remote: &str, cache_dir: &str) -> MediaCacheManifest {
+    /// A manifest that is missing or damaged counts as empty.
+    async fn read_manifest(&self, remote: &str, cache_dir: &str) -> Result<MediaCacheManifest, String> {
         let path = join_path(cache_dir, MEDIA_CACHE_MANIFEST_NAME);
-        self.backend
-            .read_text(remote, &path, 4 * 1024 * 1024)
-            .await
-            .ok()
-            .and_then(|raw| serde_json::from_str(&raw).ok())
-            .unwrap_or_default()
+        match self.backend.read_text(remote, &path, MAX_MANIFEST_BYTES).await {
+            Ok(raw) => Ok(serde_json::from_str(&raw).unwrap_or_default()),
+            Err(e) if is_missing_error(&e.to_string()) => Ok(MediaCacheManifest::default()),
+            Err(e) => Err(e.to_string()),
+        }
     }
 
     fn remember(&self, key: &str, name: &str, record: CachedMediaEntry) -> MediaCacheManifest {
@@ -1214,7 +1299,7 @@ impl FolderMediaCacheManager {
         removed: &[String],
         witness: Option<&FileEntry>,
     ) {
-        let stored = self.read_manifest(folder.remote, folder.cache_dir).await;
+        let stored = self.read_manifest(folder.remote, folder.cache_dir).await.unwrap_or_default();
         let Some(_permit) = folder.run.may_write().await else { return };
         // Another app may have moved the folder. Writing would bring it back.
         if let Some(entry) = witness {
@@ -1577,6 +1662,12 @@ impl FolderMediaCacheManager {
             || l.contains("403")
             || l.contains("405")
     }
+}
+
+/// The storage answered, and there is no such file or folder.
+fn is_missing_error(msg: &str) -> bool {
+    let l = msg.to_ascii_lowercase();
+    ["not found", "no such file", "does not exist", "doesn't exist"].iter().any(|m| l.contains(m))
 }
 
 /// The copies a record names are really there.

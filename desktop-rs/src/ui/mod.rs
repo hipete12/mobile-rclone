@@ -15,11 +15,12 @@ pub mod widgets;
 pub use tour::ScreenshotTourConfig;
 
 use crate::models::{AppTab, ExplorerViewMode, ThemeMode};
-use crate::state::DesktopAppState;
+use crate::state::{DesktopAppState, MAX_THUMB_BYTES};
 use crate::theme::{
     regular, semibold, RichTextWeight, ThemePalette, FONT_BADGE, FONT_DIALOG_TITLE, FONT_ICON,
     FONT_SMALL, GUTTER, SIDEBAR_W, SPACE_LG, SPACE_SM,
 };
+use crate::thumbnail_cache::DecodedThumb;
 use crate::ui::dialogs::ExplorerDialogState;
 use crate::ui::editor::render_text_editor;
 use crate::ui::explorer::render_explorer_screen;
@@ -97,58 +98,54 @@ impl DesktopApp {
         }
     }
 
+    /// Removes the previews that were off the screen for the longest time.
+    fn drop_old_thumbs(&mut self, keep_bytes: usize) {
+        let state = &mut self.state;
+        let last_used = |key: &String| state.thumb_used.get(key).copied().unwrap_or(0);
+        let mut old: Vec<(u64, String)> = self
+            .textures
+            .keys()
+            .map(|key| (last_used(key), key.clone()))
+            .filter(|(used, _)| used + 2 < state.frame)
+            .collect();
+        old.sort();
+        for (_, key) in old {
+            if state.thumb_bytes <= keep_bytes {
+                break;
+            }
+            if let Some((texture, _)) = self.textures.remove(&key) {
+                let [w, h] = texture.size();
+                state.thumb_bytes = state.thumb_bytes.saturating_sub(w * h * 4);
+            }
+            state.decoded_thumbs.remove(&key);
+            state.thumb_used.remove(&key);
+        }
+    }
+
     fn sync_textures(&mut self, ctx: &egui::Context) {
         if self.state.clear_viewer_textures {
             self.state.clear_viewer_textures = false;
             self.viewer_textures.clear();
         }
-        // Handle incremental uploads from async worker notifications (O(1) steady frames)
-        if !self.state.pending_thumb_uploads.is_empty() {
-            let pending: Vec<String> = self.state.pending_thumb_uploads.drain(..).collect();
-            for key in pending {
-                if self.textures.contains_key(&key) {
-                    continue;
-                }
-                if let Some(Some(thumb)) = self.state.decoded_thumbs.get(&key) {
-                    let color_img =
-                        ColorImage::from_rgba_unmultiplied([thumb.width, thumb.height], &thumb.rgba);
-                    let handle = ctx.load_texture(
-                        format!("thumb_{}", key),
-                        color_img,
-                        TextureOptions::LINEAR,
-                    );
-                    self.textures.insert(key, (handle, thumb.aspect_ratio()));
-                }
+        self.state.frame += 1;
+        for key in std::mem::take(&mut self.state.pending_thumb_uploads) {
+            if self.textures.contains_key(&key) {
+                continue;
             }
-            if self.textures.len() > 600 {
-                let to_drop: Vec<String> = self
-                    .textures
-                    .keys()
-                    .filter(|k| !self.state.decoded_thumbs.contains_key(*k))
-                    .cloned()
-                    .collect();
-                for k in to_drop {
-                    self.textures.remove(&k);
-                }
-            }
-        } else if self.textures.len() < self.state.decoded_thumbs.values().filter(|v| v.is_some()).count() {
-            // Fallback sync when tests or direct helpers populate decoded_thumbs without queue
-            for (key, thumb_opt) in &self.state.decoded_thumbs {
-                if self.textures.contains_key(key) {
-                    continue;
-                }
-                if let Some(thumb) = thumb_opt {
-                    let color_img =
-                        ColorImage::from_rgba_unmultiplied([thumb.width, thumb.height], &thumb.rgba);
-                    let handle = ctx.load_texture(
-                        format!("thumb_{}", key),
-                        color_img,
-                        TextureOptions::LINEAR,
-                    );
-                    self.textures
-                        .insert(key.clone(), (handle, thumb.aspect_ratio()));
-                }
-            }
+            let Some(Some(thumb)) = self.state.decoded_thumbs.get_mut(&key) else {
+                continue;
+            };
+            let size = [thumb.width, thumb.height];
+            let aspect = thumb.aspect_ratio();
+            let image = ColorImage::from_rgba_unmultiplied(size, &thumb.rgba);
+            self.state.thumb_bytes += thumb.rgba.len();
+            // The graphics card has the picture now, its size is all that is needed here.
+            *thumb = Arc::new(DecodedThumb { width: size[0], height: size[1], rgba: Vec::new() });
+            let handle = ctx.load_texture(format!("thumb_{key}"), image, TextureOptions::LINEAR);
+            self.textures.insert(key, (handle, aspect));
+        }
+        if self.state.thumb_bytes > MAX_THUMB_BYTES {
+            self.drop_old_thumbs(MAX_THUMB_BYTES / 4 * 3);
         }
 
         if !self.state.pending_viewer_uploads.is_empty() {
@@ -200,7 +197,7 @@ impl DesktopApp {
             } else if self.state.dragging_entries.is_some() {
                 self.state.dragging_entries = None;
             } else if self.state.editor_doc.is_some() {
-                self.state.close_editor();
+                self.state.request_close_editor();
             } else if self.state.is_grid_full_screen {
                 self.state.set_grid_full_screen(false);
             } else if !self.state.selected_paths.is_empty() {
@@ -485,6 +482,12 @@ impl eframe::App for DesktopApp {
         }
 
         if self.state.editor_doc.is_some() {
+            if ctx.input(|i| i.viewport().close_requested())
+                && self.state.editor_doc.as_ref().is_some_and(|doc| doc.is_dirty())
+            {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.state.request_close_editor();
+            }
             render_text_editor(ctx, &mut self.state);
             tour::advance(self, ctx);
             return;

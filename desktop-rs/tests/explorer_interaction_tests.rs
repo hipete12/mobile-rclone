@@ -5,9 +5,9 @@ use egui::{
 use mobile_rclone_desktop::backend::{BackendError, BackendResult, RcloneBackend};
 use mobile_rclone_desktop::media_cache::{FolderMediaCacheManager, RustMediaCompressor};
 use mobile_rclone_desktop::models::{
-    BackendSchema, BackendTemplate, CryptSetupRequest, EntropyEstimate, ExplorerViewMode,
+    AppTab, BackendSchema, BackendTemplate, ClipboardMode, CryptSetupRequest, EntropyEstimate, ExplorerViewMode,
     FileEntry, GeneratedSecret, HandleInfo, InitResult, OAuthStartResult, OAuthWaitResult,
-    RemoteInfo, SecuritySummary, StreamRegistration, ThemeMode, TransferJob, ValidationResult,
+    RemoteInfo, SecuritySummary, SortOrder, StreamRegistration, ThemeMode, TransferJob, ValidationResult,
 };
 use mobile_rclone_desktop::state::DesktopAppState;
 use mobile_rclone_desktop::thumbnail_cache::ThumbnailCache;
@@ -85,6 +85,12 @@ impl FsMem {
 
 struct InteractiveMockBackend {
     fs: Mutex<FsMem>,
+    /// Milliseconds that listing a folder takes.
+    slow: Mutex<HashMap<String, u64>>,
+    /// Folders that can't be listed.
+    broken: Mutex<HashSet<String>>,
+    /// Pictures asked for, in order.
+    downloads: Mutex<Vec<String>>,
 }
 
 impl InteractiveMockBackend {
@@ -95,7 +101,12 @@ impl InteractiveMockBackend {
         mem.put_file("Projects/spec.md", b"# Spec");
         mem.put_file("README.md", b"# Hello World");
         mem.put_file("notes.txt", b"Some notes");
-        Self { fs: Mutex::new(mem) }
+        Self {
+            fs: Mutex::new(mem),
+            slow: Default::default(),
+            broken: Default::default(),
+            downloads: Default::default(),
+        }
     }
 
     fn has_file(&self, path: &str) -> bool {
@@ -156,6 +167,13 @@ impl RcloneBackend for InteractiveMockBackend {
         Ok(0)
     }
     async fn list(&self, _: &str, path: &str) -> BackendResult<Vec<FileEntry>> {
+        let wait = self.slow.lock().unwrap().get(path).copied();
+        if let Some(ms) = wait {
+            tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+        }
+        if self.broken.lock().unwrap().contains(path) {
+            return Err(BackendError::Remote("offline".into()));
+        }
         Ok(self.fs.lock().unwrap().list(path))
     }
     async fn stat(&self, _: &str, path: &str) -> BackendResult<FileEntry> {
@@ -181,6 +199,7 @@ impl RcloneBackend for InteractiveMockBackend {
         Ok(String::from_utf8_lossy(bytes).into_owned())
     }
     async fn write_text(&self, _: &str, path: &str, content: &str) -> BackendResult<()> {
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
         self.fs.lock().unwrap().put_file(path, content.as_bytes());
         Ok(())
     }
@@ -226,7 +245,8 @@ impl RcloneBackend for InteractiveMockBackend {
     async fn move_item(&self, _: &str, src_path: &str, _: &str, dst_path: &str, is_dir: bool) -> BackendResult<()> {
         self.rename("local", src_path, dst_path, is_dir).await
     }
-    async fn download_local(&self, _: &str, _: &str, _: &str) -> BackendResult<i64> {
+    async fn download_local(&self, _: &str, path: &str, _: &str) -> BackendResult<i64> {
+        self.downloads.lock().unwrap().push(path.to_string());
         Ok(0)
     }
     async fn upload_local(&self, _: &str, _: &str, _: &str) -> BackendResult<()> {
@@ -325,7 +345,7 @@ impl Harness {
             &paths.cache_dir,
             None,
             2,
-            16,
+            16 * 1024 * 1024,
             4 * 1024 * 1024,
         ));
         let media_mgr = Arc::new(FolderMediaCacheManager::new(
@@ -959,7 +979,7 @@ fn banner_buttons_act_themselves_and_the_rest_of_the_banner_opens_details() {
         speed_bytes_per_sec: 0.0,
         only_changed: false,
         unchanged_files: 0,
-        items: Vec::new(),
+        items: Default::default(),
     }];
 
     h.step(vec![], Modifiers::NONE, 0.2);
@@ -986,4 +1006,295 @@ fn banner_buttons_act_themselves_and_the_rest_of_the_banner_opens_details() {
     assert!(h.state.progress_detail_target.is_none(), "Resume must not open the details");
     // Resuming clears the error right away; this batch has no items, so its run ends at once.
     assert_eq!(h.state.batches[0].last_error, "", "Resume must resume the batch");
+}
+
+fn entry(name: &str, is_dir: bool) -> FileEntry {
+    FileEntry { name: name.into(), path: name.into(), is_dir, ..Default::default() }
+}
+
+#[test]
+fn undo_never_removes_what_was_there_before() {
+    let mut h = Harness::new();
+    h.backend.fs.lock().unwrap().put_file("Backups/README.md", b"old");
+    h.backend.fs.lock().unwrap().put_dir("Backups/Projects");
+    h.backend.fs.lock().unwrap().put_file("Backups/Projects/old.md", b"old");
+
+    // Moving onto something with the same name can't be undone, the rest can.
+    let items = vec![entry("README.md", false), entry("Projects", true), entry("notes.txt", false)];
+    h.state.move_entries_to_folder(items, "Backups");
+    h.drain_async();
+    let status = h.state.status_message.clone().unwrap();
+    assert!(status.contains("Moved 3") && status.contains("can't be undone"), "{status}");
+    h.state.undo_last_action();
+    h.drain_async();
+    assert!(h.backend.has_file("notes.txt"));
+    assert!(h.backend.has_file("Backups/README.md"));
+    assert!(h.backend.has_file("Backups/Projects/old.md"));
+    h.state.undo_last_action();
+    assert_eq!(h.state.status_message.as_deref(), Some("Nothing to undo"));
+
+    // The same for pasting a copy.
+    h.state.open_remote("local", "");
+    h.drain_async();
+    h.state.copy_selection_to_clipboard(ClipboardMode::Copy, Some(entry("notes.txt", false)));
+    h.backend.fs.lock().unwrap().put_file("Backups/notes.txt", b"mine");
+    h.state.navigate_to("Backups");
+    h.drain_async();
+    h.state.paste_clipboard_here();
+    h.drain_async();
+    h.state.undo_last_action();
+    h.drain_async();
+    assert!(h.backend.has_file("Backups/notes.txt"));
+
+    // Copies next to the original get a free name each time.
+    h.state.navigate_to("");
+    h.drain_async();
+    for _ in 0..3 {
+        h.state.paste_clipboard_here();
+        h.drain_async();
+    }
+    for name in ["notes - Copy.txt", "notes - Copy (2).txt", "notes - Copy (3).txt"] {
+        assert!(h.backend.has_file(name), "{name}");
+    }
+    h.state.undo_last_action();
+    h.drain_async();
+    assert!(!h.backend.has_file("notes - Copy (3).txt"));
+    assert!(h.backend.has_file("notes - Copy (2).txt"));
+}
+
+#[test]
+fn undo_of_a_new_folder_keeps_folders_with_files() {
+    let mut h = Harness::new();
+    // It was there before.
+    h.state.create_folder("projects");
+    h.drain_async();
+    assert!(h.state.error_message.take().unwrap().contains("already something called"));
+    h.state.undo_last_action();
+    assert_eq!(h.state.status_message.as_deref(), Some("Nothing to undo"));
+
+    h.state.create_folder("Empty");
+    h.drain_async();
+    h.state.undo_last_action();
+    h.drain_async();
+    assert!(!h.backend.fs.lock().unwrap().dirs.contains("Empty"));
+
+    h.state.create_folder("Used");
+    h.drain_async();
+    h.backend.fs.lock().unwrap().put_file("Used/a.txt", b"a");
+    h.state.undo_last_action();
+    h.drain_async();
+    assert!(h.state.status_message.as_deref() != Some("Undid new folder Used"));
+    assert!(h.backend.has_file("Used/a.txt"));
+}
+
+#[test]
+fn undoing_a_move_does_not_replace_a_new_file() {
+    let mut h = Harness::new();
+    h.state.move_entries_to_folder(vec![entry("notes.txt", false)], "Backups");
+    h.drain_async();
+    h.backend.fs.lock().unwrap().put_file("notes.txt", b"new");
+    h.state.undo_last_action();
+    h.drain_async();
+    assert!(h.backend.has_file("Backups/notes.txt"));
+    assert_eq!(h.backend.fs.lock().unwrap().files["notes.txt"], b"new");
+}
+
+#[test]
+fn only_the_folder_opened_last_is_shown() {
+    let mut h = Harness::new();
+    h.backend.slow.lock().unwrap().insert("Projects".into(), 60);
+    let names = |h: &Harness| h.state.entries.iter().map(|e| e.name.clone()).collect::<Vec<_>>();
+
+    // The slow answer comes after the other folder and after its own second request.
+    h.state.navigate_to("Projects");
+    h.state.navigate_to("Backups");
+    h.drain_async();
+    assert_eq!((h.state.current_path.as_str(), names(&h).len()), ("Backups", 0));
+    assert!(!h.state.is_loading_files);
+
+    // A folder that can't be read shows nothing instead of the files of the one before.
+    h.state.navigate_to("Projects");
+    h.drain_async();
+    assert_eq!(names(&h), ["spec.md"]);
+    h.backend.broken.lock().unwrap().insert("Backups".into());
+    h.state.navigate_to("Backups");
+    h.drain_async();
+    assert_eq!(h.state.error_message.as_deref(), Some("offline"));
+    assert!(h.state.entries.is_empty());
+
+    // But a failed refresh keeps them.
+    h.state.navigate_to("Projects");
+    h.drain_async();
+    h.backend.broken.lock().unwrap().insert("Projects".into());
+    h.state.refresh_current_directory();
+    h.drain_async();
+    assert_eq!(names(&h), ["spec.md"]);
+
+    // Files of another remote are gone at once.
+    h.state.open_remote("cloud", "Projects");
+    assert!(h.state.entries.is_empty());
+}
+
+#[test]
+fn a_removed_remote_does_not_stay_open() {
+    let mut h = Harness::new();
+    h.state.open_remote("cloud", "Projects");
+    h.drain_async();
+    h.state.active_tab = AppTab::Remotes;
+    // The backend only knows "local" from now on.
+    h.state.delete_remote("cloud");
+    h.drain_async();
+    assert_eq!((h.state.current_remote.as_str(), h.state.current_path.as_str()), ("local", ""));
+    assert!(h.state.entries.iter().any(|e| e.name == "README.md"));
+    assert!(h.state.active_tab == AppTab::Remotes);
+}
+
+#[test]
+fn listed_entries_are_kept_until_something_changes() {
+    let mut h = Harness::new();
+    let first = h.state.visible_entries();
+    assert!(Arc::ptr_eq(&first, &h.state.visible_entries()));
+    h.state.search_query = "read".into();
+    assert_eq!(h.state.visible_entries().len(), 1);
+    h.state.search_query.clear();
+    h.state.sort_order = SortOrder::NameDesc;
+    assert_ne!(first[0].name, h.state.visible_entries()[0].name);
+    h.backend.fs.lock().unwrap().put_file("z.txt", b"z");
+    h.state.refresh_current_directory();
+    h.drain_async();
+    assert_eq!(h.state.visible_entries().len(), first.len() + 1);
+}
+
+#[test]
+fn text_is_only_dropped_after_a_question() {
+    let mut h = Harness::new();
+    let ctx = Context::default();
+    let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+    let _guard = h.rt.enter();
+    h.state.create_new_text_file("todo.txt");
+    let state = std::mem::replace(&mut h.state, Harness::new().state);
+    let mut app = DesktopApp::new(&cc, state, None);
+    app.state.is_initializing = false;
+    let frame = |app: &mut DesktopApp, events: Vec<Event>| {
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1100.0, 760.0))),
+            events,
+            ..Default::default()
+        };
+        ctx.run(input, |ctx| eframe::App::update(app, ctx, &mut eframe::Frame::_new_kittest()))
+    };
+    let escape = || {
+        vec![Event::Key {
+            key: Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }]
+    };
+    app.state.editor_doc.as_mut().unwrap().content = "one".into();
+    frame(&mut app, escape());
+    assert!(app.state.editor_close_asked && app.state.editor_doc.is_some());
+    frame(&mut app, vec![]);
+    let out = frame(&mut app, vec![]);
+    assert!(find_text_center(&out, "Save your changes?").is_some());
+
+    // Typing goes on while the file is saved: the editor stays open with the new text.
+    app.state.editor_close_asked = false;
+    app.state.save_editor_document(true);
+    app.state.editor_doc.as_mut().unwrap().content = "one two".into();
+    let wait = |app: &mut DesktopApp| {
+        for _ in 0..20 {
+            h.rt.block_on(tokio::time::sleep(std::time::Duration::from_millis(5)));
+            app.state.poll_messages();
+        }
+    };
+    wait(&mut app);
+    assert!(app.state.editor_doc.as_ref().unwrap().is_dirty());
+    app.state.save_editor_document(true);
+    wait(&mut app);
+    assert!(app.state.editor_doc.is_none());
+
+    // Without changes there is no question.
+    app.state.create_new_text_file("empty.txt");
+    app.state.editor_doc.as_mut().unwrap().original_content =
+        app.state.editor_doc.as_ref().unwrap().content.clone();
+    app.state.request_close_editor();
+    assert!(app.state.editor_doc.is_none());
+}
+
+fn picture(i: usize) -> FileEntry {
+    let name = format!("{i:05}.jpg");
+    FileEntry { path: name.clone(), name, size: 1000, mod_time_millis: 1, ..Default::default() }
+}
+
+#[test]
+fn previews_on_the_screen_load_first_and_far_ones_not_at_all_in_the_list() {
+    let mut h = Harness::new();
+    h.state.current_remote = "cloud".into();
+    h.state.entries = (0..3000).map(picture).collect();
+    for _ in 0..40 {
+        h.step(vec![], Modifiers::NONE, 0.1);
+    }
+    let loaded = h.backend.downloads.lock().unwrap().clone();
+    assert!(loaded.len() > 20, "{}", loaded.len());
+    assert!(loaded.iter().all(|name| name.as_str() < "00060.jpg"), "{loaded:?}");
+}
+
+#[test]
+fn previews_do_not_fill_the_memory() {
+    use mobile_rclone_desktop::state::MAX_THUMB_BYTES;
+    use mobile_rclone_desktop::thumbnail_cache::DecodedThumb;
+
+    let harness = Harness::new();
+    let ctx = Context::default();
+    let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+    let _guard = harness.rt.enter();
+    let mut app = DesktopApp::new(&cc, harness.state, None);
+    app.state.is_initializing = false;
+    let side = 1024;
+    for i in 0..120 {
+        let thumb = DecodedThumb { width: side, height: side, rgba: vec![0; side * side * 4] };
+        let key = format!("t{i}");
+        app.state.decoded_thumbs.insert(key.clone(), Some(Arc::new(thumb)));
+        app.state.thumb_used.insert(key.clone(), app.state.frame);
+        app.state.pending_thumb_uploads.push(key);
+        // The first one is always on the screen.
+        app.state.thumb_used.insert("t0".into(), app.state.frame);
+        let _ = ctx.run(RawInput::default(), |ctx| {
+            eframe::App::update(&mut app, ctx, &mut eframe::Frame::_new_kittest())
+        });
+        assert!(app.state.thumb_bytes <= MAX_THUMB_BYTES);
+    }
+    let left = &app.state.decoded_thumbs;
+    assert!(left.len() >= 40 && left.len() <= 64, "{}", left.len());
+    assert!(left.contains_key("t0") && left.contains_key("t119") && !left.contains_key("t5"));
+    // The pixels are only on the graphics card.
+    assert!(left.values().flatten().all(|t| t.rgba.is_empty()));
+}
+
+/// Not a check but a measurement: `cargo test --release -- --ignored --nocapture frame_time`.
+#[test]
+#[ignore]
+fn frame_time_with_many_files() {
+    let mut h = Harness::new();
+    h.state.current_remote = "cloud".into();
+    h.state.entries = (0..10_000).map(picture).collect();
+    for grid in [false, true] {
+        if grid {
+            h.state.view_mode = ExplorerViewMode::Grid;
+        }
+        let textures = HashMap::new();
+        let mut best = f64::MAX;
+        for _ in 0..30 {
+            let start = std::time::Instant::now();
+            let _ = h.ctx.run(RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_explorer_screen(ctx, ui, &mut h.state, &mut h.dialogs, &textures);
+                });
+            });
+            best = best.min(start.elapsed().as_secs_f64() * 1000.0);
+        }
+        println!("grid: {grid}, {best:.1} ms per frame");
+    }
 }

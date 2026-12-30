@@ -19,7 +19,6 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -30,7 +29,6 @@ import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import com.mobilerclone.cache.AndroidMediaCompressor
 import com.mobilerclone.cache.BackgroundCacheStatus
 import com.mobilerclone.cache.CacheLocation
 import com.mobilerclone.cache.FolderCacheStatus
@@ -69,15 +67,10 @@ fun MediaCacheSettingsDialog(
     onClearCurrentFolder: () -> Unit
 ) {
     var config by remember(initialConfig) { mutableStateOf(initialConfig) }
-    var imageQuality by remember(initialConfig) { mutableIntStateOf(initialConfig.imageQualityPercent) }
-    var videoQuality by remember(initialConfig) { mutableIntStateOf(initialConfig.videoQualityPercent) }
     var parallelText by remember(initialConfig) { mutableStateOf("${initialConfig.parallelJobs}") }
     val parallelRange = 1..MediaCacheConfig.MAX_PARALLEL_JOBS
     val parallelJobs = parseCount(parallelText, parallelRange)
-    fun result() = config.copy(
-        imageQualityPercent = imageQuality, videoQualityPercent = videoQuality,
-        parallelJobs = parallelJobs ?: config.parallelJobs
-    )
+    fun result() = config.copy(parallelJobs = parallelJobs ?: config.parallelJobs)
 
     FullScreenDialog(
         title = "Media cache",
@@ -107,10 +100,9 @@ fun MediaCacheSettingsDialog(
                 onTextChange = { parallelText = it },
                 range = parallelRange,
                 sliderMax = MediaCacheConfig.SLIDER_PARALLEL_JOBS,
-                many = "This many need a lot of free space and can slow down your phone.",
+                many = MANY_CONVERSIONS,
                 modifier = Modifier.padding(top = 8.dp),
-                help = "More is faster, but uses more battery and data. The phone works on at most " +
-                    "${AndroidMediaCompressor.MAX_CONVERTERS} at the same moment; the others load or save meanwhile."
+                help = CONVERSIONS_HELP
             )
         }
 
@@ -149,42 +141,7 @@ fun MediaCacheSettingsDialog(
         }
 
         HorizontalDivider()
-        Section("Pictures") {
-            Choice("Format", ImageCompressionAlgorithm.entries, config.imageAlgorithm, ::imageFormatName) {
-                config = config.copy(imageAlgorithm = it)
-            }
-            if (config.imageAlgorithm == ImageCompressionAlgorithm.WEBP_LOSSLESS) {
-                QualitySlider("Compression effort", "$imageQuality%", imageQuality) { imageQuality = it }
-            } else if (!config.imageAlgorithm.isLossless) {
-                QualitySlider("Quality", "$imageQuality%, ${qualityName(imageQuality)}", imageQuality) { imageQuality = it }
-            }
-            Choice("Longest side", listOf(720, 1080, 1440, 2160, 0), config.imageMaxDimensionPx, ::imageSizeName) {
-                config = config.copy(imageMaxDimensionPx = it)
-            }
-        }
-
-        HorizontalDivider()
-        Section("Videos") {
-            Choice(
-                "Format", VideoCompressionAlgorithm.entries, config.videoAlgorithm, ::videoFormatName,
-                help = if (config.videoAlgorithm.transcodesFullVideo) {
-                    null
-                } else {
-                    "Saves one still picture per video, without downloading the whole video."
-                }
-            ) { config = config.copy(videoAlgorithm = it) }
-            if (config.videoAlgorithm.transcodesFullVideo) {
-                QualitySlider("Quality", "$videoQuality%, ${qualityName(videoQuality)}", videoQuality) { videoQuality = it }
-                Choice("Largest width", listOf(480, 720, 1080), config.videoMaxWidthPx, { "${it}p" }) {
-                    config = config.copy(videoMaxWidthPx = it)
-                }
-                Choice(
-                    "Convert videos up to", listOf(25, 50, 100, 250, 0), config.maxVideoSourceSizeMb,
-                    { if (it == 0) "No limit" else "$it MB" },
-                    help = "Larger videos only get a still picture."
-                ) { config = config.copy(maxVideoSourceSizeMb = it) }
-            }
-        }
+        FormatSettings(config, onChange = { config = it })
 
         HorizontalDivider()
         Column {
@@ -204,9 +161,76 @@ fun MediaCacheSettingsDialog(
     }
 }
 
+/** Only the settings that decide what the copies look like. */
+@Composable
+internal fun MediaFormatsDialog(initialConfig: MediaCacheConfig, onDismiss: () -> Unit, onSave: (MediaCacheConfig) -> Unit) {
+    var config by remember(initialConfig) { mutableStateOf(initialConfig) }
+    FullScreenDialog(
+        title = "Formats and quality",
+        onDismissRequest = onDismiss,
+        confirmLabel = "Save",
+        onConfirm = { onSave(config.normalized()) }
+    ) {
+        Text(
+            "For copies that are made from now on. Copies made with other settings are kept and used until you " +
+                "choose Refresh all copies for a folder.",
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            // Takes the initial focus, which would otherwise go to a slider.
+            modifier = Modifier.focusable()
+        )
+        FormatSettings(config, onChange = { config = it })
+    }
+}
+
+@Composable
+private fun FormatSettings(config: MediaCacheConfig, onChange: (MediaCacheConfig) -> Unit) {
+    Section("Pictures") {
+        val quality = config.imageQualityPercent
+        val setQuality = { percent: Int -> onChange(config.copy(imageQualityPercent = percent)) }
+        Choice("Format", ImageCompressionAlgorithm.entries, config.imageAlgorithm, ::imageFormatName) {
+            onChange(config.copy(imageAlgorithm = it))
+        }
+        if (config.imageAlgorithm == ImageCompressionAlgorithm.WEBP_LOSSLESS) {
+            QualitySlider("Compression effort", "$quality%", quality, setQuality)
+        } else if (!config.imageAlgorithm.isLossless) {
+            QualitySlider("Quality", "$quality%, ${qualityName(quality)}", quality, setQuality)
+        }
+        Choice("Longest side", listOf(720, 1080, 1440, 2160, 0), config.imageMaxDimensionPx, ::imageSizeName) {
+            onChange(config.copy(imageMaxDimensionPx = it))
+        }
+    }
+
+    HorizontalDivider()
+    Section("Videos") {
+        Choice(
+            "Format", VideoCompressionAlgorithm.entries, config.videoAlgorithm, ::videoFormatName,
+            help = if (config.videoAlgorithm.transcodesFullVideo) {
+                null
+            } else {
+                "Saves one still picture per video, without downloading the whole video."
+            }
+        ) { onChange(config.copy(videoAlgorithm = it)) }
+        if (config.videoAlgorithm.transcodesFullVideo) {
+            val quality = config.videoQualityPercent
+            QualitySlider("Quality", "$quality%, ${qualityName(quality)}", quality) {
+                onChange(config.copy(videoQualityPercent = it))
+            }
+            Choice("Largest width", listOf(480, 720, 1080), config.videoMaxWidthPx, { "${it}p" }) {
+                onChange(config.copy(videoMaxWidthPx = it))
+            }
+            Choice(
+                "Convert videos up to", listOf(25, 50, 100, 250, 0), config.maxVideoSourceSizeMb,
+                { if (it == 0) "No limit" else "$it MB" },
+                help = "Larger videos only get a still picture."
+            ) { onChange(config.copy(maxVideoSourceSizeMb = it)) }
+        }
+    }
+}
+
 /** Which remotes and folders get small copies. Files on this device never do. */
 @Composable
-private fun CachePlaces(config: MediaCacheConfig, onlineRemotes: List<String>, onChange: (MediaCacheConfig) -> Unit) {
+internal fun CachePlaces(config: MediaCacheConfig, onlineRemotes: List<String>, onChange: (MediaCacheConfig) -> Unit) {
     ChoiceChips(
         listOf(true, false), config.allRemotes, { onChange(config.copy(allRemotes = it)) },
         { if (it) "All online remotes" else "Only chosen places" }
@@ -328,9 +352,9 @@ private fun CurrentFolder(
     }
 }
 
-private fun backgroundText(status: BackgroundCacheStatus): String {
+internal fun backgroundText(status: BackgroundCacheStatus): String {
     if (!status.isVisible) return "Also caches visited folders and their subfolders while the app is open. The open folder goes first."
-    return "Making previews: ${status.summary}."
+    return "${status.label}: ${status.summary}."
 }
 
 private fun imageFormatName(algorithm: ImageCompressionAlgorithm): String = when (algorithm) {

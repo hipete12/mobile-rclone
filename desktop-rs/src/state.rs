@@ -3,7 +3,7 @@ use crate::external_open::{open_target, remove_opened_media, trim_open_cache};
 use crate::helpers::{
     cache_key_file_name, choose_open_strategy, file_extension_lower, is_hidden_media_cache_folder,
     is_image_entry, is_inside_media_cache_path, is_valid_remote_name, is_video_entry, join_path,
-    media_cache_dir_path, parent_path, validate_endpoint_url,
+    media_cache_dir_path, parent_path, validate_endpoint_url, LocalNames,
 };
 use crate::media_cache::{
     FolderMediaCacheManager, MediaCompressionEngine, PriorityMediaCacheScheduler, RustMediaCompressor,
@@ -48,8 +48,12 @@ pub enum AppMessage {
         path: String,
         entries: Vec<FileEntry>,
         fast_manifest: MediaCacheManifest,
+        load: u64,
     },
-    DirectoryFailed(String),
+    DirectoryFailed {
+        error: String,
+        load: u64,
+    },
     TransfersLoaded(Vec<TransferJob>),
     BatchUpdated(DesktopTransferBatch),
     TextLoaded {
@@ -58,7 +62,7 @@ pub enum AppMessage {
         content: String,
     },
     EditorSaved {
-        file_name: String,
+        saved: EditorDocument,
         close_after: bool,
     },
     StreamRegistered {
@@ -130,6 +134,49 @@ pub enum AppMessage {
     RefreshDirectory,
     RefreshRemotesAndTransfers,
     PushUndo(UndoAction),
+}
+
+/// The names in a folder in lower case, `None` when it can't be read.
+async fn names_in(backend: &dyn RcloneBackend, remote: &str, folder: &str) -> Option<HashSet<String>> {
+    let entries = backend.list(remote, folder).await.ok()?;
+    Some(entries.iter().map(|e| e.name.to_lowercase()).collect())
+}
+
+/// Many remotes ignore upper and lower case. In doubt a name is taken.
+fn is_taken(names: &Option<HashSet<String>>, name: &str) -> bool {
+    names.as_ref().map_or(true, |names| names.contains(&name.to_lowercase()))
+}
+
+/// "photo - Copy.jpg", then "photo - Copy (2).jpg" and so on.
+fn free_copy_name(entry: &FileEntry, taken: impl Fn(&str) -> bool) -> String {
+    let (stem, ext) = match entry.name.rsplit_once('.') {
+        Some((stem, ext)) if !entry.is_dir && !stem.is_empty() => (stem, format!(".{ext}")),
+        _ => (entry.name.as_str(), String::new()),
+    };
+    let first = format!("{stem} - Copy{ext}");
+    if !taken(&first) {
+        return first;
+    }
+    (2..)
+        .map(|n| format!("{stem} - Copy ({n}){ext}"))
+        .find(|name| !taken(name))
+        .unwrap_or(first)
+}
+
+/// Previews that stay on the graphics card. A screen full of them needs 10 to 50 MB.
+pub const MAX_THUMB_BYTES: usize = 256 * 1024 * 1024;
+
+/// Pictures around the shown part of the viewer's strip that get their preview loaded.
+const STRIP_WINDOW: usize = 150;
+
+/// Everything that the listed entries depend on.
+#[derive(PartialEq)]
+struct VisibleKey {
+    entries: (usize, usize),
+    search: String,
+    sort: SortOrder,
+    view: ExplorerViewMode,
+    hidden: bool,
 }
 
 /// Reversible file-explorer operations supported by `Ctrl+Z` Undo.
@@ -268,6 +315,15 @@ pub struct DesktopAppState {
     pub editor_doc: Option<EditorDocument>,
     pub is_saving_editor: bool,
 
+    /// Number of the last folder request. Answers to older ones are ignored.
+    folder_loads: u64,
+    /// Where `entries` are from.
+    shown_folder: (String, String),
+    last_visible: StdMutex<Option<(VisibleKey, Arc<Vec<FileEntry>>)>>,
+    /// The editor asks whether to save before it closes.
+    pub editor_close_asked: bool,
+    limits_turn: Arc<tokio::sync::Mutex<()>>,
+
     // Transfers & streaming state
     pub transfers: Vec<TransferJob>,
     pub batches: Vec<DesktopTransferBatch>,
@@ -297,6 +353,16 @@ pub struct DesktopAppState {
     pub decoded_thumbs: HashMap<String, Option<Arc<DecodedThumb>>>,
     pub in_flight_thumbs: HashSet<String>,
     pub pending_thumb_uploads: Vec<String>,
+    /// Shape of every picture seen in the grid, so that the layout stays when its preview is
+    /// dropped from memory.
+    pub grid_aspects: HashMap<String, f32>,
+    /// When a preview was last on or near the screen, in frames.
+    pub thumb_used: HashMap<String, u64>,
+    pub frame: u64,
+    /// Bytes of all previews on the graphics card.
+    pub thumb_bytes: usize,
+    /// How far the grid has loaded previews outside of the screen, for this list of entries.
+    pub grid_preloaded: (usize, u32, usize),
     pub use_builtin_image_viewer: bool,
     pub use_builtin_video_player: bool,
     pub video: Option<OpenVideo>,
@@ -444,9 +510,19 @@ impl DesktopAppState {
             local_picker_loading: false,
             local_picker_error: None,
             local_picker_selected: BTreeMap::new(),
+            folder_loads: 0,
+            shown_folder: Default::default(),
+            last_visible: StdMutex::new(None),
+            editor_close_asked: false,
+            limits_turn: Default::default(),
             decoded_thumbs: HashMap::new(),
             in_flight_thumbs: HashSet::new(),
             pending_thumb_uploads: Vec::new(),
+            grid_aspects: HashMap::new(),
+            thumb_used: HashMap::new(),
+            frame: 0,
+            thumb_bytes: 0,
+            grid_preloaded: (0, 0, 0),
             use_builtin_image_viewer: settings.use_builtin_image_viewer,
             use_builtin_video_player: settings.use_builtin_video_player,
             video: None,
@@ -482,14 +558,20 @@ impl DesktopAppState {
 
     /// Sets how many files upload and download at once, counted over all transfers.
     pub fn set_parallel_files(&mut self, uploads: usize, downloads: usize) {
-        let (uploads, downloads) = (clamp_parallel(uploads), clamp_parallel(downloads));
-        self.parallel_uploads.store(uploads, Ordering::Relaxed);
-        self.parallel_downloads.store(downloads, Ordering::Relaxed);
+        self.parallel_uploads.store(clamp_parallel(uploads), Ordering::Relaxed);
+        self.parallel_downloads.store(clamp_parallel(downloads), Ordering::Relaxed);
         self.persist_settings();
+        let (uploads, downloads) =
+            (Arc::clone(&self.parallel_uploads), Arc::clone(&self.parallel_downloads));
+        let turn = Arc::clone(&self.limits_turn);
         let backend = Arc::clone(&self.backend);
         let tx = self.tx.clone();
         let notify = self.on_notify.clone();
         self.rt.spawn(async move {
+            // One after the other with the numbers of that moment: the engine ends up with the last.
+            let _turn = turn.lock().await;
+            let (uploads, downloads) =
+                (uploads.load(Ordering::Relaxed), downloads.load(Ordering::Relaxed));
             if let Err(err) = backend.set_transfer_limits(uploads, downloads).await {
                 Self::emit_from(&tx, &notify, AppMessage::Error(err.to_string()));
             }
@@ -551,7 +633,26 @@ impl DesktopAppState {
         let _ = self.paths.save_settings(&settings);
     }
 
-    pub fn visible_entries(&self) -> Vec<FileEntry> {
+    /// The entries as they are listed. Drawing asks for them on every frame, so the last answer is
+    /// kept until something it depends on changes.
+    pub fn visible_entries(&self) -> Arc<Vec<FileEntry>> {
+        let depends_on = VisibleKey {
+            entries: (self.entries.as_ptr() as usize, self.entries.len()),
+            search: self.search_query.clone(),
+            sort: self.sort_order,
+            view: self.view_mode,
+            hidden: self.media_cache_config.show_hidden_cache_folders,
+        };
+        let mut last = self.last_visible.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, visible)) = last.as_ref().filter(|(key, _)| *key == depends_on) {
+            return Arc::clone(visible);
+        }
+        let visible = Arc::new(self.sorted_entries());
+        *last = Some((depends_on, Arc::clone(&visible)));
+        visible
+    }
+
+    fn sorted_entries(&self) -> Vec<FileEntry> {
         let q = self.search_query.trim().to_ascii_lowercase();
         let filtered: Vec<FileEntry> = self
             .entries
@@ -637,7 +738,14 @@ impl DesktopAppState {
         let (uploads, downloads) = (self.parallel_uploads(), self.parallel_downloads());
 
         self.rt.spawn(async move {
-            let existing_seed = paths.load_seed_or_empty();
+            let existing_seed = match paths.load_seed() {
+                Ok(seed) => seed,
+                Err(err) => {
+                    let text = format!("The key of your vault can't be read: {err}");
+                    Self::emit_from(&tx, &notify, AppMessage::InitFailed(text));
+                    return;
+                }
+            };
             let vault_path = paths.vault_path().to_string_lossy().into_owned();
             let local_root = paths.default_local_root.to_string_lossy().into_owned();
 
@@ -645,7 +753,13 @@ impl DesktopAppState {
                 Ok(init_res) => {
                     if existing_seed.trim().is_empty() && !init_res.keypair_seed_json.trim().is_empty()
                     {
-                        let _ = paths.save_seed(&init_res.keypair_seed_json);
+                        if let Err(err) = paths.save_seed(&init_res.keypair_seed_json) {
+                            // Without its key, nothing in the new vault could ever be read again.
+                            let _ = std::fs::remove_file(paths.vault_path());
+                            let text = format!("The key of your vault can't be saved: {err}");
+                            Self::emit_from(&tx, &notify, AppMessage::InitFailed(text));
+                            return;
+                        }
                     }
                     if let Err(err) = backend.set_transfer_limits(uploads, downloads).await {
                         Self::emit_from(&tx, &notify, AppMessage::Error(err.to_string()));
@@ -712,24 +826,36 @@ impl DesktopAppState {
                 }
                 AppMessage::RemotesLoaded(list) => {
                     self.remotes = list;
+                    self.leave_removed_remote();
                 }
                 AppMessage::DirectoryLoaded {
                     remote,
                     path,
                     entries,
                     fast_manifest,
+                    load,
                 } => {
-                    if remote == self.current_remote && path == self.current_path {
-                        self.entries = entries.clone();
+                    // Only the last request counts, the answers can come in any order.
+                    if load == self.folder_loads {
+                        self.shown_folder = (remote.clone(), path.clone());
+                        self.set_entries(entries.clone());
                         self.current_folder_cache_manifest = fast_manifest;
                         self.active_grid_thumb_keys.clear();
                         self.is_loading_files = false;
                         self.trigger_folder_cache_sync(&remote, &path, &entries, false);
                     }
                 }
-                AppMessage::DirectoryFailed(err) => {
-                    self.is_loading_files = false;
-                    self.error_message = Some(err);
+                AppMessage::DirectoryFailed { error, load } => {
+                    if load == self.folder_loads {
+                        // Never the files of the folder before under the name of this one.
+                        if (&self.shown_folder.0, &self.shown_folder.1)
+                            != (&self.current_remote, &self.current_path)
+                        {
+                            self.set_entries(Vec::new());
+                        }
+                        self.is_loading_files = false;
+                        self.error_message = Some(error);
+                    }
                 }
                 AppMessage::TransfersLoaded(jobs) => {
                     self.transfers = jobs;
@@ -752,18 +878,21 @@ impl DesktopAppState {
                         is_new: false,
                     });
                 }
-                AppMessage::EditorSaved {
-                    file_name,
-                    close_after,
-                } => {
+                AppMessage::EditorSaved { saved, close_after } => {
                     self.is_saving_editor = false;
-                    if close_after {
-                        self.editor_doc = None;
-                    } else if let Some(doc) = &mut self.editor_doc {
-                        doc.original_content = doc.content.clone();
+                    let open = self
+                        .editor_doc
+                        .as_mut()
+                        .filter(|doc| doc.remote == saved.remote && doc.path == saved.path);
+                    if let Some(doc) = open {
+                        // What was typed while saving isn't saved yet.
+                        doc.original_content = saved.content;
                         doc.is_new = false;
+                        if close_after && !doc.is_dirty() {
+                            self.close_editor();
+                        }
                     }
-                    self.status_message = Some(format!("Saved {}", file_name));
+                    self.status_message = Some(format!("Saved {}", saved.file_name));
                     self.refresh_current_directory();
                 }
                 AppMessage::StreamEnded { token } => {
@@ -864,6 +993,7 @@ impl DesktopAppState {
                 }
                 AppMessage::ThumbnailLoaded { cache_key, thumb } => {
                     self.in_flight_thumbs.remove(&cache_key);
+                    self.thumb_used.insert(cache_key.clone(), self.frame);
                     self.decoded_thumbs.insert(cache_key.clone(), thumb);
                     self.pending_thumb_uploads.push(cache_key);
                 }
@@ -960,8 +1090,13 @@ impl DesktopAppState {
         self.is_grid_full_screen = false;
         self.active_grid_thumb_keys.clear();
         self.active_tab = AppTab::Explorer;
+        self.grid_aspects.clear();
+        if self.current_remote != remote {
+            // Or a click would do something to files with the same names on the other remote.
+            self.set_entries(Vec::new());
+        }
         self.current_remote = remote.to_string();
-        self.current_path = path.trim().trim_matches('/').to_string();
+        self.current_path = path.trim_matches('/').to_string();
         self.selected_paths.clear();
         self.search_query.clear();
         self.load_directory(&self.current_remote.clone(), &self.current_path.clone(), false);
@@ -972,7 +1107,8 @@ impl DesktopAppState {
         self.view_mode = ExplorerViewMode::List;
         self.is_grid_full_screen = false;
         self.active_grid_thumb_keys.clear();
-        self.current_path = path.trim().trim_matches('/').to_string();
+        self.grid_aspects.clear();
+        self.current_path = path.trim_matches('/').to_string();
         self.selected_paths.clear();
         self.load_directory(&self.current_remote.clone(), &self.current_path.clone(), false);
     }
@@ -995,7 +1131,33 @@ impl DesktopAppState {
         self.media_cache_scheduler.stop_all();
     }
 
+    fn set_entries(&mut self, entries: Vec<FileEntry>) {
+        self.entries = entries;
+        self.forget_visible_entries();
+    }
+
+    fn forget_visible_entries(&self) {
+        if let Ok(mut last) = self.last_visible.lock() {
+            *last = None;
+        }
+    }
+
+    /// Opens another remote when the open one is gone.
+    fn leave_removed_remote(&mut self) {
+        if self.is_initializing || self.remotes.iter().any(|r| r.name == self.current_remote) {
+            return;
+        }
+        let next = self.remotes.iter().find(|r| r.is_default_local).or_else(|| self.remotes.first());
+        if let Some(next) = next.map(|r| r.name.clone()) {
+            let tab = self.active_tab;
+            self.open_remote(&next, "");
+            self.active_tab = tab;
+        }
+    }
+
     fn load_directory(&mut self, remote: &str, path: &str, skip_cache_reset: bool) {
+        self.folder_loads += 1;
+        let load = self.folder_loads;
         if !skip_cache_reset {
             self.folder_cache_status = None;
             self.current_folder_cache_manifest = MediaCacheManifest::default();
@@ -1023,11 +1185,13 @@ impl DesktopAppState {
                             path: path_s,
                             entries,
                             fast_manifest,
+                            load,
                         },
                     );
                 }
                 Err(err) => {
-                    Self::emit_from(&tx, &notify, AppMessage::DirectoryFailed(err.to_string()))
+                    let error = err.to_string();
+                    Self::emit_from(&tx, &notify, AppMessage::DirectoryFailed { error, load })
                 }
             }
         });
@@ -1197,6 +1361,7 @@ impl DesktopAppState {
             .peek_memory(remote, entry, target_px, cached_remote_path)
         {
             self.decoded_thumbs.insert(key.clone(), Some(hit));
+            self.thumb_used.insert(key.clone(), self.frame);
             self.pending_thumb_uploads.push(key.clone());
             return (key, true);
         }
@@ -1310,8 +1475,9 @@ impl DesktopAppState {
 
     pub fn selected_entries(&self) -> Vec<FileEntry> {
         self.visible_entries()
-            .into_iter()
+            .iter()
             .filter(|e| self.selected_paths.contains(&e.path))
+            .cloned()
             .collect()
     }
 
@@ -1382,10 +1548,10 @@ impl DesktopAppState {
             return;
         }
         let remote = self.current_remote.clone();
-        let clean_dst = dst_folder_path.trim().trim_matches('/').to_string();
+        let clean_dst = dst_folder_path.trim_matches('/').to_string();
         let mut moves: Vec<(FileEntry, String)> = Vec::new();
         for entry in entries {
-            let clean_src = entry.path.trim().trim_matches('/');
+            let clean_src = entry.path.trim_matches('/');
             // Prevent moving a folder into itself or a descendant, or moving into its own parent.
             if entry.is_dir
                 && (clean_dst == clean_src
@@ -1427,12 +1593,16 @@ impl DesktopAppState {
                 .collect();
             let _waiting = scheduler.begin_file_operation(paths).await;
             let mut moved_records: Vec<(String, String, String, String, bool)> = Vec::new();
+            let mut merged = 0usize;
             let mut first_err = None;
+            let there = names_in(&*backend, &remote, &clean_dst).await;
             for (entry, new_path) in moves {
                 match backend
                     .move_item(&remote, &entry.path, &remote, &new_path, entry.is_dir)
                     .await
                 {
+                    // Moving it back would take along what was there before.
+                    Ok(()) if is_taken(&there, &entry.name) => merged += 1,
                     Ok(()) => {
                         moved_records.push((
                             remote.clone(),
@@ -1449,8 +1619,20 @@ impl DesktopAppState {
                     }
                 }
             }
+            let count = moved_records.len() + merged;
+            if count > 0 && first_err.is_none() {
+                let undo = if merged == 0 {
+                    " (Ctrl+Z to undo)".to_string()
+                } else {
+                    format!(". {merged} replaced or joined what was there, which can't be undone")
+                };
+                Self::emit_from(
+                    &tx,
+                    &notify,
+                    AppMessage::Status(format!("Moved {count} item(s) into {dst_label}{undo}")),
+                );
+            }
             if !moved_records.is_empty() {
-                let count = moved_records.len();
                 Self::emit_from(
                     &tx,
                     &notify,
@@ -1458,16 +1640,6 @@ impl DesktopAppState {
                         items: moved_records,
                     }),
                 );
-                if first_err.is_none() {
-                    Self::emit_from(
-                        &tx,
-                        &notify,
-                        AppMessage::Status(format!(
-                            "Moved {} item(s) into {} (Ctrl+Z to undo)",
-                            count, dst_label
-                        )),
-                    );
-                }
             }
             if let Some(err) = first_err {
                 Self::emit_from(&tx, &notify, AppMessage::Error(err));
@@ -1493,7 +1665,19 @@ impl DesktopAppState {
                 UndoAction::Moved { items } => {
                     let mut restored = 0usize;
                     let mut first_err = None;
+                    let mut there = HashMap::new();
                     for (src_remote, src_path, dst_remote, dst_path, is_dir) in items.into_iter().rev() {
+                        let folder = (src_remote.clone(), parent_path(&src_path));
+                        if !there.contains_key(&folder) {
+                            let names = names_in(&*backend, &folder.0, &folder.1).await;
+                            there.insert(folder.clone(), names);
+                        }
+                        let name = src_path.rsplit('/').next().unwrap_or_default();
+                        // An unknown folder is no reason to refuse: the move reports the error.
+                        if there[&folder].is_some() && is_taken(&there[&folder], name) {
+                            first_err.get_or_insert(format!("{name} exists again in its old folder"));
+                            continue;
+                        }
                         match backend
                             .move_item(&dst_remote, &dst_path, &src_remote, &src_path, is_dir)
                             .await
@@ -1544,7 +1728,12 @@ impl DesktopAppState {
                     Err(err) => Err(format!("Undo rename failed: {}", err)),
                 },
                 UndoAction::CreatedFolder { remote, path } => {
-                    match backend.delete(&remote, &path, true).await {
+                    let removed = match backend.list(&remote, &path).await {
+                        Ok(inside) if !inside.is_empty() => Err("it isn't empty any more".to_string()),
+                        Ok(_) => backend.delete(&remote, &path, true).await.map_err(|e| e.to_string()),
+                        Err(err) => Err(err.to_string()),
+                    };
+                    match removed {
                         Ok(()) => Ok(format!("Undid new folder {}", path)),
                         Err(err) => Err(format!("Undo new folder failed: {}", err)),
                     }
@@ -1589,20 +1778,23 @@ impl DesktopAppState {
             let mut first_err = None;
             let mut moved_undo: Vec<(String, String, String, String, bool)> = Vec::new();
             let mut copied_undo: Vec<(String, String, bool)> = Vec::new();
+            let mut there = names_in(&*backend, &dst_remote, &dst_dir).await;
             for item in cb.items {
                 let mut dst_path = join_path(&dst_dir, &item.entry.name);
                 if item.remote == dst_remote && item.entry.path == dst_path {
                     if is_cut {
                         continue;
                     }
-                    // Copying into the same folder creates a "Copy of <name>" just like File Explorer.
-                    let copy_name = match item.entry.name.rsplit_once('.') {
-                        Some((stem, ext)) if !item.entry.is_dir && !stem.is_empty() => {
-                            format!("{} - Copy.{}", stem, ext)
-                        }
-                        _ => format!("{} - Copy", item.entry.name),
-                    };
-                    dst_path = join_path(&dst_dir, &copy_name);
+                    let copy = free_copy_name(&item.entry, |name| {
+                        there.as_ref().is_some_and(|names| names.contains(&name.to_lowercase()))
+                    });
+                    dst_path = join_path(&dst_dir, &copy);
+                }
+                // Undoing would also remove what was there before, so that isn't offered.
+                let name = dst_path.rsplit('/').next().unwrap_or_default().to_string();
+                let is_new = !is_taken(&there, &name);
+                if let Some(names) = &mut there {
+                    names.insert(name.to_lowercase());
                 }
                 match backend
                     .start_transfer(
@@ -1618,6 +1810,9 @@ impl DesktopAppState {
                     Ok(job) => {
                         started += 1;
                         job_ids.push(job.id);
+                        if !is_new {
+                            continue;
+                        }
                         if is_cut {
                             moved_undo.push((
                                 item.remote.clone(),
@@ -1693,6 +1888,12 @@ impl DesktopAppState {
         let notify = self.on_notify.clone();
 
         self.rt.spawn(async move {
+            let there = names_in(&*backend, &remote, &parent_path(&full_path)).await;
+            if there.is_some() && is_taken(&there, &label) {
+                let text = format!("There is already something called {label} here");
+                Self::emit_from(&tx, &notify, AppMessage::Error(text));
+                return;
+            }
             match backend.mkdir(&remote, &full_path).await {
                 Ok(()) => {
                     Self::emit_from(
@@ -1769,18 +1970,26 @@ impl DesktopAppState {
                 Ok(()) => Self::emit_from(
                     &tx,
                     &notify,
-                    AppMessage::EditorSaved {
-                        file_name: doc.file_name,
-                        close_after,
-                    },
+                    AppMessage::EditorSaved { saved: doc, close_after },
                 ),
                 Err(err) => Self::emit_from(&tx, &notify, AppMessage::Error(err.to_string())),
             }
         });
     }
 
+    /// Closes the editor and drops what isn't saved.
     pub fn close_editor(&mut self) {
         self.editor_doc = None;
+        self.editor_close_asked = false;
+    }
+
+    /// Closes the editor, after a question when there are changes to lose.
+    pub fn request_close_editor(&mut self) {
+        if self.editor_doc.as_ref().is_some_and(|doc| doc.is_dirty()) {
+            self.editor_close_asked = true;
+        } else {
+            self.close_editor();
+        }
     }
 
     pub fn rename_entry(&mut self, entry: FileEntry, new_name: &str) {
@@ -1927,7 +2136,7 @@ impl DesktopAppState {
         ) {
             return;
         }
-        for item in &mut self.batches[idx].items {
+        for item in Arc::make_mut(&mut self.batches[idx].items) {
             if matches!(
                 item.status,
                 TransferBatchItemStatus::Failed | TransferBatchItemStatus::Running
@@ -2026,6 +2235,10 @@ impl DesktopAppState {
         let mut next = 0;
         let mut ticker = tokio::time::interval(std::time::Duration::from_millis(250));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // Every update copies the list of files. With thousands of small files that would take longer
+        // than the transfer, so there are fewer updates then.
+        let pause = std::time::Duration::from_millis((100 + batch.items.len() as u64 / 20).min(2000));
+        let mut shown: Option<std::time::Instant> = None;
         let stopping =
             || cancel_flag.load(Ordering::Relaxed) || pause_flag.load(Ordering::Relaxed);
 
@@ -2041,11 +2254,12 @@ impl DesktopAppState {
                 if batch.items[idx].status == TransferBatchItemStatus::Completed {
                     continue;
                 }
-                batch.items[idx].status = TransferBatchItemStatus::Running;
-                batch.items[idx].error.clear();
-                in_flight.insert(idx, (0, batch.items[idx].size_bytes, 0.0));
+                let item = &mut Arc::make_mut(&mut batch.items)[idx];
+                item.status = TransferBatchItemStatus::Running;
+                item.error.clear();
+                in_flight.insert(idx, (0, item.size_bytes, 0.0));
 
-                let item = batch.items[idx].clone();
+                let item = item.clone();
                 let backend = Arc::clone(&backend);
                 let transfer_id = format!("{}#{}", batch.id, idx);
                 let (src_remote, dst_remote) = (batch.src_remote.clone(), batch.dst_remote.clone());
@@ -2094,7 +2308,8 @@ impl DesktopAppState {
             if running.is_empty() {
                 break;
             }
-            if next > started {
+            if next > started && shown.map_or(true, |t| t.elapsed() >= pause) {
+                shown = Some(std::time::Instant::now());
                 Self::show_active_files(&mut batch, &in_flight, pres_verb);
                 Self::emit_from(&tx, &notify, AppMessage::BatchUpdated(batch.clone()));
             }
@@ -2103,7 +2318,7 @@ impl DesktopAppState {
                 Some(done) = running.join_next() => {
                     let Ok((idx, res)) = done else { continue };
                     in_flight.remove(&idx);
-                    let item = &mut batch.items[idx];
+                    let item = &mut Arc::make_mut(&mut batch.items)[idx];
                     match res {
                         Ok(moved) => {
                             item.status = TransferBatchItemStatus::Completed;
@@ -2141,14 +2356,18 @@ impl DesktopAppState {
                     }
                 }
             }
-            Self::show_active_files(&mut batch, &in_flight, pres_verb);
-            Self::emit_from(&tx, &notify, AppMessage::BatchUpdated(batch.clone()));
+            if shown.map_or(true, |t| t.elapsed() >= pause) {
+                shown = Some(std::time::Instant::now());
+                Self::show_active_files(&mut batch, &in_flight, pres_verb);
+                Self::emit_from(&tx, &notify, AppMessage::BatchUpdated(batch.clone()));
+            }
         }
         // Only left over when a transfer task crashed.
         for idx in in_flight.into_keys() {
-            batch.items[idx].status = TransferBatchItemStatus::Failed;
-            batch.items[idx].error = "The transfer stopped unexpectedly".to_string();
-            batch.last_error = batch.items[idx].error.clone();
+            let item = &mut Arc::make_mut(&mut batch.items)[idx];
+            item.status = TransferBatchItemStatus::Failed;
+            item.error = "The transfer stopped unexpectedly".to_string();
+            batch.last_error = item.error.clone();
             batch.failed_files += 1;
         }
 
@@ -2299,7 +2518,7 @@ impl DesktopAppState {
             speed_bytes_per_sec: 0.0,
             only_changed,
             unchanged_files: 0,
-            items: Vec::new(),
+            items: Arc::default(),
         };
         self.upsert_batch(initial.clone());
         self.status_message = Some(format!("Preparing upload for \"{}\"…", title));
@@ -2394,7 +2613,7 @@ impl DesktopAppState {
             }
             prepared.total_files = items.len();
             prepared.total_bytes = total_bytes;
-            prepared.items = items;
+            prepared.items = Arc::new(items);
             prepared.status = TransferBatchStatus::Running;
             prepared.status_detail = format!("Uploading 0/{} file(s)…", prepared.total_files);
             Self::emit_from(&tx, &notify, AppMessage::BatchUpdated(prepared.clone()));
@@ -2405,7 +2624,7 @@ impl DesktopAppState {
     }
 
     pub fn load_local_picker_dir(&mut self, path: &str) {
-        self.local_picker_path = path.trim().trim_matches('/').to_string();
+        self.local_picker_path = path.trim_matches('/').to_string();
         self.local_picker_loading = true;
         self.local_picker_error = None;
         let path_s = self.local_picker_path.clone();
@@ -2555,7 +2774,7 @@ impl DesktopAppState {
             speed_bytes_per_sec: 0.0,
             only_changed: false,
             unchanged_files: 0,
-            items: Vec::new(),
+            items: Arc::default(),
         };
         self.upsert_batch(initial.clone());
         self.status_message = Some(format!("Preparing download for \"{}\"…", title));
@@ -2569,13 +2788,14 @@ impl DesktopAppState {
             let mut items = Vec::<DesktopBatchItem>::new();
             let mut dirs_to_create = Vec::<PathBuf>::new();
             let mut total_bytes = 0i64;
+            let mut root_names = LocalNames::default();
 
             for root in entries {
                 if cancel_flag.load(Ordering::Relaxed) {
                     break;
                 }
                 if root.is_dir {
-                    let root_dest = dest_root.join(&root.name);
+                    let root_dest = dest_root.join(root_names.free(&root.name));
                     dirs_to_create.push(root_dest.clone());
                     let mut stack = vec![(root.path.clone(), root_dest)];
                     while let Some((dir_remote_path, dir_local_path)) = stack.pop() {
@@ -2589,8 +2809,9 @@ impl DesktopAppState {
                                     .filter(|c| !is_hidden_media_cache_folder(c))
                                     .collect::<Vec<_>>();
                                 sorted.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+                                let mut names = LocalNames::default();
                                 for child in sorted {
-                                    let child_local = dir_local_path.join(&child.name);
+                                    let child_local = dir_local_path.join(names.free(&child.name));
                                     if child.is_dir {
                                         dirs_to_create.push(child_local.clone());
                                         stack.push((child.path, child_local));
@@ -2624,7 +2845,7 @@ impl DesktopAppState {
                         }
                     }
                 } else {
-                    let local_dest = dest_root.join(&root.name);
+                    let local_dest = dest_root.join(root_names.free(&root.name));
                     total_bytes += root.size.max(0);
                     items.push(DesktopBatchItem {
                         index: items.len(),
@@ -2654,7 +2875,7 @@ impl DesktopAppState {
             let mut prepared = initial;
             prepared.total_files = items.len();
             prepared.total_bytes = total_bytes;
-            prepared.items = items;
+            prepared.items = Arc::new(items);
             prepared.status = TransferBatchStatus::Running;
             prepared.status_detail = format!("Downloading 0/{} file(s)…", prepared.total_files);
             Self::emit_from(&tx, &notify, AppMessage::BatchUpdated(prepared.clone()));
@@ -2833,8 +3054,9 @@ impl DesktopAppState {
     pub fn open_image_viewer(&mut self, entry: FileEntry, force_original: bool) {
         let visible = self.visible_entries();
         let mut images: Vec<FileEntry> = visible
-            .into_iter()
+            .iter()
             .filter(|e| !e.is_dir && is_image_entry(e))
+            .cloned()
             .collect();
         if images.is_empty() {
             images.push(entry.clone());
@@ -2852,7 +3074,7 @@ impl DesktopAppState {
         self.image_viewer = Some(ImageViewerState {
             remote: self.current_remote.clone(),
             folder_path: self.current_path.clone(),
-            entries: images,
+            entries: Arc::new(images),
             current_index: start_idx,
             prefer_cached,
             force_original_paths: forced,
@@ -3046,20 +3268,23 @@ impl DesktopAppState {
 
         self.rt.spawn(async move {
             let total = viewer.entries.len();
-            let mut processed: HashSet<String> = HashSet::with_capacity(total);
+            let mut processed: HashSet<usize> = HashSet::new();
             while processed.len() < total {
                 if gen_ref.load(Ordering::Relaxed) != gen {
                     break;
                 }
                 let focus = focus_ref.load(Ordering::Relaxed).min(total.saturating_sub(1));
-                let next_idx = (0..total)
-                    .filter(|i| !processed.contains(&viewer.entries[*i].path))
-                    .min_by_key(|i| i.abs_diff(focus));
+                // Far away previews may be dropped from memory, and are loaded again on the way back.
+                processed.retain(|i| i.abs_diff(focus) <= STRIP_WINDOW * 4);
+                let window = focus.saturating_sub(STRIP_WINDOW)..total.min(focus + STRIP_WINDOW + 1);
+                let next_idx =
+                    window.filter(|i| !processed.contains(i)).min_by_key(|i| i.abs_diff(focus));
                 let Some(idx) = next_idx else {
-                    break;
+                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                    continue;
                 };
                 let entry = &viewer.entries[idx];
-                processed.insert(entry.path.clone());
+                processed.insert(idx);
 
                 let cached_thumb_path = media_mgr.get_cached_thumbnail_path(
                     &viewer.remote,

@@ -188,4 +188,28 @@ class RcloneConfigHelperTest {
         assertEquals("Photos/.img", RcloneConfigHelper.mediaCacheDirPath("Photos"))
         assertEquals(".img", RcloneConfigHelper.mediaCacheDirPath(""))
     }
+
+    @Test
+    fun documentIdsOfOtherAppsStayInTheirFolder() {
+        for (id in listOf("cloud::granted/../secret", "cloud::..", "cloud::a/./b")) {
+            assertTrue(id, runCatching { RcloneConfigHelper.decodeDocumentId(id) }.isFailure)
+        }
+        assertEquals("cloud" to "a..b/...", RcloneConfigHelper.decodeDocumentId("cloud::a..b/..."))
+    }
+
+    @Test
+    fun pathsKeepTheSpacesOfNames() {
+        assertEquals(" Trip /note .txt", RcloneConfigHelper.joinPath(" Trip ", "note .txt"))
+        assertEquals(" Trip ", RcloneConfigHelper.parentPath(" Trip /note .txt"))
+    }
+
+    @Test
+    fun namesForThisPhone() {
+        assertEquals("a_b_c_.txt", RcloneConfigHelper.localFileName("a:b?c*.txt"))
+        assertEquals("Ferien 🏖️.jpg", RcloneConfigHelper.localFileName("Ferien 🏖️.jpg"))
+        assertEquals("_", RcloneConfigHelper.localFileName(".."))
+        assertEquals("a (2).txt", RcloneConfigHelper.freeName("a.txt", setOf("a.txt", "a (1).txt")))
+        assertEquals(".env (1)", RcloneConfigHelper.freeName(".env", setOf(".env")))
+        assertEquals("b", RcloneConfigHelper.freeName("b", setOf("a")))
+    }
 }

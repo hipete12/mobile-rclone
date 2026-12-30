@@ -46,10 +46,19 @@ class FolderMediaCacheManagerTest {
             delegate.files.getOrPut(remote) { linkedMapOf() }[path.trim('/')] = null
         }
 
+        /** Reading a path that ends like this fails, as with a bad connection. */
+        @Volatile
+        var unreachable: String? = null
+
+        private fun reach(path: String) {
+            if (unreachable?.let(path::endsWith) == true) throw RcloneException("read tcp: connection reset by peer")
+        }
+
         /** Conversions run at the same time, the maps of the fake are not made for that. */
         private val gate = Mutex()
 
         override suspend fun list(remote: String, path: String): List<FileEntry> = gate.withLock {
+            reach(path)
             val map = delegate.files[remote] ?: throw RcloneException("remote $remote not found")
             val clean = path.trim('/')
             map.entries.mapNotNull { (p, data) ->
@@ -84,7 +93,7 @@ class FolderMediaCacheManagerTest {
         override suspend fun stat(remote: String, path: String) = gate.withLock { delegate.stat(remote, path) }
 
         override suspend fun readText(remote: String, path: String, maxBytes: Long) =
-            gate.withLock { delegate.readText(remote, path, maxBytes) }
+            gate.withLock { reach(path); delegate.readText(remote, path, maxBytes) }
 
         override suspend fun writeText(remote: String, path: String, content: String) =
             gate.withLock { delegate.writeText(remote, path, content) }
@@ -747,6 +756,22 @@ class FolderMediaCacheManagerTest {
 
         val paths get() = backend.paths("cloud")
 
+        /** Opens the app again: a new manager without memory, on the same storage and phone. */
+        suspend fun conversionsAfterRestart(folder: String, retry: Boolean = false): Int {
+            val before = engine.calls.get()
+            val entries = backend.unreachable.let { failing ->
+                backend.unreachable = null
+                backend.list("cloud", folder).also { backend.unreachable = failing }
+            }
+            FolderMediaCacheManager(backend, engine, workRoot, ioDispatcher = Dispatchers.IO)
+                .syncFolder("cloud", folder, entries, MediaCacheConfig(enabled = true), retry)
+            return engine.calls.get() - before
+        }
+
+        fun setDates(millis: Long) {
+            for (path in paths.filter { ".img" !in it }) backend.modTimes["cloud::$path"] = millis
+        }
+
         suspend fun open(folder: String) = scheduler.openFolder("cloud", folder, backend.list("cloud", folder))
 
         suspend fun waitFor(what: String, done: () -> Boolean) {
@@ -864,6 +889,10 @@ class FolderMediaCacheManagerTest {
     fun convertsSeveralFilesAtOnceAndCountsAllFoldersTogether() {
         withRig(numbered("a", 9) + numbered("a/b", 5) + numbered("a/c", 4), 25) {
             open("a")
+            waitFor("start") { engine.calls.get() > 0 }
+            assertEquals("Making previews", scheduler.backgroundStatus.value.label)
+            waitFor("other folders") { scheduler.backgroundStatus.value.elsewhere }
+            assertTrue(scheduler.backgroundStatus.value.processedFiles >= 9)
             waitUntilIdle()
             assertEquals("the default", 3, engine.most.get())
             val status = scheduler.backgroundStatus.value
@@ -895,5 +924,47 @@ class FolderMediaCacheManagerTest {
         waitUntilIdle()
         assertEquals("nothing is converted twice", 12, engine.calls.get())
         assertEquals(12, scheduler.backgroundStatus.value.totalFiles)
+    }
+
+    @Test
+    fun copiesStayWhenAnotherConnectionReportsOtherDates() = withRig(numbered("a", 4), 1) {
+        open("a")
+        waitUntilIdle()
+        // The upload date, a date in another time zone, and none at all.
+        for (date in listOf(1_650_000_000_000L, 7_205_000L, 0L)) {
+            setDates(date)
+            assertEquals("date $date", 0, conversionsAfterRestart("a"))
+        }
+        // Files that were changed after their copy was made get a new one.
+        setDates(System.currentTimeMillis() + 60_000)
+        assertEquals(4, conversionsAfterRestart("a"))
+    }
+
+    @Test
+    fun aFailedLookupDoesNotCountAsAnEmptyCache() = withRig(numbered("a", 4), 1) {
+        open("a")
+        waitUntilIdle()
+        val before = paths
+        for (unreachable in listOf("a/.img", ".manifest.json")) {
+            // The date rules out that the copies are found again without the manifest.
+            setDates(1_710_000_000_000L)
+            backend.unreachable = unreachable
+            assertEquals(unreachable, 0, conversionsAfterRestart("a"))
+            backend.unreachable = null
+            assertEquals(before, paths)
+        }
+        assertEquals(0, conversionsAfterRestart("a"))
+    }
+
+    @Test
+    fun filesThatCannotBeConvertedAreNotTriedAtEveryStart() = withRig(listOf("a/clip.mp4"), 1) {
+        // The engine of the rig can't read videos. It gets a second try, in case it was only a hiccup.
+        for (expected in listOf(1, 2, 2, 2)) {
+            conversionsAfterRestart("a")
+            assertEquals(expected, backend.downloadCalls.size)
+        }
+        // Asking for it tries again.
+        conversionsAfterRestart("a", retry = true)
+        assertEquals(3, backend.downloadCalls.size)
     }
 }

@@ -538,7 +538,7 @@ fn overall_progress(ui: &mut Ui, bg: &BackgroundCacheStatus) {
     let state = match bg.paused {
         Some(reason) => reason.label(),
         None if bg.is_scanning => "Looking for more",
-        None => "Making previews",
+        None => bg.label(),
     };
     split_row(
         ui,

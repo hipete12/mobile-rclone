@@ -3,6 +3,7 @@ package com.mobilerclone
 import android.Manifest
 import android.content.ActivityNotFoundException
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Color
 import android.net.Uri
 import android.os.Build
@@ -53,6 +54,7 @@ import com.mobilerclone.ui.RemotesScreen
 import com.mobilerclone.ui.SessionNavSnapshot
 import com.mobilerclone.ui.SortOrder
 import com.mobilerclone.ui.TextEditorScreen
+import com.mobilerclone.ui.SettingsScreen
 import com.mobilerclone.ui.TransfersScreen
 import com.mobilerclone.ui.UiEvent
 import com.mobilerclone.ui.theme.AppThemeMode
@@ -80,7 +82,7 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
 
         val app = application as MobileRcloneApp
-        val prefs = app.getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+        val prefs = app.getSharedPreferences(MobileRcloneApp.PREFS_NAME, MODE_PRIVATE)
         val savedGridConfig = GridViewConfig(
             columns = prefs.getInt(KEY_GRID_COLUMNS, GridViewConfig.DEFAULT_COLUMNS),
             spacingDp = prefs.getInt(KEY_GRID_SPACING_DP, GridViewConfig.DEFAULT_SPACING_DP),
@@ -141,6 +143,8 @@ class MainActivity : ComponentActivity() {
                         .apply()
                 },
                 uploadQueueManager = app.uploadQueueManager,
+                initialTransferLimits = app.transferLimits,
+                onTransferLimitsChanged = { limits -> app.transferLimits = limits },
                 initialUseBuiltinImageViewer = savedUseBuiltinImageViewer,
                 onUseBuiltinImageViewerChanged = { enabled ->
                     prefs.edit().putBoolean(KEY_USE_BUILTIN_IMAGE_VIEWER, enabled).apply()
@@ -275,11 +279,22 @@ class MainActivity : ComponentActivity() {
         super.onDestroy()
     }
 
+    /** Before Android 11, a normal permission is enough for the files on the phone. */
+    private val storagePermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        when {
+            granted -> controller.refreshCurrentDirectory()
+            // Android does not ask again.
+            !shouldShowRequestPermissionRationale(Manifest.permission.WRITE_EXTERNAL_STORAGE) -> startActivity(
+                Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName"))
+            )
+        }
+    }
+
     private fun hasAllFilesAccess(): Boolean {
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             Environment.isExternalStorageManager()
         } else {
-            true
+            checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
         }
     }
 
@@ -292,6 +307,8 @@ class MainActivity : ComponentActivity() {
             runCatching { startActivity(intent) }.onFailure {
                 startActivity(Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION))
             }
+        } else {
+            storagePermission.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
         }
     }
 
@@ -395,7 +412,6 @@ class MainActivity : ComponentActivity() {
     }
 
     companion object {
-        private const val PREFS_NAME = "mobile_rclone_prefs"
         private const val KEY_GRID_COLUMNS = "grid_columns"
         private const val KEY_GRID_SPACING_DP = "grid_spacing_dp"
         private const val KEY_GRID_SHOW_LABELS = "grid_show_labels"
@@ -550,12 +566,12 @@ internal fun MobileRcloneRoot(
         }
     }
 
-    // Handle Android Back button cleanly inside progress detail, image viewer, explorer folders, fullscreen grid, and editor.
+    // Handle Android Back button cleanly inside progress detail, image viewer, explorer folders and fullscreen grid.
+    // The text editor has its own handler, which asks before it drops changes.
     BackHandler(
         enabled = state.progressDetailTarget != null ||
             state.imageViewer != null ||
             state.videoPlayer != null ||
-            state.editorDoc != null ||
             isImmersiveGrid ||
             (state.activeTab == AppTab.EXPLORER && state.currentPath.isNotEmpty())
     ) {
@@ -563,7 +579,6 @@ internal fun MobileRcloneRoot(
             state.progressDetailTarget != null -> controller.closeProgressDetail()
             state.videoPlayer != null -> controller.closeVideoPlayer()
             state.imageViewer != null -> controller.closeImageViewer()
-            state.editorDoc != null -> controller.closeEditor()
             state.activeTab == AppTab.EXPLORER && state.currentPath.isNotEmpty() -> controller.navigateUp()
             isImmersiveGrid -> controller.setGridFullScreen(false)
         }
@@ -647,6 +662,7 @@ internal fun MobileRcloneRoot(
                 state = state,
                 controller = controller
             )
+            AppTab.SETTINGS -> SettingsScreen(state, controller)
         }
     }
 
@@ -657,7 +673,7 @@ internal fun MobileRcloneRoot(
             controller = controller,
             onOpenCacheSettings = {
                 controller.closeProgressDetail()
-                controller.selectTab(AppTab.EXPLORER)
+                controller.selectTab(AppTab.SETTINGS)
             },
             onDismiss = { controller.closeProgressDetail() }
         )

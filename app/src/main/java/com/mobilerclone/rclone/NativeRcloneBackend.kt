@@ -1,7 +1,5 @@
 package com.mobilerclone.rclone
 
-import com.mobilerclone.cache.MediaCacheConfig
-import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
@@ -34,42 +32,34 @@ class NativeRcloneBackend : RcloneBackend {
         encodeDefaults = true
     }
 
-    /**
-     * For calls that last as long as a file transfer. They get threads in addition to the shared
-     * ones of [Dispatchers.IO], so that many transfers leave some for browsing and cancelling.
-     */
-    private val transferThreads = Dispatchers.IO.limitedParallelism(MediaCacheConfig.MAX_PARALLEL_JOBS + 16)
+    private val started = StartedCalls(::callNative)
 
-    private suspend inline fun <reified T> call(
-        method: String,
-        payload: JsonObject = JsonObject(emptyMap()),
-        dispatcher: CoroutineDispatcher = Dispatchers.IO
-    ): T =
-        withContext(dispatcher) {
-            RcloneNative.ensureLoaded()
-            val raw = RcloneNative.callJson(method, json.encodeToString(payload))
-            val env = json.decodeFromString<RpcEnvelope>(raw)
-            if (!env.ok) {
-                throw RcloneException(env.error ?: "Unknown error in $method")
-            }
-            val data = env.data ?: throw RcloneException("Missing response data in $method")
-            json.decodeFromJsonElement(data)
-        }
+    private fun callNative(method: String, payload: String): String {
+        RcloneNative.ensureLoaded()
+        return RcloneNative.callJson(method, payload)
+    }
 
-    private suspend fun callRaw(
-        method: String,
-        payload: JsonObject = JsonObject(emptyMap()),
-        dispatcher: CoroutineDispatcher = Dispatchers.IO
-    ): JsonElement =
-        withContext(dispatcher) {
-            RcloneNative.ensureLoaded()
-            val raw = RcloneNative.callJson(method, json.encodeToString(payload))
-            val env = json.decodeFromString<RpcEnvelope>(raw)
-            if (!env.ok) {
-                throw RcloneException(env.error ?: "Unknown error in $method")
-            }
-            env.data ?: JsonObject(emptyMap())
-        }
+    private suspend inline fun <reified T> call(method: String, payload: JsonObject = JsonObject(emptyMap())): T {
+        val raw = withContext(Dispatchers.IO) { callNative(method, json.encodeToString(payload)) }
+        return json.decodeFromJsonElement(open(method, raw) ?: throw RcloneException("Missing response data in $method"))
+    }
+
+    private suspend fun callRaw(method: String, payload: JsonObject = JsonObject(emptyMap())): JsonElement {
+        val raw = withContext(Dispatchers.IO) { callNative(method, json.encodeToString(payload)) }
+        return open(method, raw) ?: JsonObject(emptyMap())
+    }
+
+    /** For calls that last as long as a file transfer. */
+    private suspend fun callLong(method: String, payload: JsonObject): JsonElement {
+        val raw = started.call(method, json.encodeToString(payload))
+        return open(method, raw) ?: JsonObject(emptyMap())
+    }
+
+    private fun open(method: String, raw: String): JsonElement? {
+        val env = json.decodeFromString<RpcEnvelope>(raw)
+        if (!env.ok) throw RcloneException(env.error ?: "Unknown error in $method")
+        return env.data
+    }
 
     override suspend fun init(vaultPath: String, keypairSeedJson: String, defaultLocalRoot: String): InitResult =
         call(
@@ -312,7 +302,7 @@ class NativeRcloneBackend : RcloneBackend {
         transferId: String = "",
         hiddenFromList: Boolean = false
     ): Long {
-        val el = callRaw(
+        val el = callLong(
             "download_local",
             buildJsonObject {
                 put("remote", remote)
@@ -321,8 +311,7 @@ class NativeRcloneBackend : RcloneBackend {
                 if (trackTransfer) put("track_transfer", true)
                 if (transferId.isNotBlank()) put("transfer_id", transferId)
                 if (hiddenFromList) put("hidden_from_list", true)
-            },
-            transferThreads
+            }
         )
         return el.jsonObject["bytes"]?.jsonPrimitive?.long ?: 0L
     }
@@ -354,7 +343,7 @@ class NativeRcloneBackend : RcloneBackend {
         path: String,
         transferId: String,
         hiddenFromList: Boolean
-    ): Boolean = call<UploadResult>(
+    ): Boolean = callLong(
         "upload_local",
         buildJsonObject {
             put("local_path", localPath)
@@ -364,9 +353,8 @@ class NativeRcloneBackend : RcloneBackend {
             put("only_if_different", true)
             if (transferId.isNotBlank()) put("transfer_id", transferId)
             if (hiddenFromList) put("hidden_from_list", true)
-            },
-            transferThreads
-    ).uploaded
+        }
+    ).let { json.decodeFromJsonElement<UploadResult>(it) }.uploaded
 
     private suspend fun uploadLocalInternal(
         localPath: String,
@@ -376,7 +364,7 @@ class NativeRcloneBackend : RcloneBackend {
         transferId: String = "",
         hiddenFromList: Boolean = false
     ) {
-        callRaw(
+        callLong(
             "upload_local",
             buildJsonObject {
                 put("local_path", localPath)
@@ -385,8 +373,7 @@ class NativeRcloneBackend : RcloneBackend {
                 if (trackTransfer) put("track_transfer", true)
                 if (transferId.isNotBlank()) put("transfer_id", transferId)
                 if (hiddenFromList) put("hidden_from_list", true)
-            },
-            transferThreads
+            }
         )
     }
 
@@ -456,6 +443,16 @@ class NativeRcloneBackend : RcloneBackend {
 
     override suspend fun clearFinishedTransfers() {
         callRaw("clear_finished_transfers")
+    }
+
+    override suspend fun setTransferLimits(limits: TransferLimits) {
+        callRaw(
+            "set_transfer_limits",
+            buildJsonObject {
+                put("uploads", limits.uploads)
+                put("downloads", limits.downloads)
+            }
+        )
     }
 
     override suspend fun generateSecret(bits: Int): GeneratedSecret =

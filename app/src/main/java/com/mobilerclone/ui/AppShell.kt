@@ -20,7 +20,9 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Cloud
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.outlined.Folder
+import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.CircularProgressIndicator
@@ -53,6 +55,7 @@ import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.mobilerclone.ui.components.AppIcons
@@ -72,11 +75,12 @@ val LocalSnackbarSpace = compositionLocalOf { 0.dp }
 private enum class Destination(val tab: AppTab, val label: String, val icon: ImageVector, val selectedIcon: ImageVector) {
     FILES(AppTab.EXPLORER, "Files", Icons.Outlined.Folder, AppIcons.Folder),
     REMOTES(AppTab.REMOTES, "Remotes", AppIcons.Remote, Icons.Filled.Cloud),
-    TRANSFERS(AppTab.TRANSFERS, "Transfers", AppIcons.Transfers, AppIcons.Transfers)
+    TRANSFERS(AppTab.TRANSFERS, "Transfers", AppIcons.Transfers, AppIcons.Transfers),
+    SETTINGS(AppTab.SETTINGS, "Settings", Icons.Outlined.Settings, Icons.Filled.Settings)
 }
 
 /**
- * Navigation around the three main screens: a bar at the bottom, or a rail at the side on wide windows.
+ * Navigation around the main screens: a bar at the bottom, or a rail at the side on wide windows.
  * [content] is laid out between them, clear of the navigation bar, side cutouts and the keyboard; its
  * top bar has to extend under the status bar itself. [immersive] hides all of it.
  */
@@ -151,8 +155,15 @@ private fun DestinationIcon(destination: Destination, selected: Boolean, transfe
 }
 
 @Composable
-private fun DestinationLabel(destination: Destination) =
-    Text(destination.label, maxLines = 1, overflow = TextOverflow.Ellipsis)
+private fun DestinationLabel(destination: Destination) {
+    // Four names side by side on a narrow phone with large text would be cut off.
+    val narrow = LocalConfiguration.current.screenWidthDp < 360
+    val density = LocalDensity.current
+    val scale = if (narrow) density.fontScale.coerceAtMost(1.1f) else density.fontScale
+    CompositionLocalProvider(LocalDensity provides Density(density.density, scale)) {
+        Text(destination.label, maxLines = 1, overflow = TextOverflow.Ellipsis)
+    }
+}
 
 @Composable
 private fun BottomBar(activeTab: AppTab, transfers: Int, onSelectTab: (AppTab) -> Unit) {

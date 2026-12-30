@@ -122,6 +122,8 @@ struct FakeBackend {
     state: Mutex<InMemoryRemote>,
     /// Tracked uploads running now, and the most seen at once.
     uploads: Mutex<(usize, usize)>,
+    /// Reading a path that ends like this fails, as with a bad connection.
+    unreachable: Mutex<Option<&'static str>>,
 }
 
 impl FakeBackend {
@@ -129,6 +131,16 @@ impl FakeBackend {
         Self {
             state: Mutex::new(InMemoryRemote::default()),
             uploads: Mutex::new((0, 0)),
+            unreachable: Mutex::new(None),
+        }
+    }
+
+    fn reach(&self, path: &str) -> BackendResult<()> {
+        match *self.unreachable.lock().unwrap() {
+            Some(end) if path.ends_with(end) => {
+                Err(BackendError::Remote("read tcp: connection reset by peer".to_string()))
+            }
+            _ => Ok(()),
         }
     }
 }
@@ -181,6 +193,7 @@ impl RcloneBackend for FakeBackend {
         Ok(0)
     }
     async fn list(&self, remote: &str, path: &str) -> BackendResult<Vec<FileEntry>> {
+        self.reach(path)?;
         Ok(self.state.lock().unwrap().list_entries(remote, path))
     }
     async fn stat(&self, remote: &str, path: &str) -> BackendResult<FileEntry> {
@@ -200,6 +213,7 @@ impl RcloneBackend for FakeBackend {
         Err(BackendError::Remote("not found".to_string()))
     }
     async fn read_text(&self, remote: &str, path: &str, _: i64) -> BackendResult<String> {
+        self.reach(path)?;
         let st = self.state.lock().unwrap();
         let key = InMemoryRemote::key(remote, path);
         let (bytes, _) = st
@@ -666,7 +680,7 @@ async fn thumbnail_cache_prefers_img_cache_persists_l2_and_blocks_traversal() {
         cache_dir.path(),
         Some(local_root.path().to_path_buf()),
         2,
-        16,
+        16 * 1024 * 1024,
         8 * 1024 * 1024,
     );
 
@@ -692,7 +706,7 @@ async fn thumbnail_cache_prefers_img_cache_persists_l2_and_blocks_traversal() {
         cache_dir.path(),
         Some(local_root.path().to_path_buf()),
         2,
-        16,
+        16 * 1024 * 1024,
         8 * 1024 * 1024,
     );
     let thumb2 = thumb_cache_2
@@ -1126,7 +1140,7 @@ fn uploads_run_in_parallel_up_to_the_setting_and_survive_a_pause() {
             Arc::clone(&backend),
             paths.clone(),
             rt.handle().clone(),
-            Arc::new(ThumbnailCache::new(Arc::clone(&backend), &paths.cache_dir, None, 2, 16, 1024)),
+            Arc::new(ThumbnailCache::new(Arc::clone(&backend), &paths.cache_dir, None, 2, 1 << 24, 1024)),
             Arc::new(FolderMediaCacheManager::new(
                 Arc::clone(&backend),
                 Arc::new(StubCompressor::default()),
@@ -1418,6 +1432,11 @@ async fn converts_several_files_at_once_and_reports_one_progress_for_all_folders
         let reports = rig.reports.lock().unwrap();
         let last = reports.last().unwrap();
         assert_eq!((last.processed_files, last.total_files), (18, 18));
+        // The folder itself comes first, then it says that the rest is for other ones.
+        let working = |s: &&BackgroundCacheStatus| s.is_running && s.total_files > 0;
+        let elsewhere: Vec<bool> = reports.iter().filter(working).map(|s| s.elsewhere).collect();
+        assert!(!elsewhere[0] && *elsewhere.last().unwrap() && elsewhere.is_sorted(), "{elsewhere:?}");
+        assert!(reports.iter().filter(working).all(|s| s.processed_files >= 9 || !s.elsewhere));
         assert!(reports.iter().all(|s| s.processed_files <= s.total_files));
         assert!(reports.windows(2).all(|w| w[0].processed_files <= w[1].processed_files));
     }
@@ -1451,4 +1470,74 @@ async fn transfers_and_videos_pause_the_work_and_it_continues_afterwards() {
     assert_eq!(rig.compressor.calls.load(Ordering::SeqCst), 12, "nothing is converted twice");
     let report = rig.reports.lock().unwrap().last().cloned().unwrap();
     assert_eq!((report.processed_files, report.total_files), (12, 12));
+}
+
+/// Opens the app again: a new manager without memory, on the same storage and the same computer.
+async fn sync_after_restart(rig: &CacheRig, folder: &str, retry: bool) -> usize {
+    let before = rig.compressor.calls.load(Ordering::SeqCst);
+    let manager = FolderMediaCacheManager::new(
+        Arc::clone(&rig.backend) as Arc<dyn RcloneBackend>,
+        Arc::clone(&rig.compressor) as Arc<dyn MediaCompressionEngine>,
+        rig._work.path(),
+        None,
+    );
+    let entries = rig.backend.state.lock().unwrap().list_entries("cloud", folder);
+    let stop = Arc::new(AtomicBool::new(false));
+    manager.sync_folder("cloud", folder, &entries, &caching(), retry, stop, |_| {}, |_| {}).await;
+    rig.compressor.calls.load(Ordering::SeqCst) - before
+}
+
+fn set_dates(rig: &CacheRig, millis: i64) {
+    let mut st = rig.backend.state.lock().unwrap();
+    st.files.iter_mut().filter(|(k, _)| !k.contains(".img")).for_each(|(_, f)| f.1 = millis);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn copies_stay_when_another_connection_reports_other_dates() {
+    let rig = CacheRig::new(&numbered("a", 4), 1, caching());
+    rig.open("a");
+    rig.wait_until_idle().await;
+    // The upload date, a date in another time zone, and none at all.
+    for date in [1_650_000_000_000, 1_600_000_000_000 - 7_200_000, 0] {
+        set_dates(&rig, date);
+        assert_eq!(sync_after_restart(&rig, "a", false).await, 0, "date {date}");
+    }
+    // Files that were changed after their copy was made get a new one.
+    set_dates(&rig, chrono::Utc::now().timestamp_millis() + 60_000);
+    assert_eq!(sync_after_restart(&rig, "a", false).await, 4);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_lookup_does_not_count_as_an_empty_cache() {
+    let rig = CacheRig::new(&numbered("a", 4), 1, caching());
+    rig.open("a");
+    rig.wait_until_idle().await;
+    let before = rig.files();
+    for unreachable in ["a/.img", MEDIA_CACHE_MANIFEST_NAME] {
+        // The date rules out that the copies are found again without the manifest.
+        set_dates(&rig, 1_710_000_000_000);
+        *rig.backend.unreachable.lock().unwrap() = Some(unreachable);
+        assert_eq!(sync_after_restart(&rig, "a", false).await, 0, "{unreachable}");
+        rig.open("a");
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        *rig.backend.unreachable.lock().unwrap() = None;
+        assert_eq!(rig.compressor.calls.load(Ordering::SeqCst), 4, "{unreachable}");
+        assert_eq!(rig.files(), before);
+    }
+    assert_eq!(sync_after_restart(&rig, "a", false).await, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn files_that_cannot_be_converted_are_not_tried_at_every_start() {
+    // The compressor of the rig can't read videos.
+    let rig = CacheRig::new(&["a/clip.mp4".to_string()], 1, caching());
+    let downloads = || rig.backend.state.lock().unwrap().download_calls.load(Ordering::SeqCst);
+    // A second try, in case it was only a hiccup.
+    for expected in [1, 2, 2, 2] {
+        sync_after_restart(&rig, "a", false).await;
+        assert_eq!(downloads(), expected);
+    }
+    // Asking for it tries again.
+    sync_after_restart(&rig, "a", true).await;
+    assert_eq!(downloads(), 3);
 }

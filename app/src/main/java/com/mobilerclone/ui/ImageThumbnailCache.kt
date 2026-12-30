@@ -304,7 +304,7 @@ open class ThumbnailCacheCore<T : Any>(
 
         internal fun resolveSafeLocalFile(root: File, relPath: String): File? {
             return runCatching {
-                val clean = relPath.trim().trim('/')
+                val clean = relPath.trim('/')
                 if (clean.isEmpty()) return null
                 val rootCanon = root.canonicalFile
                 val candidate = File(rootCanon, clean).canonicalFile

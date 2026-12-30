@@ -32,6 +32,14 @@ object Scenarios {
 
     private fun MainUiState.remotes() = copy(activeTab = AppTab.REMOTES)
 
+    private val CHOSEN_PLACES = MediaCacheConfig(
+        enabled = true, allRemotes = false,
+        locations = listOf(CacheLocation("vault"), CacheLocation("gdrive", "Pictures/2025/A folder with quite a long name/Originals"))
+    )
+
+    private fun MainUiState.settings(config: MediaCacheConfig = MediaCacheConfig(enabled = true)) =
+        inAlbum().copy(activeTab = AppTab.SETTINGS, mediaCacheConfig = config)
+
     private fun MainUiState.transfers() = copy(
         activeTab = AppTab.TRANSFERS,
         uploadBatches = DemoData.batches,
@@ -170,6 +178,12 @@ object Scenarios {
         Scenario("37f_dialog_media_cache_wrong_number", state = ::busyExplorer, act = {
             tapMenu("Media cache"); type("Files to convert at once, number", "257")
         }),
+        Scenario("37i_cache_other_folders", state = { s ->
+            s.inAlbum().copy(
+                mediaCacheConfig = MediaCacheConfig(enabled = true),
+                backgroundCacheStatus = BackgroundCacheStatus(true, processedFiles = 1204, totalFiles = 5310, elsewhere = true)
+            )
+        }),
         Scenario("38_dialog_media_cache_end", state = ::busyExplorer, act = {
             tapMenu("Media cache"); scrollTo("Show .img folders")
         }),
@@ -250,6 +264,17 @@ object Scenarios {
         Scenario("69_detail_media_cache", state = { busyExplorer(it).copy(progressDetailTarget = ProgressDetailTarget.MediaCache) }),
         Scenario("69b_detail_media_cache_idle", state = { it.copy(progressDetailTarget = ProgressDetailTarget.MediaCache) }),
         Scenario("69c_detail_gone", state = { it.copy(progressDetailTarget = ProgressDetailTarget.Job("nope")) }),
+
+        // Settings
+        Scenario("75_settings", state = { it.settings() }),
+        Scenario("75b_settings_numbers", state = { it.settings() }, act = {
+            type("Files to upload at once, number", "0")
+            type("Files to download at once, number", "200")
+        }),
+        Scenario("76_settings_cache", state = { it.settings() }, act = { scrollTo("Formats and quality…") }),
+        Scenario("76b_settings_places", state = { it.settings(CHOSEN_PLACES) }, act = { scrollTo("Add folder") }),
+        Scenario("77_settings_end", state = { it.settings() }, act = { scrollTo("Use the built-in video player") }),
+        Scenario("78_settings_formats", state = { it.settings() }, act = { tap("Formats and quality…") }),
 
         // Editor
         Scenario("70_editor", state = editor()),

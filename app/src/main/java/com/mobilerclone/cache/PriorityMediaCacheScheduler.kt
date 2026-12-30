@@ -113,13 +113,15 @@ class PriorityMediaCacheScheduler(
     private fun <T> update(change: () -> T): T = synchronized(lock) {
         change().also {
             val isRunning = isActive && hasWork
+            val tasks = listOfNotNull(open, scanning, running?.task) + queue + ready.map { it.first }
             val reason = if (fileOperations > 0) CachePause.FILE_OPERATION else pauses.firstOrNull()
             _backgroundStatus.value = BackgroundCacheStatus(
                 isRunning = isRunning,
                 paused = reason.takeIf { isRunning },
                 processedFiles = processed,
                 totalFiles = total,
-                isScanning = isRunning && (open != null || scanning != null || queue.isNotEmpty())
+                isScanning = isRunning && (open != null || scanning != null || queue.isNotEmpty()),
+                elsewhere = isRunning && openKey != null && tasks.none { it.key == openKey }
             )
             changes.value++
         }
@@ -327,7 +329,7 @@ class PriorityMediaCacheScheduler(
         entries: List<FileEntry>,
         forceRetryReadOnly: Boolean = false
     ) {
-        val cleanPath = path.trim().trim('/')
+        val cleanPath = path.trim('/')
         if (RcloneConfigHelper.isInsideMediaCachePath(cleanPath) || !synchronized(lock) { config.enabled }) return
         val key = folderKey(remote, cleanPath)
         update {
@@ -371,7 +373,7 @@ class PriorityMediaCacheScheduler(
 
     /** Makes all copies in a folder and everything below it again, with the current settings. */
     fun refreshFolder(remote: String, path: String) {
-        val cleanPath = path.trim().trim('/')
+        val cleanPath = path.trim('/')
         val key = folderKey(remote, cleanPath)
         update {
             stopped = false
@@ -450,7 +452,7 @@ class PriorityMediaCacheScheduler(
     }
 
     fun clearFolderState(remote: String, path: String) {
-        val key = folderKey(remote, path.trim().trim('/'))
+        val key = folderKey(remote, path.trim('/'))
         update {
             uncount(takeWaiting { it.key == key })
             stopRunning { it.key == key }

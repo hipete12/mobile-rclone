@@ -96,6 +96,9 @@ interface RcloneBackend {
     suspend fun cancelTransfer(id: String): Boolean
     suspend fun clearFinishedTransfers()
 
+    /** Files beyond these limits wait. Applies to running transfers too. */
+    suspend fun setTransferLimits(limits: TransferLimits) {}
+
     suspend fun generateSecret(bits: Int = 256): GeneratedSecret
     suspend fun estimateEntropy(password: String): EntropyEstimate
 

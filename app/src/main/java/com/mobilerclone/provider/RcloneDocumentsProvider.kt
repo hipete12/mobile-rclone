@@ -3,10 +3,7 @@ package com.mobilerclone.provider
 import android.database.Cursor
 import android.database.MatrixCursor
 import android.os.CancellationSignal
-import android.os.Handler
-import android.os.HandlerThread
 import android.os.ParcelFileDescriptor
-import android.os.storage.StorageManager
 import android.provider.DocumentsContract.Document
 import android.provider.DocumentsContract.Root
 import android.provider.DocumentsProvider
@@ -42,14 +39,7 @@ class RcloneDocumentsProvider : DocumentsProvider() {
         )
     }
 
-    private lateinit var ioThread: HandlerThread
-    private lateinit var ioHandler: Handler
-
-    override fun onCreate(): Boolean {
-        ioThread = HandlerThread("RcloneDocumentsProviderIO").apply { start() }
-        ioHandler = Handler(ioThread.looper)
-        return true
-    }
+    override fun onCreate(): Boolean = true
 
     private fun app(): MobileRcloneApp {
         val app = context?.applicationContext as? MobileRcloneApp
@@ -88,7 +78,7 @@ class RcloneDocumentsProvider : DocumentsProvider() {
         val cols = projection ?: DEFAULT_DOCUMENT_PROJECTION
         val cursor = MatrixCursor(cols)
         val app = app()
-        val (remote, relPath) = RcloneConfigHelper.decodeDocumentId(documentId)
+        val (remote, relPath) = decode(documentId)
         val entry = runBlocking { app.backend.stat(remote, relPath) }
         includeEntry(cursor, remote, entry)
         return cursor
@@ -102,7 +92,7 @@ class RcloneDocumentsProvider : DocumentsProvider() {
         val cols = projection ?: DEFAULT_DOCUMENT_PROJECTION
         val cursor = MatrixCursor(cols)
         val app = app()
-        val (remote, relPath) = RcloneConfigHelper.decodeDocumentId(parentDocumentId)
+        val (remote, relPath) = decode(parentDocumentId)
         val entries = runBlocking { app.backend.list(remote, relPath) }
         entries.forEach { entry ->
             includeEntry(cursor, remote, entry)
@@ -111,8 +101,8 @@ class RcloneDocumentsProvider : DocumentsProvider() {
     }
 
     override fun isChildDocument(parentDocumentId: String, documentId: String): Boolean {
-        val (pRemote, pPath) = RcloneConfigHelper.decodeDocumentId(parentDocumentId)
-        val (cRemote, cPath) = RcloneConfigHelper.decodeDocumentId(documentId)
+        val (pRemote, pPath) = runCatching { decode(parentDocumentId) }.getOrNull() ?: return false
+        val (cRemote, cPath) = runCatching { decode(documentId) }.getOrNull() ?: return false
         if (pRemote != cRemote) return false
         if (pPath.isEmpty()) return true
         return cPath == pPath || cPath.startsWith("$pPath/")
@@ -125,23 +115,17 @@ class RcloneDocumentsProvider : DocumentsProvider() {
     ): ParcelFileDescriptor {
         val ctx = context ?: throw FileNotFoundException("No context")
         val app = app()
-        val (remote, relPath) = RcloneConfigHelper.decodeDocumentId(documentId)
-        val storageManager = ctx.getSystemService(StorageManager::class.java)
-            ?: throw FileNotFoundException("StorageManager unavailable")
-
-        val handle = runBlocking { app.backend.openHandle(remote, relPath) }
-        val callback = RemoteProxyCallback(app.backend, handle.handleId, handle.size)
-        return storageManager.openProxyFileDescriptor(
-            ParcelFileDescriptor.MODE_READ_ONLY,
-            callback,
-            ioHandler
-        )
+        val (remote, relPath) = decode(documentId)
+        return openRemoteFile(ctx, app.backend, remote, relPath).first
     }
 
     override fun createDocument(parentDocumentId: String, mimeType: String, displayName: String): String {
         val app = app()
-        val (remote, parentPath) = RcloneConfigHelper.decodeDocumentId(parentDocumentId)
-        val newPath = RcloneConfigHelper.joinPath(parentPath, displayName)
+        val (remote, parentPath) = decode(parentDocumentId)
+        // An existing file stays as it is, and the new one gets another name.
+        val taken = runBlocking { app.backend.list(remote, parentPath) }.mapTo(HashSet()) { it.name }
+        val name = RcloneConfigHelper.freeName(childName(displayName), taken)
+        val newPath = RcloneConfigHelper.joinPath(parentPath, name)
         runBlocking {
             if (mimeType == Document.MIME_TYPE_DIR) {
                 app.backend.mkdir(remote, newPath)
@@ -154,20 +138,33 @@ class RcloneDocumentsProvider : DocumentsProvider() {
 
     override fun renameDocument(documentId: String, displayName: String): String {
         val app = app()
-        val (remote, relPath) = RcloneConfigHelper.decodeDocumentId(documentId)
+        val (remote, relPath) = decode(documentId)
         val stat = runBlocking { app.backend.stat(remote, relPath) }
         val parent = RcloneConfigHelper.parentPath(relPath)
-        val newPath = RcloneConfigHelper.joinPath(parent, displayName)
+        val newPath = RcloneConfigHelper.joinPath(parent, childName(displayName))
+        if (newPath == relPath) return documentId
+        val taken = runBlocking { app.backend.list(remote, parent) }.any { it.path == newPath }
+        if (taken) throw FileNotFoundException("$displayName already exists")
         runBlocking { app.backend.rename(remote, relPath, newPath, stat.isDir) }
         return RcloneConfigHelper.encodeDocumentId(remote, newPath)
     }
 
     override fun deleteDocument(documentId: String) {
         val app = app()
-        val (remote, relPath) = RcloneConfigHelper.decodeDocumentId(documentId)
+        val (remote, relPath) = decode(documentId)
         val stat = runBlocking { app.backend.stat(remote, relPath) }
         runBlocking { app.backend.delete(remote, relPath, stat.isDir) }
     }
+
+    private fun decode(documentId: String): Pair<String, String> = try {
+        RcloneConfigHelper.decodeDocumentId(documentId)
+    } catch (err: IllegalArgumentException) {
+        throw FileNotFoundException(err.message)
+    }
+
+    /** The name comes from another app and must stay a name, not a path. */
+    private fun childName(name: String): String =
+        name.replace('/', '_').let { if (it.isBlank() || it == "." || it == "..") "_" else it }
 
     private fun includeEntry(cursor: MatrixCursor, remote: String, entry: FileEntry) {
         val row = cursor.newRow()
@@ -180,7 +177,7 @@ class RcloneDocumentsProvider : DocumentsProvider() {
         row.add(Document.COLUMN_DOCUMENT_ID, docId)
         row.add(Document.COLUMN_MIME_TYPE, mime)
         row.add(Document.COLUMN_DISPLAY_NAME, entry.name)
-        row.add(Document.COLUMN_LAST_MODIFIED, entry.modTimeMillis)
+        row.add(Document.COLUMN_LAST_MODIFIED, entry.modTimeMillis.takeIf { it > 0 })
         row.add(Document.COLUMN_FLAGS, flags)
         row.add(Document.COLUMN_SIZE, entry.size)
     }

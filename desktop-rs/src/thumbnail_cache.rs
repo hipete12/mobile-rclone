@@ -6,8 +6,8 @@ use crate::models::{FileEntry, LOCAL_REMOTE};
 use lru::LruCache;
 use std::collections::HashMap;
 use std::fs;
-use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 use tokio::sync::{Mutex as AsyncMutex, Semaphore};
@@ -28,6 +28,29 @@ impl DecodedThumb {
     }
 }
 
+/// The last used previews, limited by their size: one for a wide grid takes 5 MB, a small one 20 kB.
+struct MemoryCache {
+    items: LruCache<String, Arc<DecodedThumb>>,
+    bytes: usize,
+    max_bytes: usize,
+}
+
+impl MemoryCache {
+    fn put(&mut self, key: String, thumb: Arc<DecodedThumb>) {
+        self.bytes += thumb.rgba.len();
+        if let Some((_, old)) = self.items.push(key, thumb) {
+            self.bytes -= old.rgba.len();
+        }
+        while self.bytes > self.max_bytes && self.items.len() > 1 {
+            let Some((_, old)) = self.items.pop_lru() else { break };
+            self.bytes -= old.rgba.len();
+        }
+    }
+}
+
+/// Reading the whole folder for every new preview would be slow.
+const SAVES_PER_TRIM: usize = 16;
+
 /// Two-level (in-memory LRU + bounded disk cache) asynchronous thumbnail loader
 /// supporting images, `.img/` compressed previews, `.img/` video poster frames,
 /// local fast path, `open_cache` reuse, concurrency capping, and per-key deduplication.
@@ -36,9 +59,10 @@ pub struct ThumbnailCache {
     thumb_dir: PathBuf,
     open_cache_dir: PathBuf,
     local_storage_root: Option<PathBuf>,
-    memory_cache: Mutex<LruCache<String, Arc<DecodedThumb>>>,
+    memory_cache: Mutex<MemoryCache>,
     semaphore: Arc<Semaphore>,
     key_locks: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
+    saves: AtomicUsize,
     max_disk_cache_bytes: u64,
     max_remote_download_bytes: i64,
 }
@@ -49,7 +73,7 @@ impl ThumbnailCache {
         cache_root: &Path,
         local_storage_root: Option<PathBuf>,
         max_concurrency: usize,
-        max_memory_items: usize,
+        max_memory_bytes: usize,
         max_disk_cache_bytes: u64,
     ) -> Self {
         let thumb_dir = cache_root.join("thumb_cache");
@@ -60,11 +84,14 @@ impl ThumbnailCache {
             thumb_dir,
             open_cache_dir,
             local_storage_root,
-            memory_cache: Mutex::new(LruCache::new(
-                NonZeroUsize::new(max_memory_items.max(16)).unwrap(),
-            )),
+            memory_cache: Mutex::new(MemoryCache {
+                items: LruCache::unbounded(),
+                bytes: 0,
+                max_bytes: max_memory_bytes,
+            }),
             semaphore: Arc::new(Semaphore::new(max_concurrency.max(1))),
             key_locks: Mutex::new(HashMap::new()),
+            saves: AtomicUsize::new(0),
             max_disk_cache_bytes,
             max_remote_download_bytes: 35 * 1024 * 1024,
         }
@@ -96,7 +123,7 @@ impl ThumbnailCache {
             return None;
         }
         let key = Self::compute_key(remote, entry, target_px, cached_remote_path);
-        self.memory_cache.lock().ok()?.get(&key).cloned()
+        self.memory_cache.lock().ok()?.items.get(&key).cloned()
     }
 
     pub async fn load_thumbnail(
@@ -114,7 +141,7 @@ impl ThumbnailCache {
         }
 
         let key = Self::compute_key(remote, entry, target_px, cached_remote_path);
-        if let Some(hit) = self.memory_cache.lock().ok()?.get(&key).cloned() {
+        if let Some(hit) = self.memory_cache.lock().ok()?.items.get(&key).cloned() {
             return Some(hit);
         }
 
@@ -125,9 +152,30 @@ impl ThumbnailCache {
                 .or_insert_with(|| Arc::new(AsyncMutex::new(())))
                 .clone()
         };
-        let _guard = key_lock.lock().await;
+        let thumb = {
+            let _guard = key_lock.lock().await;
+            self.load_with_turn(remote, entry, key.clone(), target_px, cached_remote_path, is_img)
+                .await
+        };
+        if let Ok(mut locks) = self.key_locks.lock() {
+            // One here and one in the map: nobody else waits for this preview.
+            if Arc::strong_count(&key_lock) <= 2 {
+                locks.remove(&key);
+            }
+        }
+        thumb
+    }
 
-        if let Some(hit) = self.memory_cache.lock().ok()?.get(&key).cloned() {
+    async fn load_with_turn(
+        &self,
+        remote: &str,
+        entry: &FileEntry,
+        key: String,
+        target_px: u32,
+        cached_remote_path: Option<&str>,
+        is_img: bool,
+    ) -> Option<Arc<DecodedThumb>> {
+        if let Some(hit) = self.memory_cache.lock().ok()?.items.get(&key).cloned() {
             return Some(hit);
         }
 
@@ -151,7 +199,7 @@ impl ThumbnailCache {
         }
 
         let _permit = self.semaphore.acquire().await.ok()?;
-        if let Some(hit) = self.memory_cache.lock().ok()?.get(&key).cloned() {
+        if let Some(hit) = self.memory_cache.lock().ok()?.items.get(&key).cloned() {
             return Some(hit);
         }
 
@@ -164,9 +212,12 @@ impl ThumbnailCache {
             let save_thumb = Arc::clone(&arc);
             let thumb_dir = self.thumb_dir.clone();
             let max_bytes = self.max_disk_cache_bytes;
+            let trim = self.saves.fetch_add(1, Ordering::Relaxed) % SAVES_PER_TRIM == 0;
             let _ = tokio::task::spawn_blocking(move || {
                 let _ = write_disk_thumb(&disk_file, &save_thumb);
-                trim_disk_cache_dir(&thumb_dir, max_bytes);
+                if trim {
+                    trim_disk_cache_dir(&thumb_dir, max_bytes);
+                }
             })
             .await;
         }
@@ -365,13 +416,14 @@ impl ThumbnailCache {
 
     pub fn clear_memory(&self) {
         if let Ok(mut cache) = self.memory_cache.lock() {
-            cache.clear();
+            cache.items.clear();
+            cache.bytes = 0;
         }
     }
 }
 
 pub fn resolve_safe_local_file(root: &Path, rel_path: &str) -> Option<PathBuf> {
-    let clean = rel_path.trim().trim_matches('/');
+    let clean = rel_path.trim_matches('/');
     if clean.is_empty() {
         return None;
     }

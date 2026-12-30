@@ -5,7 +5,7 @@ use crate::theme::{
 };
 use crate::ui::icons;
 use crate::ui::widgets::{
-    badge, banner, elided_label, icon_button, icon_button_small, split_row, two_line_label, Btn, BtnKind, Tone,
+    badge, banner, dialog, elided_label, icon_button, icon_button_small, split_row, two_line_label, Btn, BtnKind, Tone,
 };
 use egui::{Align, FontId, Layout, Margin, Ui};
 
@@ -35,6 +35,39 @@ pub fn render_text_editor(ctx: &egui::Context, state: &mut DesktopAppState) {
                 text_surface(ui, &mut doc.content);
             }
         });
+    if state.editor_close_asked {
+        render_close_question(ctx, state, &doc.file_name);
+    }
+}
+
+fn render_close_question(ctx: &egui::Context, state: &mut DesktopAppState, file_name: &str) {
+    let saving = state.is_saving_editor;
+    let (mut save, mut discard, mut cancel) = (false, false, false);
+    let out = dialog(
+        ctx,
+        "editor_close",
+        "Save your changes?",
+        420.0,
+        |ui| {
+            let p = ThemePalette::of(ui);
+            let text = format!("The changes to {file_name} are lost when you don't save them.");
+            ui.add(egui::Label::new(egui::RichText::new(text).color(p.text_muted)).wrap());
+        },
+        |ui| {
+            save = ui.add_enabled(!saving, Btn::primary("Save and close")).clicked();
+            discard = Btn::danger("Don't save").show(ui).clicked();
+            cancel = Btn::ghost("Cancel").show(ui).clicked();
+        },
+    );
+    if save {
+        // When saving fails, the text is still there.
+        state.editor_close_asked = false;
+        state.save_editor_document(true);
+    } else if discard {
+        state.close_editor();
+    } else if cancel || out.close {
+        state.editor_close_asked = false;
+    }
 }
 
 fn render_top_bar(
@@ -92,7 +125,7 @@ fn render_top_bar(
                 },
             );
             if back {
-                state.close_editor();
+                state.request_close_editor();
             } else if let Some(close_after) = save {
                 state.save_editor_document(close_after);
             }
