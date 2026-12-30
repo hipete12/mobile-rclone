@@ -17,6 +17,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/hipete12/mobile-rclone/go-core/pkg/pqvault"
@@ -31,6 +32,9 @@ import (
 const DefaultLocalRemoteName = "local"
 
 var validRemoteNameRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
+
+// validOptionRe matches the names of remote types and of their options.
+var validOptionRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
 
 // RemoteInfo summarizes a configured rclone remote for the UI.
 type RemoteInfo struct {
@@ -313,6 +317,9 @@ func (e *Engine) CreateOrUpdateRemote(name, remoteType string, params map[string
 	if remoteType == "" {
 		return errors.New("engine: remote type is required")
 	}
+	if !validOptionRe.MatchString(remoteType) {
+		return fmt.Errorf("engine: invalid remote type %q", remoteType)
+	}
 
 	obscureSet := make(map[string]bool, len(obscureKeys))
 	for _, k := range obscureKeys {
@@ -322,30 +329,20 @@ func (e *Engine) CreateOrUpdateRemote(name, remoteType string, params map[string
 		obscureSet[k] = true
 	}
 
-	// Preserve existing secret values if caller passes "***" sentinel during an edit.
-	existing := make(map[string]string)
-	if e.storage.HasSection(name) {
-		for _, k := range e.storage.GetKeyList(name) {
-			if v, ok := e.storage.GetValue(name, k); ok {
-				existing[k] = v
-			}
-		}
-		e.storage.DeleteSection(name)
-	}
-
-	e.storage.SetValue(name, "type", remoteType)
+	section := map[string]string{"type": remoteType}
 	for k, v := range params {
 		k = strings.TrimSpace(k)
-		if k == "" || k == "type" {
+		if k == "" || k == "type" || v == "" {
 			continue
+		}
+		if !validOptionRe.MatchString(k) {
+			return fmt.Errorf("engine: invalid option name %q", k)
 		}
 		if v == "***" {
-			if prev, ok := existing[k]; ok {
-				e.storage.SetValue(name, k, prev)
+			// The caller edits the remote without knowing this secret. It stays as it is.
+			if prev, ok := e.storage.GetValue(name, k); ok {
+				section[k] = prev
 			}
-			continue
-		}
-		if v == "" {
 			continue
 		}
 		if obscureSet[k] {
@@ -355,10 +352,17 @@ func (e *Engine) CreateOrUpdateRemote(name, remoteType string, params map[string
 			}
 			v = obs
 		}
-		e.storage.SetValue(name, k, v)
+		section[k] = v
 	}
 
-	if err := e.storage.Save(); err != nil {
+	err := e.storage.change(func() error {
+		e.storage.DeleteSection(name)
+		for k, v := range section {
+			e.storage.SetValue(name, k, v)
+		}
+		return nil
+	})
+	if err != nil {
 		return err
 	}
 	cache.Clear()
@@ -413,16 +417,22 @@ func (e *Engine) SetupCryptRemote(ctx context.Context, opts CryptSetupOptions) e
 		params["filename_encoding"] = opts.FilenameEncoding
 	}
 
-	if err := e.CreateOrUpdateRemote(opts.Name, "crypt", params, obscureKeys); err != nil {
-		return err
+	err := e.storage.change(func() error {
+		if err := e.CreateOrUpdateRemote(opts.Name, "crypt", params, obscureKeys); err != nil {
+			return err
+		}
+		// Verify the crypt remote can be instantiated immediately.
+		if _, err := e.getFs(ctx, opts.Name); err != nil {
+			return fmt.Errorf("engine: failed to verify crypt remote: %w", err)
+		}
+		return nil
+	})
+	if err != nil {
+		// The configuration is back to what it was before. So has the file to be.
+		_ = e.storage.Save()
+		cache.Clear()
 	}
-
-	// Verify the crypt remote can be instantiated immediately.
-	if _, err := e.getFs(ctx, opts.Name); err != nil {
-		_ = e.DeleteRemote(opts.Name)
-		return fmt.Errorf("engine: failed to verify crypt remote: %w", err)
-	}
-	return nil
+	return err
 }
 
 // DeleteRemote removes a remote configuration.
@@ -430,8 +440,11 @@ func (e *Engine) DeleteRemote(name string) error {
 	if !e.storage.HasSection(name) {
 		return fmt.Errorf("engine: remote %q not found", name)
 	}
-	e.storage.DeleteSection(name)
-	if err := e.storage.Save(); err != nil {
+	err := e.storage.change(func() error {
+		e.storage.DeleteSection(name)
+		return nil
+	})
+	if err != nil {
 		return err
 	}
 	cache.Clear()
@@ -440,15 +453,15 @@ func (e *Engine) DeleteRemote(name string) error {
 
 // ImportRcloneConf imports a standard INI rclone.conf text (merging or replacing) and persists to the PQ vault.
 func (e *Engine) ImportRcloneConf(confText string, merge bool) (int, error) {
-	count, err := e.storage.ImportINI(confText, merge)
+	count := 0
+	err := e.storage.change(func() (err error) {
+		if count, err = e.storage.ImportINI(confText, merge); err != nil {
+			return err
+		}
+		return e.ensureDefaultLocalRemote()
+	})
 	if err != nil {
 		return 0, err
-	}
-	if err := e.ensureDefaultLocalRemote(); err != nil {
-		return count, err
-	}
-	if err := e.storage.Save(); err != nil {
-		return count, err
 	}
 	cache.Clear()
 	return count, nil
@@ -509,6 +522,27 @@ func fileModTime(ctx context.Context, o fs.Object) int64 {
 	return max(t.UnixMilli(), 0)
 }
 
+// metadataRequests is how many files of a folder are looked up at once.
+const metadataRequests = 32
+
+// describeEntry answers a file without a name for anything that is neither a file nor a folder.
+func describeEntry(ctx context.Context, entry fs.DirEntry) FileEntry {
+	remotePath := strings.Trim(strings.ReplaceAll(entry.Remote(), "\\", "/"), "/")
+	file := FileEntry{Name: remotePath[strings.LastIndexByte(remotePath, '/')+1:], Path: remotePath, Size: entry.Size()}
+	switch x := entry.(type) {
+	case fs.Directory:
+		file.MimeType = "inode/directory"
+		file.ModTime = x.ModTime(ctx).UnixMilli()
+		file.IsDir = true
+	case fs.Object:
+		file.MimeType = detectMimeType(ctx, x, file.Name)
+		file.ModTime = fileModTime(ctx, x)
+	default:
+		return FileEntry{}
+	}
+	return file
+}
+
 // List returns files and directories directly inside `remote:relPath`.
 func (e *Engine) List(ctx context.Context, remote, relPath string) ([]FileEntry, error) {
 	f, err := e.getFs(ctx, remote)
@@ -521,34 +555,31 @@ func (e *Engine) List(ctx context.Context, remote, relPath string) ([]FileEntry,
 		return nil, fmt.Errorf("engine: list %s:%s: %w", remote, dir, err)
 	}
 
-	out := make([]FileEntry, 0, len(entries))
-	for _, entry := range entries {
-		remotePath := cleanRelPath(entry.Remote())
-		name := path.Base(remotePath)
-		if name == "." || name == "/" {
-			name = remotePath
-		}
-		switch x := entry.(type) {
-		case fs.Directory:
-			out = append(out, FileEntry{
-				Name:     name,
-				Path:     remotePath,
-				Size:     x.Size(),
-				MimeType: "inode/directory",
-				ModTime:  x.ModTime(ctx).UnixMilli(),
-				IsDir:    true,
-			})
-		case fs.Object:
-			out = append(out, FileEntry{
-				Name:     name,
-				Path:     remotePath,
-				Size:     x.Size(),
-				MimeType: detectMimeType(ctx, x, name),
-				ModTime:  fileModTime(ctx, x),
-				IsDir:    false,
-			})
-		}
+	out := make([]FileEntry, len(entries))
+	// S3 and others need one request per file for its date. One after the other they take minutes.
+	var next atomic.Int64
+	var group sync.WaitGroup
+	for range min(len(entries), metadataRequests) {
+		group.Add(1)
+		go func() {
+			defer group.Done()
+			for {
+				i := int(next.Add(1)) - 1
+				if i >= len(entries) {
+					return
+				}
+				out[i] = describeEntry(ctx, entries[i])
+			}
+		}()
 	}
+	group.Wait()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	// Such names would lead a program that puts files into folders by their name somewhere else.
+	out = slices.DeleteFunc(out, func(f FileEntry) bool {
+		return f.Name == "" || f.Name == "." || f.Name == ".."
+	})
 
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].IsDir != out[j].IsDir {
@@ -1036,11 +1067,13 @@ func (e *Engine) getObject(ctx context.Context, remote, relPath string) (fs.Obje
 	return obj, nil
 }
 
+// cleanRelPath returns a path inside a remote without slashes around it. ".." never leads out of
+// the remote. Spaces at the start or end of a name belong to it.
 func cleanRelPath(p string) string {
-	p = strings.ReplaceAll(p, "\\", "/")
-	p = strings.TrimSpace(p)
-	p = strings.TrimLeft(p, "/")
-	p = strings.TrimRight(p, "/")
+	p = strings.Trim(strings.ReplaceAll(p, "\\", "/"), "/")
+	if slices.Contains(strings.Split(p, "/"), "..") {
+		p = strings.Trim(path.Clean("/"+p), "/")
+	}
 	if p == "." {
 		return ""
 	}

@@ -20,6 +20,9 @@ type HandleInfo struct {
 	FileName string `json:"file_name"`
 }
 
+// maxReadRetries is how often in a row a read may fail before the caller gets an error.
+const maxReadRetries = 3
+
 type openRemoteHandle struct {
 	mu       sync.Mutex
 	obj      fs.Object
@@ -46,42 +49,56 @@ func (h *openRemoteHandle) readAt(ctx context.Context, offset int64, length int)
 		length = int(h.size - offset)
 	}
 
-	// Sequential fast-path: reuse the already-open stream if offset matches current cursor.
-	// If the caller seeks slightly forward (<= 64 KiB), discard bytes instead of reopening HTTP/S3.
-	if h.rc != nil {
-		if offset > h.position && offset-h.position <= 64*1024 {
-			discarded, err := io.CopyN(io.Discard, h.rc, offset-h.position)
-			h.position += discarded
-			if err != nil {
-				_ = h.rc.Close()
-				h.rc = nil
-			}
-		} else if offset != h.position {
-			_ = h.rc.Close()
-			h.rc = nil
+	buf := make([]byte, length)
+	done, failures := 0, 0
+	for {
+		n, err := h.readFrom(ctx, offset+int64(done), buf[done:])
+		done += n
+		if done == length {
+			return buf, nil
+		}
+		// The connection ended before the file did. Only failures in a row count, so a server that
+		// cuts every connection after a while still delivers the whole file.
+		if n > 0 {
+			failures = 0
+		}
+		failures++
+		if failures > maxReadRetries || ctx.Err() != nil {
+			return nil, fmt.Errorf("engine: read at %d: %w", offset+int64(done), err)
 		}
 	}
+}
 
+// readFrom reads up to len(buf) bytes at offset, and answers an error when it got fewer.
+func (h *openRemoteHandle) readFrom(ctx context.Context, offset int64, buf []byte) (int, error) {
+	// Sequential fast-path: reuse the already-open stream if offset matches current cursor.
+	// If the caller seeks slightly forward (<= 64 KiB), discard bytes instead of reopening HTTP/S3.
+	if h.rc != nil && offset > h.position && offset-h.position <= 64*1024 {
+		discarded, _ := io.CopyN(io.Discard, h.rc, offset-h.position)
+		h.position += discarded
+	}
+	if h.rc != nil && offset != h.position {
+		h.closeStream()
+	}
 	if h.rc == nil {
 		rc, err := h.obj.Open(ctx, &fs.RangeOption{Start: offset, End: -1})
 		if err != nil {
-			return nil, fmt.Errorf("engine: seek open at %d: %w", offset, err)
+			return 0, err
 		}
 		h.rc = rc
 		h.position = offset
 	}
-
-	buf := make([]byte, length)
 	n, err := io.ReadFull(h.rc, buf)
 	h.position += int64(n)
-	if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
-		_ = h.rc.Close()
-		h.rc = nil
-		if n == 0 {
-			return nil, fmt.Errorf("engine: read at %d: %w", offset, err)
-		}
+	if err != nil {
+		h.closeStream()
 	}
-	return buf[:n], nil
+	return n, err
+}
+
+func (h *openRemoteHandle) closeStream() {
+	_ = h.rc.Close()
+	h.rc = nil
 }
 
 func (h *openRemoteHandle) close() {
@@ -92,8 +109,7 @@ func (h *openRemoteHandle) close() {
 	}
 	h.closed = true
 	if h.rc != nil {
-		_ = h.rc.Close()
-		h.rc = nil
+		h.closeStream()
 	}
 }
 

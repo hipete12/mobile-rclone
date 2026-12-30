@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"sort"
@@ -21,6 +22,7 @@ const vaultConfigAAD = "mobile-rclone:rclone.conf:v1"
 // XChaCha20-Poly1305. Plaintext rclone.conf is never written to disk.
 type PQEncryptedStorage struct {
 	mu        sync.RWMutex
+	saving    sync.Mutex // one save at a time: rclone saves refreshed tokens from its own goroutines
 	vaultPath string
 	keyPair   *pqvault.KeyPair
 	sections  map[string]map[string]string
@@ -129,7 +131,43 @@ func (s *PQEncryptedStorage) SetValue(section, key, value string) {
 		m = make(map[string]string)
 		s.sections[canonical] = m
 	}
-	m[key] = value
+	m[key] = singleLine(value)
+}
+
+// singleLine makes a value fit on one line of the configuration, which has no way to write longer
+// ones. A private key gets the "\n" that rclone reads as a line break. Everything else that is
+// pasted on several lines is JSON, where a space means the same.
+func singleLine(value string) string {
+	if !strings.ContainsAny(value, "\r\n") {
+		return value
+	}
+	value = strings.ReplaceAll(strings.TrimSpace(value), "\r\n", "\n")
+	lineBreak := " "
+	if strings.HasPrefix(value, "-----BEGIN") {
+		lineBreak = `\n`
+	}
+	return strings.NewReplacer("\n", lineBreak, "\r", lineBreak).Replace(value)
+}
+
+// change edits the configuration and saves it. When it can't be saved, everything stays as it was.
+func (s *PQEncryptedStorage) change(edit func() error) error {
+	s.mu.RLock()
+	before := make(map[string]map[string]string, len(s.sections))
+	for name, section := range s.sections {
+		before[name] = maps.Clone(section)
+	}
+	s.mu.RUnlock()
+
+	err := edit()
+	if err == nil {
+		err = s.Save()
+	}
+	if err != nil {
+		s.mu.Lock()
+		s.sections = before
+		s.mu.Unlock()
+	}
+	return err
 }
 
 func (s *PQEncryptedStorage) DeleteKey(section, key string) bool {
@@ -184,6 +222,8 @@ func (s *PQEncryptedStorage) Save() error {
 	if s.vaultPath == "" {
 		return nil
 	}
+	s.saving.Lock()
+	defer s.saving.Unlock()
 	serialized, err := s.Serialize()
 	if err != nil {
 		return err
@@ -202,7 +242,8 @@ func (s *PQEncryptedStorage) Save() error {
 	}
 
 	tmpPath := s.vaultPath + ".tmp"
-	if err := os.WriteFile(tmpPath, sealed, 0o600); err != nil {
+	if err := writeFileSynced(tmpPath, sealed); err != nil {
+		_ = os.Remove(tmpPath)
 		return fmt.Errorf("engine: write temp vault: %w", err)
 	}
 	if err := os.Rename(tmpPath, s.vaultPath); err != nil {
@@ -210,6 +251,20 @@ func (s *PQEncryptedStorage) Save() error {
 		return fmt.Errorf("engine: rename vault: %w", err)
 	}
 	return nil
+}
+
+// writeFileSynced writes a private file that is complete on the disk when it returns. Without that,
+// a power cut right after the rename could leave an empty configuration.
+func writeFileSynced(path string, data []byte) error {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	_, err = f.Write(data)
+	if err == nil {
+		err = f.Sync()
+	}
+	return errors.Join(err, f.Close())
 }
 
 // Serialize formats all remotes as a standard rclone.conf INI document.

@@ -375,8 +375,8 @@ func OpenPassphrase(passphrase string, envelope, aad []byte) ([]byte, error) {
 	memKiB := binary.BigEndian.Uint32(envelope[6:10])
 	iters := binary.BigEndian.Uint32(envelope[10:14])
 	parallelism := envelope[14]
-	// Protect against DoS envelopes asking for absurd memory/iterations.
-	if memKiB < 1024 || memKiB > 1024*1024 || iters < 1 || iters > 64 || parallelism < 1 {
+	// A phone has not much more memory to give. The app itself uses 64 MiB.
+	if memKiB < 1024 || memKiB > 256*1024 || iters < 1 || iters > 64 || parallelism < 1 {
 		return nil, ErrInvalidEnvelope
 	}
 

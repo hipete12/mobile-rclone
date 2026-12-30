@@ -2,11 +2,14 @@ package engine
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/rclone/rclone/fs"
@@ -188,5 +191,114 @@ password = %s
 	err = eng.TestRemoteConnection(ctx, "gdrive_crypt")
 	if err == nil || !strings.Contains(err.Error(), "configured remotes:") {
 		t.Fatalf("expected diagnostic configured remotes list in error, got: %v", err)
+	}
+}
+
+func newVaultEngine(t *testing.T) (e *Engine, vaultPath string, seed []byte) {
+	t.Helper()
+	vaultPath = filepath.Join(t.TempDir(), "config.pqvault")
+	e, seed, err := NewEngine(vaultPath, nil, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = e.Close() })
+	return e, vaultPath, seed
+}
+
+func TestValuesPastedOnSeveralLinesSurviveARestart(t *testing.T) {
+	e, vaultPath, seed := newVaultEngine(t)
+	key := "-----BEGIN OPENSSH PRIVATE KEY-----\r\nb3BlbnNzaC1r\r\n[evil]\ntype = alias\n-----END OPENSSH PRIVATE KEY-----\n"
+	err := e.CreateOrUpdateRemote("nas", "sftp", map[string]string{"host": "nas.example", "key_pem": key}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	account := "{\n  \"type\": \"service_account\",\n  \"project_id\": \"x\"\n}"
+	err = e.CreateOrUpdateRemote("work", "drive", map[string]string{"service_account_credentials": account}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	again, _, err := NewEngine(vaultPath, seed, t.TempDir())
+	if err != nil {
+		t.Fatalf("the configuration can't be read any more: %v", err)
+	}
+	defer again.Close()
+	if names := again.storage.GetSectionList(); !slices.Equal(names, []string{"local", "nas", "work"}) {
+		t.Fatalf("remotes after a restart: %v", names)
+	}
+	want := `-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1r\n[evil]\ntype = alias\n-----END OPENSSH PRIVATE KEY-----`
+	if got, _ := again.storage.GetValue("nas", "key_pem"); got != want {
+		t.Fatalf("key_pem = %q", got)
+	}
+	got, _ := again.storage.GetValue("work", "service_account_credentials")
+	var parsed map[string]string
+	if err := json.Unmarshal([]byte(got), &parsed); err != nil || parsed["project_id"] != "x" {
+		t.Fatalf("service_account_credentials = %q: %v", got, err)
+	}
+}
+
+func TestFailedChangeKeepsTheRemote(t *testing.T) {
+	e, vaultPath, _ := newVaultEngine(t)
+	if err := e.CreateOrUpdateRemote("nas", "webdav", map[string]string{"url": "http://a.example"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	unchanged := func(what string) {
+		t.Helper()
+		if url, _ := e.storage.GetValue("nas", "url"); url != "http://a.example" {
+			t.Fatalf("%s: url = %q", what, url)
+		}
+	}
+
+	if err := e.CreateOrUpdateRemote("nas", "webdav", map[string]string{"a\nb": "c"}, nil); err == nil {
+		t.Fatal("an option name with a line break was accepted")
+	}
+	unchanged("invalid option")
+	crypt := CryptSetupOptions{Name: "nas", TargetRemote: "nas:", Password: "secret"}
+	if err := e.SetupCryptRemote(context.Background(), crypt); err == nil {
+		t.Fatal("a crypt remote that wraps itself was accepted")
+	}
+	unchanged("crypt remote that does not work")
+
+	// A folder in place of the temporary file makes every save fail.
+	if err := os.MkdirAll(filepath.Join(vaultPath+".tmp", "x"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.CreateOrUpdateRemote("nas", "webdav", map[string]string{"url": "http://b.example"}, nil); err == nil {
+		t.Fatal("no error although nothing was saved")
+	}
+	unchanged("failed save")
+	if err := e.DeleteRemote("nas"); err == nil {
+		t.Fatal("no error although nothing was saved")
+	}
+	unchanged("failed delete")
+	if _, err := e.ImportRcloneConf("[other]\ntype = local\n", false); err == nil {
+		t.Fatal("no error although nothing was saved")
+	}
+	unchanged("failed import")
+}
+
+func TestSavesAtTheSameTimeDoNotCollide(t *testing.T) {
+	e, vaultPath, seed := newVaultEngine(t)
+	var group sync.WaitGroup
+	for i := range 16 {
+		group.Add(1)
+		go func() {
+			defer group.Done()
+			for range 10 {
+				e.storage.SetValue(fmt.Sprintf("r%d", i), "type", "local")
+				if err := e.storage.Save(); err != nil {
+					t.Error(err)
+				}
+			}
+		}()
+	}
+	group.Wait()
+	again, _, err := NewEngine(vaultPath, seed, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer again.Close()
+	if n := len(again.storage.GetSectionList()); n != 17 {
+		t.Fatalf("%d remotes after a restart", n)
 	}
 }
