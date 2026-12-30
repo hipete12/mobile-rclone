@@ -601,6 +601,10 @@ func (e *Engine) Stat(ctx context.Context, remote, relPath string) (*FileEntry, 
 			if cleanRelPath(entry.Remote()) == clean {
 				_, isDir := entry.(fs.Directory)
 				name := path.Base(clean)
+				modTime := entry.ModTime(ctx).UnixMilli()
+				if obj, ok := entry.(fs.Object); ok {
+					modTime = fileModTime(ctx, obj)
+				}
 				mimeType := "application/octet-stream"
 				if isDir {
 					mimeType = "inode/directory"
@@ -610,7 +614,7 @@ func (e *Engine) Stat(ctx context.Context, remote, relPath string) (*FileEntry, 
 					Path:     clean,
 					Size:     entry.Size(),
 					MimeType: mimeType,
-					ModTime:  entry.ModTime(ctx).UnixMilli(),
+					ModTime:  modTime,
 					IsDir:    isDir,
 				}, nil
 			}
