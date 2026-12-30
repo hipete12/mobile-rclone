@@ -47,7 +47,7 @@ data class CacheLocation(val remote: String, val path: String = "") {
         return root.isEmpty() || folder == root || folder.startsWith("$root/")
     }
 
-    private fun cleanPath(path: String) = path.trim().trim('/')
+    private fun cleanPath(path: String) = path.trim('/')
 }
 
 /**

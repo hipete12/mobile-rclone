@@ -185,7 +185,7 @@ pub fn is_hidden_media_cache_folder(entry: &FileEntry) -> bool {
 }
 
 pub fn is_inside_media_cache_path(path: &str) -> bool {
-    let clean = path.trim().trim_matches('/');
+    let clean = path.trim_matches('/');
     if clean.is_empty() {
         return false;
     }
@@ -269,8 +269,8 @@ pub fn thumbnail_cache_key(remote: &str, entry: &FileEntry, target_px: u32) -> S
 }
 
 pub fn join_path(parent: &str, child_name: &str) -> String {
-    let p = parent.trim().trim_matches('/');
-    let c = child_name.trim().trim_matches('/');
+    let p = parent.trim_matches('/');
+    let c = child_name.trim_matches('/');
     match (p.is_empty(), c.is_empty()) {
         (true, _) => c.to_string(),
         (_, true) => p.to_string(),
@@ -279,7 +279,7 @@ pub fn join_path(parent: &str, child_name: &str) -> String {
 }
 
 pub fn parent_path(path: &str) -> String {
-    let clean = path.trim().trim_matches('/');
+    let clean = path.trim_matches('/');
     match clean.rsplit_once('/') {
         Some((parent, _)) => parent.to_string(),
         None => String::new(),
@@ -288,7 +288,7 @@ pub fn parent_path(path: &str) -> String {
 
 pub fn breadcrumbs(remote: &str, path: &str) -> Vec<(String, String)> {
     let mut res = vec![(remote.to_string(), String::new())];
-    let clean = path.trim().trim_matches('/');
+    let clean = path.trim_matches('/');
     if clean.is_empty() {
         return res;
     }

@@ -961,7 +961,7 @@ impl DesktopAppState {
         self.active_grid_thumb_keys.clear();
         self.active_tab = AppTab::Explorer;
         self.current_remote = remote.to_string();
-        self.current_path = path.trim().trim_matches('/').to_string();
+        self.current_path = path.trim_matches('/').to_string();
         self.selected_paths.clear();
         self.search_query.clear();
         self.load_directory(&self.current_remote.clone(), &self.current_path.clone(), false);
@@ -972,7 +972,7 @@ impl DesktopAppState {
         self.view_mode = ExplorerViewMode::List;
         self.is_grid_full_screen = false;
         self.active_grid_thumb_keys.clear();
-        self.current_path = path.trim().trim_matches('/').to_string();
+        self.current_path = path.trim_matches('/').to_string();
         self.selected_paths.clear();
         self.load_directory(&self.current_remote.clone(), &self.current_path.clone(), false);
     }
@@ -1382,10 +1382,10 @@ impl DesktopAppState {
             return;
         }
         let remote = self.current_remote.clone();
-        let clean_dst = dst_folder_path.trim().trim_matches('/').to_string();
+        let clean_dst = dst_folder_path.trim_matches('/').to_string();
         let mut moves: Vec<(FileEntry, String)> = Vec::new();
         for entry in entries {
-            let clean_src = entry.path.trim().trim_matches('/');
+            let clean_src = entry.path.trim_matches('/');
             // Prevent moving a folder into itself or a descendant, or moving into its own parent.
             if entry.is_dir
                 && (clean_dst == clean_src
@@ -2405,7 +2405,7 @@ impl DesktopAppState {
     }
 
     pub fn load_local_picker_dir(&mut self, path: &str) {
-        self.local_picker_path = path.trim().trim_matches('/').to_string();
+        self.local_picker_path = path.trim_matches('/').to_string();
         self.local_picker_loading = true;
         self.local_picker_error = None;
         let path_s = self.local_picker_path.clone();

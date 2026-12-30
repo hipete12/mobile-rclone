@@ -717,13 +717,18 @@ class UploadQueueManager(
                 val dirs = linkedSetOf<String>()
                 val items = mutableListOf<UploadBatchItem>()
 
+                /** Names that differ only in what the phone can't store must not end up in the same file. */
+                fun localName(entry: FileEntry, taken: MutableSet<String>): String =
+                    RcloneConfigHelper.freeName(RcloneConfigHelper.localFileName(entry.name), taken).also(taken::add)
+
                 suspend fun walkRemoteDir(remoteDirPath: String, relPrefix: String) {
                     dirs += relPrefix
                     val children = backend.list(batch.srcRemote, remoteDirPath)
                         .filterNot { RcloneConfigHelper.isHiddenMediaCacheFolder(it) }
                         .sortedBy { it.name.lowercase() }
+                    val names = HashSet<String>()
                     for (child in children) {
-                        val childRel = RcloneConfigHelper.joinPath(relPrefix, child.name)
+                        val childRel = RcloneConfigHelper.joinPath(relPrefix, localName(child, names))
                         if (child.isDir) {
                             walkRemoteDir(child.path, childRel)
                         } else {
@@ -738,14 +743,15 @@ class UploadQueueManager(
                     }
                 }
 
+                val names = HashSet<String>()
                 for (entry in batch.sourceRemoteEntries) {
                     if (entry.isDir) {
-                        walkRemoteDir(entry.path, entry.name)
+                        walkRemoteDir(entry.path, localName(entry, names))
                     } else {
                         items += UploadBatchItem(
                             index = items.size,
                             displayName = entry.name,
-                            relativePath = entry.name,
+                            relativePath = localName(entry, names),
                             remotePath = entry.path,
                             sizeBytes = entry.size.coerceAtLeast(0L)
                         )
@@ -1480,7 +1486,7 @@ class UploadQueueManager(
     }
 
     private fun stagedFileForItem(batchStagingDir: File, item: UploadBatchItem): File {
-        val safeName = item.displayName.replace(Regex("[^A-Za-z0-9._-]"), "_").ifBlank { "file" }
+        val safeName = item.displayName.replace(Regex("[^A-Za-z0-9._-]"), "_").takeLast(120).ifBlank { "file" }
         return File(batchStagingDir, "${item.index}_$safeName")
     }
 

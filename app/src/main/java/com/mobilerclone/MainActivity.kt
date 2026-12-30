@@ -3,6 +3,7 @@ package com.mobilerclone
 import android.Manifest
 import android.content.ActivityNotFoundException
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Color
 import android.net.Uri
 import android.os.Build
@@ -53,6 +54,7 @@ import com.mobilerclone.ui.RemotesScreen
 import com.mobilerclone.ui.SessionNavSnapshot
 import com.mobilerclone.ui.SortOrder
 import com.mobilerclone.ui.TextEditorScreen
+import com.mobilerclone.ui.SettingsScreen
 import com.mobilerclone.ui.TransfersScreen
 import com.mobilerclone.ui.UiEvent
 import com.mobilerclone.ui.theme.AppThemeMode
@@ -277,11 +279,22 @@ class MainActivity : ComponentActivity() {
         super.onDestroy()
     }
 
+    /** Before Android 11, a normal permission is enough for the files on the phone. */
+    private val storagePermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        when {
+            granted -> controller.refreshCurrentDirectory()
+            // Android does not ask again.
+            !shouldShowRequestPermissionRationale(Manifest.permission.WRITE_EXTERNAL_STORAGE) -> startActivity(
+                Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName"))
+            )
+        }
+    }
+
     private fun hasAllFilesAccess(): Boolean {
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             Environment.isExternalStorageManager()
         } else {
-            true
+            checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
         }
     }
 
@@ -294,6 +307,8 @@ class MainActivity : ComponentActivity() {
             runCatching { startActivity(intent) }.onFailure {
                 startActivity(Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION))
             }
+        } else {
+            storagePermission.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
         }
     }
 
@@ -551,12 +566,12 @@ internal fun MobileRcloneRoot(
         }
     }
 
-    // Handle Android Back button cleanly inside progress detail, image viewer, explorer folders, fullscreen grid, and editor.
+    // Handle Android Back button cleanly inside progress detail, image viewer, explorer folders and fullscreen grid.
+    // The text editor has its own handler, which asks before it drops changes.
     BackHandler(
         enabled = state.progressDetailTarget != null ||
             state.imageViewer != null ||
             state.videoPlayer != null ||
-            state.editorDoc != null ||
             isImmersiveGrid ||
             (state.activeTab == AppTab.EXPLORER && state.currentPath.isNotEmpty())
     ) {
@@ -564,7 +579,6 @@ internal fun MobileRcloneRoot(
             state.progressDetailTarget != null -> controller.closeProgressDetail()
             state.videoPlayer != null -> controller.closeVideoPlayer()
             state.imageViewer != null -> controller.closeImageViewer()
-            state.editorDoc != null -> controller.closeEditor()
             state.activeTab == AppTab.EXPLORER && state.currentPath.isNotEmpty() -> controller.navigateUp()
             isImmersiveGrid -> controller.setGridFullScreen(false)
         }
@@ -648,6 +662,7 @@ internal fun MobileRcloneRoot(
                 state = state,
                 controller = controller
             )
+            AppTab.SETTINGS -> SettingsScreen(state, controller)
         }
     }
 
@@ -658,7 +673,7 @@ internal fun MobileRcloneRoot(
             controller = controller,
             onOpenCacheSettings = {
                 controller.closeProgressDetail()
-                controller.selectTab(AppTab.EXPLORER)
+                controller.selectTab(AppTab.SETTINGS)
             },
             onDismiss = { controller.closeProgressDetail() }
         )

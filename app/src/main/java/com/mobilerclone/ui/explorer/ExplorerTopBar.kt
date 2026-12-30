@@ -20,18 +20,15 @@ import androidx.compose.material.icons.outlined.ArrowDropDown
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.ContentCut
-import androidx.compose.material.icons.outlined.DarkMode
 import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.FileDownload
 import androidx.compose.material.icons.outlined.Folder
 import androidx.compose.material.icons.outlined.Fullscreen
 import androidx.compose.material.icons.outlined.GridView
-import androidx.compose.material.icons.outlined.LightMode
 import androidx.compose.material.icons.outlined.PhotoLibrary
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.SelectAll
-import androidx.compose.material.icons.outlined.SwapVert
 import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -66,7 +63,6 @@ import com.mobilerclone.ui.MainController
 import com.mobilerclone.ui.MainUiState
 import com.mobilerclone.ui.SortOrder
 import com.mobilerclone.ui.components.AppIconButton
-import com.mobilerclone.ui.components.AppIcons
 import com.mobilerclone.ui.components.AppMenu
 import com.mobilerclone.ui.components.AppMenuItem
 import com.mobilerclone.ui.components.AppTextField
@@ -75,7 +71,6 @@ import com.mobilerclone.ui.components.BackButton
 import com.mobilerclone.ui.components.BarAction
 import com.mobilerclone.ui.components.CloseButton
 import com.mobilerclone.ui.components.remoteIcon
-import com.mobilerclone.ui.theme.AppThemeMode
 import com.mobilerclone.ui.theme.Dimens
 
 /**
@@ -90,8 +85,7 @@ internal fun ExplorerTopBar(
     showSearch: Boolean,
     onToggleSearch: () -> Unit,
     onOpenGridLayout: () -> Unit,
-    onOpenMediaCache: () -> Unit,
-    onOpenTransferLimits: () -> Unit
+    onOpenMediaCache: () -> Unit
 ) {
     val isGrid = state.viewMode == ExplorerViewMode.GRID
     val inFolder = state.currentPath.isNotEmpty()
@@ -121,7 +115,7 @@ internal fun ExplorerTopBar(
                 },
                 actions = actions,
                 menuContent = { close ->
-                    FolderMenu(state, controller, isGrid, wide, onOpenGridLayout, onOpenMediaCache, onOpenTransferLimits, close)
+                    FolderMenu(state, controller, isGrid, wide, onOpenGridLayout, onOpenMediaCache, close)
                 },
                 titleContent = {
                     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -228,7 +222,6 @@ private fun ColumnScope.FolderMenu(
     wide: Boolean,
     onOpenGridLayout: () -> Unit,
     onOpenMediaCache: () -> Unit,
-    onOpenTransferLimits: () -> Unit,
     close: () -> Unit
 ) {
     if (isGrid) {
@@ -246,30 +239,6 @@ private fun ColumnScope.FolderMenu(
             state.cachesCurrentFolder -> "On"
             else -> "Not for this folder"
         }
-    )
-    AppMenuItem(
-        "Transfers at once",
-        { close(); onOpenTransferLimits() },
-        icon = Icons.Outlined.SwapVert,
-        supporting = state.transferLimits.run { "$uploads up, $downloads down" }
-    )
-    AppMenuItem(
-        "Theme",
-        { close(); controller.cycleThemeMode() },
-        icon = if (state.themeMode == AppThemeMode.LIGHT) Icons.Outlined.LightMode else Icons.Outlined.DarkMode,
-        supporting = state.themeMode.displayName
-    )
-    AppMenuItem(
-        "Built-in image viewer",
-        { close(); controller.setUseBuiltinImageViewer(!state.useBuiltinImageViewer) },
-        icon = AppIcons.Image,
-        selected = state.useBuiltinImageViewer
-    )
-    AppMenuItem(
-        "Built-in video player",
-        { close(); controller.setUseBuiltinVideoPlayer(!state.useBuiltinVideoPlayer) },
-        icon = AppIcons.Video,
-        selected = state.useBuiltinVideoPlayer
     )
     HorizontalDivider(Modifier.padding(vertical = 4.dp))
     Text(

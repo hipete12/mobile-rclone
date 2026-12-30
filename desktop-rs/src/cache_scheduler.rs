@@ -441,7 +441,7 @@ impl PriorityMediaCacheScheduler {
     }
 
     pub fn open_folder(&self, remote: &str, path: &str, entries: &[FileEntry], retry: bool) {
-        let path = path.trim().trim_matches('/').to_string();
+        let path = path.trim_matches('/').to_string();
         if is_inside_media_cache_path(&path) || !self.shared.state.lock().unwrap().config.enabled {
             return;
         }
@@ -504,7 +504,7 @@ impl PriorityMediaCacheScheduler {
 
     /// Makes all copies in a folder and everything below it again, with the current settings.
     pub fn refresh_folder(&self, remote: &str, path: &str) {
-        let path = path.trim().trim_matches('/').to_string();
+        let path = path.trim_matches('/').to_string();
         let key = folder_key(remote, &path);
         self.shared.update(|st| {
             st.stopped = false;
@@ -585,7 +585,7 @@ impl PriorityMediaCacheScheduler {
     }
 
     pub fn clear_folder_state(&self, remote: &str, path: &str) {
-        let key = folder_key(remote, path.trim().trim_matches('/'));
+        let key = folder_key(remote, path.trim_matches('/'));
         self.shared.update(|st| {
             st.drop_waiting(|t| t.key() == key);
             st.stop_running(|t| t.key() == key);

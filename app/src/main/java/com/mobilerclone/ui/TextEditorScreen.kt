@@ -1,5 +1,6 @@
 package com.mobilerclone.ui
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -72,6 +73,8 @@ fun TextEditorScreen(
     var monospace by remember { mutableStateOf(true) }
     var confirmDiscard by remember { mutableStateOf(false) }
     val scheme = MaterialTheme.colorScheme
+    val close = { if (doc.isDirty) confirmDiscard = true else onClose() }
+    BackHandler(onBack = close)
     // Without room for a file name beside it, the button moves down to the status line.
     val narrow = LocalConfiguration.current.screenWidthDp / LocalDensity.current.fontScale < 300f
     val saveButton = @Composable { PrimaryButton("Save", { onSave(false) }, enabled = !isSaving) }
@@ -81,7 +84,7 @@ fun TextEditorScreen(
             AppTopBar(
                 title = doc.fileName,
                 navigationIcon = {
-                    BackButton({ if (doc.isDirty) confirmDiscard = true else onClose() }, contentDescription = "Close editor")
+                    BackButton(close, contentDescription = "Close editor")
                 },
                 menuContent = { close ->
                     AppMenuItem(

@@ -236,7 +236,7 @@ class FolderMediaCacheManager(
     fun isRemoteReadOnly(remote: String): Boolean = remote in readOnlyRemotes
 
     private fun folderKey(remote: String, folderPath: String): String =
-        "$remote::${folderPath.trim().trim('/')}"
+        "$remote::${folderPath.trim('/')}"
 
     /**
      * Returns the in-memory manifest entry for [fileName] in [remote]:[folderPath], if known.
@@ -321,7 +321,7 @@ class FolderMediaCacheManager(
         folderPath: String,
         folderEntries: List<FileEntry>
     ): MediaCacheManifest = withContext(ioDispatcher) {
-        val clean = folderPath.trim().trim('/')
+        val clean = folderPath.trim('/')
         if (RcloneConfigHelper.isInsideMediaCachePath(clean)) return@withContext MediaCacheManifest()
         val key = folderKey(remote, clean)
         manifestsByFolder[key]?.let { return@withContext it }
@@ -354,7 +354,7 @@ class FolderMediaCacheManager(
         onManifestUpdated: (MediaCacheManifest) -> Unit = {}
     ): Planned = withContext(ioDispatcher) {
         val cfg = config.normalized()
-        val path = folderPath.trim().trim('/')
+        val path = folderPath.trim('/')
         val nothing = FolderCacheStatus(remote = remote, folderPath = path)
         if (!mayCache(remote, path, cfg)) return@withContext Planned.Done(nothing)
         val key = folderKey(remote, path)
@@ -565,7 +565,7 @@ class FolderMediaCacheManager(
      * Deletes `<folderPath>/.img` and clears in-memory manifest metadata for this folder.
      */
     suspend fun clearFolderCache(remote: String, folderPath: String): Boolean = withContext(ioDispatcher) {
-        val cleanPath = folderPath.trim().trim('/')
+        val cleanPath = folderPath.trim('/')
         if (RcloneConfigHelper.isInsideMediaCachePath(cleanPath)) return@withContext false
         val key = folderKey(remote, cleanPath)
         val mutex = folderMutexes.computeIfAbsent(key) { Mutex() }
@@ -593,7 +593,7 @@ class FolderMediaCacheManager(
         onManifestUpdated: (MediaCacheManifest) -> Unit = {}
     ): CachedMediaEntry? = withContext(ioDispatcher) {
         val cfg = config.normalized()
-        val path = folderPath.trim().trim('/')
+        val path = folderPath.trim('/')
         if (entry.isDir ||
             !RcloneConfigHelper.isImageEntry(entry) ||
             remote in readOnlyRemotes ||

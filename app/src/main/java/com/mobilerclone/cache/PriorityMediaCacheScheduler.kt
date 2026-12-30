@@ -329,7 +329,7 @@ class PriorityMediaCacheScheduler(
         entries: List<FileEntry>,
         forceRetryReadOnly: Boolean = false
     ) {
-        val cleanPath = path.trim().trim('/')
+        val cleanPath = path.trim('/')
         if (RcloneConfigHelper.isInsideMediaCachePath(cleanPath) || !synchronized(lock) { config.enabled }) return
         val key = folderKey(remote, cleanPath)
         update {
@@ -373,7 +373,7 @@ class PriorityMediaCacheScheduler(
 
     /** Makes all copies in a folder and everything below it again, with the current settings. */
     fun refreshFolder(remote: String, path: String) {
-        val cleanPath = path.trim().trim('/')
+        val cleanPath = path.trim('/')
         val key = folderKey(remote, cleanPath)
         update {
             stopped = false
@@ -452,7 +452,7 @@ class PriorityMediaCacheScheduler(
     }
 
     fun clearFolderState(remote: String, path: String) {
-        val key = folderKey(remote, path.trim().trim('/'))
+        val key = folderKey(remote, path.trim('/'))
         update {
             uncount(takeWaiting { it.key == key })
             stopRunning { it.key == key }

@@ -41,7 +41,6 @@ import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.unit.dp
-import com.mobilerclone.cache.MediaCacheConfig
 import com.mobilerclone.rclone.FileEntry
 import com.mobilerclone.ui.components.AppIconButton
 import com.mobilerclone.ui.components.AppIcons
@@ -88,7 +87,6 @@ fun ExplorerScreen(
     var showDeviceUpload by remember { mutableStateOf(false) }
     var showGridLayout by remember { mutableStateOf(false) }
     var showMediaCache by remember { mutableStateOf(false) }
-    var showTransferLimits by remember { mutableStateOf(false) }
     var renameTarget by remember { mutableStateOf<FileEntry?>(null) }
     var deleteTargets by remember { mutableStateOf<List<FileEntry>?>(null) }
     var showSearch by remember { mutableStateOf(state.searchQuery.isNotEmpty()) }
@@ -124,8 +122,7 @@ fun ExplorerScreen(
                         if (!showSearch) controller.setSearchQuery("")
                     },
                     onOpenGridLayout = { showGridLayout = true },
-                    onOpenMediaCache = { showMediaCache = true },
-                    onOpenTransferLimits = { showTransferLimits = true }
+                    onOpenMediaCache = { showMediaCache = true }
                 )
             }
         },
@@ -218,9 +215,7 @@ fun ExplorerScreen(
             currentRemote = state.currentRemote,
             currentPath = state.currentPath,
             isOnThisDevice = state.isOnThisDevice,
-            onlineRemotes = state.remotes
-                .filterNot { it.isLocalStorage || it.name == MediaCacheConfig.LOCAL_REMOTE }
-                .map { it.name },
+            onlineRemotes = state.onlineRemotes,
             onDismiss = { showMediaCache = false },
             onSave = { config ->
                 showMediaCache = false
@@ -235,17 +230,6 @@ fun ExplorerScreen(
                 controller.refreshFolderCache(state.currentPath)
             },
             onClearCurrentFolder = { controller.clearCurrentFolderCache() }
-        )
-    }
-
-    if (showTransferLimits) {
-        TransferLimitsDialog(
-            initial = state.transferLimits,
-            onDismiss = { showTransferLimits = false },
-            onSave = { limits ->
-                showTransferLimits = false
-                controller.setTransferLimits(limits)
-            }
         )
     }
 

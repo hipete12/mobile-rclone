@@ -669,13 +669,24 @@ class UploadQueueManagerTest {
         val entries = List(8) { FileEntry("$it.jpg", "$it.jpg", 100) } + FileEntry("7.jpg", "other/7.jpg", 100)
         id = manager.enqueueRemoteDownload("drive", "", entries, dest.absolutePath)
         waitUntil { backend.running.size == 6 }
-        // Both files called 7.jpg have the same target. They go one after the other.
         (0..5).forEach { backend.finish("$it.jpg") }
-        waitUntil { backend.transfers.size == 2 }
-        delay(100)
-        assertEquals(listOf("6.jpg", "7.jpg"), backend.running)
+        waitUntil { backend.transfers.size == 3 }
+        assertEquals(listOf("6.jpg", "7.jpg", "7.jpg"), backend.running)
         finishAll()
-        assertEquals(8, dest.list()!!.size)
+        // Two files called 7.jpg do not overwrite each other.
+        assertEquals((0..7).map { "$it.jpg" }.plus("7 (1).jpg").sorted(), dest.list()!!.sorted())
+    }
+
+    @Test
+    fun downloadsGetNamesThatThePhoneCanStore() = withQueue(0) {
+        manager.onEngineReady()
+        val dest = File(root, "dest")
+        val entries = listOf("a:b.jpg", "a?b.jpg", "plain.jpg").map { FileEntry(it, "x/$it", 100) }
+        id = manager.enqueueRemoteDownload("drive", "x", entries, dest.absolutePath)
+        waitUntil { backend.running.size == 3 }
+        assertEquals(entries.map { it.name }.sorted(), backend.running)
+        finishAll()
+        assertEquals(listOf("a_b (1).jpg", "a_b.jpg", "plain.jpg"), dest.list()!!.sorted())
     }
 
     @Test

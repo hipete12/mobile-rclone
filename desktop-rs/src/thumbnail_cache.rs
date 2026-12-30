@@ -371,7 +371,7 @@ impl ThumbnailCache {
 }
 
 pub fn resolve_safe_local_file(root: &Path, rel_path: &str) -> Option<PathBuf> {
-    let clean = rel_path.trim().trim_matches('/');
+    let clean = rel_path.trim_matches('/');
     if clean.is_empty() {
         return None;
     }

@@ -156,8 +156,13 @@ class MobileRcloneApp : Application() {
         initMutex.withLock {
             if (!isEngineReady) {
                 val seedStore = KeystoreSeedStore(this)
-                val existingSeed = runCatching { seedStore.loadSeedJsonOrEmpty() }.getOrDefault("")
                 val vaultFile = File(noBackupFilesDir, "rclone.pqvault")
+                val hadVault = vaultFile.length() > 0
+                val existingSeed = runCatching { seedStore.loadSeedJsonOrEmpty() }.getOrElse { err ->
+                    // A new key would not open the remotes that are stored already.
+                    if (hadVault) throw IllegalStateException("The key for your remotes can't be read: ${err.message}", err)
+                    ""
+                }
                 val defaultLocalRoot = runCatching {
                     Environment.getExternalStorageDirectory()?.absolutePath
                 }.getOrNull()?.takeIf { it.isNotBlank() } ?: filesDir.absolutePath
@@ -168,7 +173,13 @@ class MobileRcloneApp : Application() {
                     defaultLocalRoot = defaultLocalRoot
                 )
                 if (existingSeed.isBlank() && res.keypairSeedJson.isNotBlank()) {
-                    seedStore.saveSeedJson(res.keypairSeedJson)
+                    try {
+                        seedStore.saveSeedJson(res.keypairSeedJson)
+                    } catch (err: Exception) {
+                        // Nobody could open it later on.
+                        if (!hadVault) vaultFile.delete()
+                        throw err
+                    }
                 }
                 securitySummary = res.security
                 runCatching { backend.setTransferLimits(transferLimits) }

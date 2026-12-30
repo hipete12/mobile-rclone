@@ -46,9 +46,11 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
-enum class AppTab { EXPLORER, REMOTES, TRANSFERS }
+enum class AppTab { EXPLORER, REMOTES, TRANSFERS, SETTINGS }
 
 enum class SortOrder { NAME_ASC, NAME_DESC, SIZE_DESC, MODIFIED_DESC }
 
@@ -200,6 +202,10 @@ data class MainUiState(
         )
     }
 
+    /** The remotes whose previews can be cached. */
+    val onlineRemotes: List<String>
+        get() = remotes.filterNot { it.isLocalStorage || it.name == MediaCacheConfig.LOCAL_REMOTE }.map { it.name }
+
     /** Files are being uploaded, downloaded, copied or moved. */
     val isTransferring: Boolean
         get() = uploadBatches.any { it.isActive } || transfers.any { it.isUnfinished }
@@ -285,6 +291,14 @@ class MainController(
     /** Where a download of the streamed file would be. */
     private var streamedFile: File? = null
     private var videoJob: Job? = null
+
+    private val limitsLock = Mutex()
+
+    /** Counts the times a folder was loaded. An answer that comes after the next question is not shown. */
+    private var folderLoads = 0
+
+    /** The remote and folder of the files in the state. */
+    private var shownFolder: Pair<String, String>? = null
 
     private val _events = MutableSharedFlow<UiEvent>(extraBufferCapacity = 16)
     val events: SharedFlow<UiEvent> = _events.asSharedFlow()
@@ -412,6 +426,7 @@ class MainController(
                 if (remotes.isNotEmpty()) {
                     val ok = loadDirectoryInternal(initialRemote, initialPath)
                     if (!ok && restoreState != null && initialPath.isNotEmpty()) {
+                        _state.update { it.copy(currentPath = "") }
                         loadDirectoryInternal(initialRemote, "")
                     }
                 }
@@ -433,7 +448,7 @@ class MainController(
         }
         if (tab == AppTab.TRANSFERS) {
             refreshTransfers()
-        } else if (tab == AppTab.REMOTES) {
+        } else if (tab == AppTab.REMOTES || tab == AppTab.SETTINGS) {
             refreshRemotes()
         }
     }
@@ -492,7 +507,10 @@ class MainController(
         val s = _state.value
         if (normalized.enabled) {
             if (!s.cachesCurrentFolder) _state.update { it.copy(folderCacheStatus = null) }
-            triggerFolderCacheSync(s.currentRemote, s.currentPath, s.entries, forceRetryReadOnly = true)
+            // A folder that is still loading does this when it is there.
+            if (!s.isLoadingFiles) {
+                triggerFolderCacheSync(s.currentRemote, s.currentPath, s.entries, forceRetryReadOnly = true)
+            }
         } else {
             _state.update {
                 it.copy(
@@ -615,6 +633,8 @@ class MainController(
                     activeTab = AppTab.EXPLORER,
                     currentRemote = remote,
                     currentPath = path,
+                    folderCacheStatus = null,
+                    currentFolderCacheManifest = MediaCacheManifest(),
                     selectedPaths = emptySet(),
                     searchQuery = "",
                     viewMode = ExplorerViewMode.LIST,
@@ -632,6 +652,8 @@ class MainController(
             _state.update {
                 it.copy(
                     currentPath = path,
+                    folderCacheStatus = null,
+                    currentFolderCacheManifest = MediaCacheManifest(),
                     selectedPaths = emptySet(),
                     viewMode = ExplorerViewMode.LIST,
                     isGridFullScreen = false,
@@ -654,28 +676,25 @@ class MainController(
         scope.launch { loadDirectoryInternal(s.currentRemote, s.currentPath) }
     }
 
+    /** Loads the open folder again. Does nothing when another one was opened in the meantime. */
     private suspend fun loadDirectoryInternal(
         remote: String,
         path: String,
         skipAutoCacheSync: Boolean = false
     ): Boolean {
-        _state.update {
-            it.copy(
-                isLoadingFiles = true,
-                errorMessage = null,
-                folderCacheStatus = null,
-                currentFolderCacheManifest = MediaCacheManifest()
-            )
-        }
+        fun isOpen() = _state.value.run { currentRemote == remote && currentPath == path }
+        if (!isOpen()) return false
+        val load = ++folderLoads
+        _state.update { it.copy(isLoadingFiles = true, errorMessage = null) }
         return runCatching { backend.list(remote, path) }
             .fold(
                 onSuccess = { items ->
                     val fastManifest = mediaCacheManager?.loadExistingManifestFast(remote, path, items)
                         ?: MediaCacheManifest()
+                    if (load != folderLoads || !isOpen()) return false
+                    shownFolder = remote to path
                     _state.update {
                         it.copy(
-                            currentRemote = remote,
-                            currentPath = path,
                             entries = items,
                             currentFolderCacheManifest = fastManifest,
                             isLoadingFiles = false
@@ -687,8 +706,11 @@ class MainController(
                     true
                 },
                 onFailure = { err ->
+                    if (load != folderLoads || !isOpen()) return false
                     _state.update {
                         it.copy(
+                            // Never the files of the folder before under the name of this one.
+                            entries = if (shownFolder == remote to path) it.entries else emptyList(),
                             isLoadingFiles = false,
                             errorMessage = err.message ?: "Failed to list $remote:$path"
                         )
@@ -892,7 +914,9 @@ class MainController(
                     _state.update {
                         it.copy(
                             isSavingEditor = false,
-                            editorDoc = if (closeAfterSave) null else doc.copy(originalContent = doc.content, isNew = false),
+                            // What was typed while it was being saved is kept, and is not saved yet.
+                            editorDoc = it.editorDoc?.copy(originalContent = doc.content, isNew = false)
+                                ?.takeUnless { now -> closeAfterSave && !now.isDirty },
                             statusMessage = "Saved ${doc.fileName}"
                         )
                     }
@@ -1043,15 +1067,6 @@ class MainController(
         onThemeModeChanged(mode)
     }
 
-    fun cycleThemeMode() {
-        val next = when (_state.value.themeMode) {
-            AppThemeMode.SYSTEM -> AppThemeMode.DARK
-            AppThemeMode.DARK -> AppThemeMode.LIGHT
-            AppThemeMode.LIGHT -> AppThemeMode.SYSTEM
-        }
-        setThemeMode(next)
-    }
-
     fun openProgressDetail(target: ProgressDetailTarget) {
         _state.update { it.copy(progressDetailTarget = target) }
     }
@@ -1133,7 +1148,8 @@ class MainController(
         onTransferLimitsChanged(normalized)
         uploadQueueManager?.setTransferLimits(normalized)
         scope.launch {
-            runCatching { backend.setTransferLimits(normalized) }.onFailure { postError(it.message ?: "Unable to set the limits") }
+            // One after the other, and always the latest, or an older number could arrive last.
+            limitsLock.withLock { runCatching { backend.setTransferLimits(_state.value.transferLimits) } }.onFailure { postError(it.message ?: "Unable to set the limits") }
         }
     }
 
@@ -1439,18 +1455,19 @@ class MainController(
                 backend.deleteRemote(name)
                 backend.listRemotes()
             }.onSuccess { remotes ->
-                val nextRemote = if (_state.value.currentRemote == name) {
-                    remotes.firstOrNull()?.name ?: "local"
-                } else {
-                    _state.value.currentRemote
-                }
+                val next = remotes.firstOrNull()?.name
+                val wasOpen = _state.value.currentRemote == name
                 _state.update {
                     it.copy(
                         remotes = remotes,
-                        currentRemote = nextRemote,
+                        currentRemote = if (wasOpen) next ?: "local" else it.currentRemote,
+                        currentPath = if (wasOpen) "" else it.currentPath,
+                        entries = if (wasOpen) emptyList() else it.entries,
+                        selectedPaths = if (wasOpen) emptySet() else it.selectedPaths,
                         statusMessage = "Removed remote $name"
                     )
                 }
+                if (wasOpen && next != null) loadDirectoryInternal(next, "")
             }.onFailure { err ->
                 _state.update { it.copy(errorMessage = err.message) }
             }

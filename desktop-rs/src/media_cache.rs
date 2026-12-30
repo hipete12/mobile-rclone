@@ -738,7 +738,7 @@ impl FolderMediaCacheManager {
     }
 
     fn folder_key(remote: &str, folder_path: &str) -> String {
-        format!("{}::{}", remote, folder_path.trim().trim_matches('/'))
+        format!("{}::{}", remote, folder_path.trim_matches('/'))
     }
 
     pub fn backend(&self) -> Arc<dyn RcloneBackend> {
@@ -802,7 +802,7 @@ impl FolderMediaCacheManager {
     }
 
     pub async fn clear_folder_cache(&self, remote: &str, folder_path: &str) -> bool {
-        let clean = folder_path.trim().trim_matches('/');
+        let clean = folder_path.trim_matches('/');
         if is_inside_media_cache_path(clean) {
             return false;
         }
@@ -836,7 +836,7 @@ impl FolderMediaCacheManager {
         folder_path: &str,
         folder_entries: &[FileEntry],
     ) -> MediaCacheManifest {
-        let clean = folder_path.trim().trim_matches('/').to_string();
+        let clean = folder_path.trim_matches('/').to_string();
         // Copies that an older version left on this device are not kept up to date: ignore them.
         if is_inside_media_cache_path(&clean)
             || !folder_entries.iter().any(is_hidden_media_cache_folder)
@@ -887,7 +887,7 @@ impl FolderMediaCacheManager {
         on_manifest: &mut (dyn FnMut(MediaCacheManifest) + Send),
     ) -> Planned {
         let cfg = config.normalized();
-        let clean = folder_path.trim().trim_matches('/').to_string();
+        let clean = folder_path.trim_matches('/').to_string();
         let nothing = FolderCacheStatus {
             remote: remote.to_string(),
             folder_path: clean.clone(),
@@ -1158,7 +1158,7 @@ impl FolderMediaCacheManager {
         FM: FnMut(MediaCacheManifest),
     {
         let cfg = config.normalized();
-        let clean = folder_path.trim().trim_matches('/').to_string();
+        let clean = folder_path.trim_matches('/').to_string();
         if entry.is_dir
             || !is_image_entry(entry)
             || is_inside_media_cache_path(&clean)

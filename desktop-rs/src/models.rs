@@ -556,12 +556,12 @@ impl CacheLocation {
     pub fn new(remote: &str, path: &str) -> Self {
         Self {
             remote: remote.trim().to_string(),
-            path: path.trim().trim_matches('/').to_string(),
+            path: path.trim_matches('/').to_string(),
         }
     }
 
     pub fn contains(&self, remote: &str, path: &str) -> bool {
-        let path = path.trim().trim_matches('/');
+        let path = path.trim_matches('/');
         self.remote == remote
             && (self.path.is_empty()
                 || path

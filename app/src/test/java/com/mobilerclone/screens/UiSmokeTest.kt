@@ -38,6 +38,9 @@ class UiSmokeTest {
     fun transferDetail() = render("65_detail_batch")
 
     @Test
+    fun settings() = render("75_settings")
+
+    @Test
     fun editor() = render("70_editor")
 
     @Test

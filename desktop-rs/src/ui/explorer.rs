@@ -349,9 +349,9 @@ fn handle_explorer_shortcuts(
 }
 
 fn can_drop_onto_folder(dragged: &[FileEntry], dst_folder: &str) -> bool {
-    let clean_dst = dst_folder.trim().trim_matches('/');
+    let clean_dst = dst_folder.trim_matches('/');
     dragged.iter().any(|entry| {
-        let clean_src = entry.path.trim().trim_matches('/');
+        let clean_src = entry.path.trim_matches('/');
         if entry.is_dir
             && (clean_dst == clean_src || clean_dst.starts_with(&format!("{}/", clean_src)))
         {

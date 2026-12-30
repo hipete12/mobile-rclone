@@ -20,9 +20,11 @@ import com.mobilerclone.rclone.SecuritySummary
 import com.mobilerclone.rclone.StreamRegistration
 import com.mobilerclone.rclone.StreamStatus
 import com.mobilerclone.rclone.TransferJob
+import com.mobilerclone.rclone.TransferLimits
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.advanceUntilIdle
@@ -1308,6 +1310,137 @@ class MainControllerTest {
         assertEquals("local", s.currentRemote)
         assertEquals("", s.currentPath)
         assertEquals(ExplorerViewMode.LIST, s.viewMode)
+        controller.dispose()
+    }
+
+    /** Answers when the test says so. */
+    private class SlowBackend(private val base: FakeRcloneBackend) : RcloneBackend by base {
+        val gates = mutableMapOf<String, CompletableDeferred<Unit>>()
+        val limits = mutableListOf<TransferLimits>()
+
+        override suspend fun list(remote: String, path: String): List<FileEntry> {
+            gates[path]?.await()
+            return base.list(remote, path)
+        }
+
+        override suspend fun writeText(remote: String, path: String, content: String) {
+            gates["write"]?.await()
+            base.writeText(remote, path, content)
+        }
+
+        override suspend fun setTransferLimits(limits: TransferLimits) {
+            gates["limits ${limits.uploads}"]?.await()
+            this.limits += limits
+        }
+    }
+
+    @Test
+    fun `a slow folder does not pull the user back`() = runTest {
+        val backend = SlowBackend(FakeRcloneBackend())
+        val controller = MainController(backend, dispatcher = StandardTestDispatcher(testScheduler))
+        controller.start()
+        advanceUntilIdle()
+        val slow = CompletableDeferred<Unit>().also { backend.gates["Documents"] = it }
+
+        controller.navigateToPath("Documents")
+        advanceUntilIdle()
+        assertTrue(controller.state.value.isLoadingFiles)
+        controller.navigateToPath("Movies")
+        advanceUntilIdle()
+        slow.complete(Unit)
+        advanceUntilIdle()
+
+        val s = controller.state.value
+        assertEquals("Movies", s.currentPath)
+        assertEquals(listOf("demo.mp4"), s.entries.map { it.name })
+        assertFalse(s.isLoadingFiles)
+        controller.dispose()
+    }
+
+    @Test
+    fun `a folder that can't be opened does not show the files of the last one`() = runTest {
+        val backend = SlowBackend(FakeRcloneBackend())
+        val controller = MainController(backend, dispatcher = StandardTestDispatcher(testScheduler))
+        controller.start()
+        advanceUntilIdle()
+        backend.gates["Movies"] = CompletableDeferred<Unit>().apply { completeExceptionally(RcloneException("offline")) }
+
+        controller.navigateToPath("Movies")
+        advanceUntilIdle()
+        assertEquals("offline", controller.state.value.errorMessage)
+        assertTrue(controller.state.value.entries.isEmpty())
+
+        // But a failed refresh keeps what is there.
+        controller.navigateToPath("Documents")
+        advanceUntilIdle()
+        backend.gates["Documents"] = CompletableDeferred<Unit>().apply { completeExceptionally(RcloneException("offline")) }
+        controller.refreshCurrentDirectory()
+        advanceUntilIdle()
+        assertEquals(listOf("welcome.md"), controller.state.value.entries.map { it.name })
+        controller.dispose()
+    }
+
+    @Test
+    fun `removing the open remote opens another one`() = runTest {
+        val fake = FakeRcloneBackend()
+        fake.configs["cloud"] = linkedMapOf("type" to "s3")
+        fake.files["cloud"] = linkedMapOf("a" to null, "a/b.txt" to ByteArray(1))
+        val controller = MainController(fake, dispatcher = StandardTestDispatcher(testScheduler))
+        controller.start()
+        advanceUntilIdle()
+        controller.openRemote("cloud", "a")
+        advanceUntilIdle()
+        controller.deleteRemote("cloud")
+        advanceUntilIdle()
+
+        val s = controller.state.value
+        assertEquals("local" to "", s.currentRemote to s.currentPath)
+        assertTrue(s.entries.any { it.name == "Documents" })
+        controller.dispose()
+    }
+
+    @Test
+    fun `text typed while it is being saved is not lost`() = runTest {
+        val backend = SlowBackend(FakeRcloneBackend())
+        val controller = MainController(backend, dispatcher = StandardTestDispatcher(testScheduler))
+        controller.start()
+        advanceUntilIdle()
+        controller.createNewTextFile("note.txt")
+        controller.updateEditorContent("one")
+        val writing = CompletableDeferred<Unit>().also { backend.gates["write"] = it }
+        controller.saveEditorDocument(closeAfterSave = true)
+        advanceUntilIdle()
+        controller.updateEditorContent("one two")
+        writing.complete(Unit)
+        advanceUntilIdle()
+
+        val doc = controller.state.value.editorDoc
+        assertEquals("one two", doc?.content)
+        assertTrue(doc!!.isDirty)
+        controller.saveEditorDocument(closeAfterSave = true)
+        advanceUntilIdle()
+        assertNull(controller.state.value.editorDoc)
+        assertEquals("one two", backend.readText("local", "note.txt"))
+        controller.dispose()
+    }
+
+    @Test
+    fun `the engine ends up with the last transfer limits`() = runTest {
+        val backend = SlowBackend(FakeRcloneBackend())
+        val saved = mutableListOf<TransferLimits>()
+        val controller = MainController(
+            backend, dispatcher = StandardTestDispatcher(testScheduler), onTransferLimitsChanged = { saved += it }
+        )
+        val first = CompletableDeferred<Unit>().also { backend.gates["limits 5"] = it }
+        controller.setTransferLimits(TransferLimits(5, 5))
+        advanceUntilIdle()
+        controller.setTransferLimits(TransferLimits(6, 6))
+        controller.setTransferLimits(TransferLimits(7, 5000))
+        advanceUntilIdle()
+        first.complete(Unit)
+        advanceUntilIdle()
+        assertEquals(TransferLimits(7, TransferLimits.MAX), backend.limits.last())
+        assertEquals(TransferLimits(7, TransferLimits.MAX), saved.last())
         controller.dispose()
     }
 }
