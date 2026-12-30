@@ -80,7 +80,7 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
 
         val app = application as MobileRcloneApp
-        val prefs = app.getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+        val prefs = app.getSharedPreferences(MobileRcloneApp.PREFS_NAME, MODE_PRIVATE)
         val savedGridConfig = GridViewConfig(
             columns = prefs.getInt(KEY_GRID_COLUMNS, GridViewConfig.DEFAULT_COLUMNS),
             spacingDp = prefs.getInt(KEY_GRID_SPACING_DP, GridViewConfig.DEFAULT_SPACING_DP),
@@ -141,6 +141,8 @@ class MainActivity : ComponentActivity() {
                         .apply()
                 },
                 uploadQueueManager = app.uploadQueueManager,
+                initialTransferLimits = app.transferLimits,
+                onTransferLimitsChanged = { limits -> app.transferLimits = limits },
                 initialUseBuiltinImageViewer = savedUseBuiltinImageViewer,
                 onUseBuiltinImageViewerChanged = { enabled ->
                     prefs.edit().putBoolean(KEY_USE_BUILTIN_IMAGE_VIEWER, enabled).apply()
@@ -395,7 +397,6 @@ class MainActivity : ComponentActivity() {
     }
 
     companion object {
-        private const val PREFS_NAME = "mobile_rclone_prefs"
         private const val KEY_GRID_COLUMNS = "grid_columns"
         private const val KEY_GRID_SPACING_DP = "grid_spacing_dp"
         private const val KEY_GRID_SHOW_LABELS = "grid_show_labels"

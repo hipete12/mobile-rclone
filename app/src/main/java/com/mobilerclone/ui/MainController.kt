@@ -19,6 +19,7 @@ import com.mobilerclone.rclone.RemoteInfo
 import com.mobilerclone.rclone.SecuritySummary
 import com.mobilerclone.rclone.StreamRegistration
 import com.mobilerclone.rclone.TransferJob
+import com.mobilerclone.rclone.TransferLimits
 import com.mobilerclone.ui.theme.AppThemeMode
 import com.mobilerclone.upload.UploadBatch
 import com.mobilerclone.upload.UploadQueueEvent
@@ -156,6 +157,7 @@ data class MainUiState(
     val mediaCacheConfig: MediaCacheConfig = MediaCacheConfig(),
     val folderCacheStatus: FolderCacheStatus? = null,
     val backgroundCacheStatus: BackgroundCacheStatus = BackgroundCacheStatus(),
+    val transferLimits: TransferLimits = TransferLimits(),
     val currentFolderCacheManifest: MediaCacheManifest = MediaCacheManifest(),
     val selectedPaths: Set<String> = emptySet(),
     val clipboard: ClipboardState? = null,
@@ -254,6 +256,8 @@ class MainController(
     initialMediaCacheConfig: MediaCacheConfig = MediaCacheConfig(),
     private val onMediaCacheConfigChanged: (MediaCacheConfig) -> Unit = {},
     private val uploadQueueManager: UploadQueueManager? = null,
+    initialTransferLimits: TransferLimits = TransferLimits(),
+    private val onTransferLimitsChanged: (TransferLimits) -> Unit = {},
     initialUseBuiltinImageViewer: Boolean = true,
     private val onUseBuiltinImageViewerChanged: (Boolean) -> Unit = {},
     initialUseBuiltinVideoPlayer: Boolean = true,
@@ -272,6 +276,7 @@ class MainController(
             useBuiltinImageViewer = initialUseBuiltinImageViewer,
             useBuiltinVideoPlayer = initialUseBuiltinVideoPlayer,
             mediaCacheConfig = initialMediaCacheConfig.normalized(),
+            transferLimits = initialTransferLimits.normalized(),
             uploadBatches = uploadQueueManager?.batches?.value ?: emptyList()
         )
     )
@@ -1120,6 +1125,16 @@ class MainController(
     fun setUseBuiltinVideoPlayer(enabled: Boolean) {
         _state.update { it.copy(useBuiltinVideoPlayer = enabled) }
         onUseBuiltinVideoPlayerChanged(enabled)
+    }
+
+    fun setTransferLimits(limits: TransferLimits) {
+        val normalized = limits.normalized()
+        _state.update { it.copy(transferLimits = normalized) }
+        onTransferLimitsChanged(normalized)
+        uploadQueueManager?.setTransferLimits(normalized)
+        scope.launch {
+            runCatching { backend.setTransferLimits(normalized) }.onFailure { postError(it.message ?: "Unable to set the limits") }
+        }
     }
 
     /** Plays a video in the app. The small copy is used where the settings prefer it. */

@@ -31,6 +31,7 @@ import androidx.compose.material.icons.outlined.PhotoLibrary
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.SelectAll
+import androidx.compose.material.icons.outlined.SwapVert
 import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -89,7 +90,8 @@ internal fun ExplorerTopBar(
     showSearch: Boolean,
     onToggleSearch: () -> Unit,
     onOpenGridLayout: () -> Unit,
-    onOpenMediaCache: () -> Unit
+    onOpenMediaCache: () -> Unit,
+    onOpenTransferLimits: () -> Unit
 ) {
     val isGrid = state.viewMode == ExplorerViewMode.GRID
     val inFolder = state.currentPath.isNotEmpty()
@@ -119,7 +121,7 @@ internal fun ExplorerTopBar(
                 },
                 actions = actions,
                 menuContent = { close ->
-                    FolderMenu(state, controller, isGrid, wide, onOpenGridLayout, onOpenMediaCache, close)
+                    FolderMenu(state, controller, isGrid, wide, onOpenGridLayout, onOpenMediaCache, onOpenTransferLimits, close)
                 },
                 titleContent = {
                     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -226,6 +228,7 @@ private fun ColumnScope.FolderMenu(
     wide: Boolean,
     onOpenGridLayout: () -> Unit,
     onOpenMediaCache: () -> Unit,
+    onOpenTransferLimits: () -> Unit,
     close: () -> Unit
 ) {
     if (isGrid) {
@@ -243,6 +246,12 @@ private fun ColumnScope.FolderMenu(
             state.cachesCurrentFolder -> "On"
             else -> "Not for this folder"
         }
+    )
+    AppMenuItem(
+        "Transfers at once",
+        { close(); onOpenTransferLimits() },
+        icon = Icons.Outlined.SwapVert,
+        supporting = state.transferLimits.run { "$uploads up, $downloads down" }
     )
     AppMenuItem(
         "Theme",

@@ -135,6 +135,8 @@ class AndroidUploadSourceBridge(
         }
     }
 
+    private val treeLock = Any()
+
     override fun copyFileToSafTree(localFile: File, treeUriString: String, relativePath: String): Long {
         val treeUri = Uri.parse(treeUriString)
         val rootDocId = DocumentsContract.getTreeDocumentId(treeUri)
@@ -144,22 +146,25 @@ class AndroidUploadSourceBridge(
             throw IllegalArgumentException("Empty destination relative path")
         }
 
-        var parentDocId = rootDocId
-        for (dirName in parts.dropLast(1)) {
-            parentDocId = findOrCreateSafDir(treeUri, parentDocId, dirName)
-        }
         val fileName = parts.last()
-        findChildDocId(treeUri, parentDocId, fileName)?.let { existingId ->
-            val existingUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, existingId)
-            runCatching { DocumentsContract.deleteDocument(context.contentResolver, existingUri) }
-        }
-        val parentUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, parentDocId)
-        val createdUri = DocumentsContract.createDocument(
-            context.contentResolver,
-            parentUri,
-            guessMimeForName(fileName),
-            fileName
-        ) ?: throw IllegalStateException("Unable to create $fileName in selected folder")
+        // One at a time, or two files that need the same new folder would both create it.
+        val createdUri = synchronized(treeLock) {
+            var parentDocId = rootDocId
+            for (dirName in parts.dropLast(1)) {
+                parentDocId = findOrCreateSafDir(treeUri, parentDocId, dirName)
+            }
+            findChildDocId(treeUri, parentDocId, fileName)?.let { existingId ->
+                val existingUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, existingId)
+                runCatching { DocumentsContract.deleteDocument(context.contentResolver, existingUri) }
+            }
+            val parentUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, parentDocId)
+            DocumentsContract.createDocument(
+                context.contentResolver,
+                parentUri,
+                guessMimeForName(fileName),
+                fileName
+            )
+        } ?: throw IllegalStateException("Unable to create $fileName in selected folder")
 
         var copied = 0L
         val out = context.contentResolver.openOutputStream(createdUri, "wt")

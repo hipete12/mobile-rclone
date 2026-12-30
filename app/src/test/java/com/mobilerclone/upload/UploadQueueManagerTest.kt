@@ -1,11 +1,16 @@
 package com.mobilerclone.upload
 
+import com.mobilerclone.rclone.FileEntry
 import com.mobilerclone.rclone.RcloneBackend
+import com.mobilerclone.rclone.RcloneException
 import com.mobilerclone.rclone.TransferJob
+import com.mobilerclone.rclone.TransferLimits
 import com.mobilerclone.ui.FakeRcloneBackend
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -13,6 +18,7 @@ import org.junit.Test
 import java.io.File
 import java.nio.file.Files
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -235,6 +241,7 @@ class UploadQueueManagerTest {
                 minStagingHeadroomBytes = 0L,
                 retryDelaysMs = listOf(10L)
             )
+            manager.setTransferLimits(TransferLimits(uploads = 1))
             manager.onEngineReady()
             val batchId = manager.enqueueSafFolder("content://tree/trip", "drive", "")
 
@@ -316,6 +323,7 @@ class UploadQueueManagerTest {
                 minStagingHeadroomBytes = 0L,
                 retryDelaysMs = listOf(10L)
             )
+            mgr1.setTransferLimits(TransferLimits(uploads = 1))
             mgr1.onEngineReady()
             val batchId = mgr1.enqueueSafFolder("content://tree/album", "drive", "")
             waitUntil { secondFileStarted.get() }
@@ -515,5 +523,232 @@ class UploadQueueManagerTest {
         } finally {
             root.deleteRecursively()
         }
+    }
+
+    /** Every transfer waits until [finish] or a cancel, and [transfers] shows which ones run. */
+    private class GatedBackend : RcloneBackend by FakeRcloneBackend() {
+        class Transfer(val path: String, val size: Long) {
+            val end = CompletableDeferred<Unit>()
+        }
+
+        val transfers = ConcurrentHashMap<String, Transfer>()
+        val done = CopyOnWriteArrayList<String>()
+        val most = AtomicInteger()
+
+        private suspend fun run(id: String, path: String, size: Long) {
+            assertTrue("two at once for $path", transfers.values.none { it.path == path })
+            val transfer = Transfer(path, size)
+            transfers[id] = transfer
+            most.updateAndGet { maxOf(it, transfers.size) }
+            try {
+                transfer.end.await()
+                done += path
+            } finally {
+                transfers.remove(id)
+            }
+        }
+
+        fun finish(path: String) = transfers.values.first { it.path == path }.end.complete(Unit)
+
+        fun fail(path: String, message: String) =
+            transfers.values.first { it.path == path }.end.completeExceptionally(RcloneException(message))
+
+        val running get() = transfers.values.map { it.path.substringAfterLast('/') }.sorted()
+
+        override suspend fun uploadLocalTrackedWithId(
+            localPath: String, remote: String, path: String, transferId: String, hiddenFromList: Boolean
+        ) {
+            if (!File(localPath).exists()) throw RcloneException("no such file: $localPath")
+            run(transferId, path, File(localPath).length())
+        }
+
+        override suspend fun downloadLocalTrackedWithId(
+            remote: String, path: String, destLocalPath: String, transferId: String, hiddenFromList: Boolean
+        ): Long {
+            run(transferId, path, 100)
+            File(destLocalPath).writeText(path)
+            return 100
+        }
+
+        override suspend fun getTransfer(id: String): TransferJob {
+            val transfer = transfers[id] ?: throw RcloneException("not found")
+            return TransferJob(
+                id = id, operation = "upload", srcRemote = "", srcPath = "", dstRemote = "", dstPath = transfer.path,
+                status = "running", totalBytes = transfer.size, transferredBytes = transfer.size / 2, speedBytesPerSec = 10.0
+            )
+        }
+
+        override suspend fun cancelTransfer(id: String): Boolean =
+            transfers[id]?.end?.completeExceptionally(RcloneException("context canceled")) ?: false
+    }
+
+    private class QueueRig(files: Int, val root: File, private val headroom: Long = 0L) {
+        val backend = GatedBackend()
+        val names = List(files) { "%02d.jpg".format(it) }
+        val stagedNow get() = File(root, "upload_staging").walk().filter { it.isFile }.count()
+        val bridge = object : UploadSourceBridge {
+            override fun discoverSafTree(treeUriString: String) = UploadSourceBridge.DiscoveredTree(
+                "Trip", emptyList(), names.map { UploadSourceBridge.DiscoveredFile(it, it, 100, it) }
+            )
+            override fun discoverSafFiles(uriStrings: List<String>) = emptyList<UploadSourceBridge.DiscoveredFile>()
+            override fun copyUriToFile(uriString: String, destFile: File): Long {
+                destFile.parentFile?.mkdirs()
+                destFile.writeBytes(ByteArray(100))
+                return 100
+            }
+            override fun localStorageFile(relPath: String): File? = null
+        }
+        var manager = newManager()
+        lateinit var id: String
+        val batch get() = manager.batches.value.first { it.id == id }
+
+        fun newManager() = UploadQueueManager(
+            backend, bridge, root, dispatcher = Dispatchers.IO, minStagingHeadroomBytes = headroom,
+            retryDelaysMs = listOf(10L)
+        )
+
+        suspend fun upload(limit: Int) {
+            manager.setTransferLimits(TransferLimits(uploads = limit, downloads = 1))
+            manager.onEngineReady()
+            id = manager.enqueueSafFolder("content://tree", "drive", "")
+        }
+
+        suspend fun finishAll() {
+            while (batch.status != UploadBatchStatus.COMPLETED) {
+                backend.transfers.values.forEach { it.end.complete(Unit) }
+                delay(5)
+            }
+        }
+    }
+
+    private fun withQueue(files: Int, headroom: Long = 0L, test: suspend QueueRig.() -> Unit) = runBlocking {
+        val root = Files.createTempDirectory("queue_rig").toFile()
+        val rig = QueueRig(files, root, headroom)
+        try {
+            withTimeout(20_000) { rig.test() }
+        } finally {
+            rig.manager.shutdown()
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun severalFilesAreUploadedAtOnceAndTheLimitAppliesRightAway() = withQueue(12) {
+        upload(limit = 3)
+        waitUntil { backend.running.size == 3 }
+        waitUntil { batch.activeFileTransferredBytes == 150L }
+        assertEquals("00.jpg and 2 more", batch.activeFileName)
+        assertEquals(300L, batch.activeFileTotalBytes)
+        assertEquals(30.0, batch.speedBytesPerSec, 0.01)
+        assertEquals("Uploading 0/12: 00.jpg and 2 more", batch.statusDetail)
+        assertEquals(150L, batch.aggregateTransferredBytes)
+
+        // A free place is used at once, without waiting for the others.
+        backend.finish("Trip/01.jpg")
+        waitUntil { backend.running == listOf("00.jpg", "02.jpg", "03.jpg") }
+        assertEquals(1, batch.completedFiles)
+
+        manager.setTransferLimits(TransferLimits(uploads = 5))
+        waitUntil { backend.running.size == 5 }
+        manager.setTransferLimits(TransferLimits(uploads = 1))
+        for (name in listOf("00", "02", "03", "04")) backend.finish("Trip/$name.jpg")
+        waitUntil { batch.completedFiles == 5 }
+        delay(100)
+        assertEquals(listOf("05.jpg"), backend.running)
+        finishAll()
+        assertEquals(5, backend.most.get())
+        assertEquals(names.map { "Trip/$it" }, backend.done.sorted())
+        assertEquals("", batch.activeFileName)
+    }
+
+    @Test
+    fun downloadsHaveTheirOwnLimit() = withQueue(0) {
+        manager.setTransferLimits(TransferLimits(uploads = 1, downloads = 6))
+        manager.onEngineReady()
+        val dest = File(root, "dest")
+        val entries = List(8) { FileEntry("$it.jpg", "$it.jpg", 100) } + FileEntry("7.jpg", "other/7.jpg", 100)
+        id = manager.enqueueRemoteDownload("drive", "", entries, dest.absolutePath)
+        waitUntil { backend.running.size == 6 }
+        // Both files called 7.jpg have the same target. They go one after the other.
+        (0..5).forEach { backend.finish("$it.jpg") }
+        waitUntil { backend.transfers.size == 2 }
+        delay(100)
+        assertEquals(listOf("6.jpg", "7.jpg"), backend.running)
+        finishAll()
+        assertEquals(8, dest.list()!!.size)
+    }
+
+    @Test
+    fun pauseStopsAllFilesAndResumeKeepsWhatIsDone() = withQueue(8) {
+        upload(limit = 4)
+        waitUntil { backend.running.size == 4 }
+        backend.finish("Trip/02.jpg")
+        waitUntil { "04.jpg" in backend.running }
+        manager.pauseBatch(id)
+        waitUntil { backend.transfers.isEmpty() && batch.status == UploadBatchStatus.PAUSED }
+        delay(100)
+        assertTrue(backend.running.isEmpty())
+        waitUntil { batch.items.none { it.status == UploadItemStatus.UPLOADING } }
+        assertEquals(1, batch.completedFiles)
+        assertEquals("", batch.activeFileName)
+
+        // Also when the user changes their mind quickly.
+        manager.resumeBatch(id)
+        waitUntil { backend.running.size == 4 }
+        manager.pauseBatch(id)
+        waitUntil { batch.status == UploadBatchStatus.PAUSED }
+        manager.resumeBatch(id)
+        waitUntil { backend.running.size == 4 }
+        finishAll()
+        assertEquals("nothing is sent twice", names.map { "Trip/$it" }, backend.done.sorted())
+    }
+
+    @Test
+    fun aLostConnectionStopsTheOtherFilesTooAndTheBatchCanGoOn() = withQueue(6) {
+        upload(limit = 3)
+        waitUntil { backend.running.size == 3 }
+        backend.finish("Trip/00.jpg")
+        waitUntil { "03.jpg" in backend.running }
+        // The second attempt still finds the staged file.
+        backend.fail("Trip/01.jpg", "connection reset")
+        waitUntil { batch.items[1].attempts == 2 && "01.jpg" in backend.running }
+        backend.fail("Trip/01.jpg", "connection reset")
+        waitUntil { batch.status == UploadBatchStatus.INTERRUPTED }
+        assertTrue(backend.running.isEmpty())
+        assertEquals("connection reset", batch.lastError)
+        assertEquals(1, batch.completedFiles)
+        assertEquals(1, batch.failedFiles)
+
+        // After a restart of the app, only the rest is sent.
+        manager.shutdown()
+        manager = newManager()
+        manager.onEngineReady()
+        manager.resumeBatch(id)
+        finishAll()
+        assertEquals(names.map { "Trip/$it" }, backend.done.sorted())
+        assertEquals(0, stagedNow)
+    }
+
+    @Test
+    fun cancelStopsAllFilesAndRemovesTheCopies() = withQueue(5) {
+        upload(limit = 3)
+        waitUntil { backend.running.size == 3 }
+        manager.cancelBatch(id)
+        waitUntil { batch.status == UploadBatchStatus.CANCELLED && backend.transfers.isEmpty() }
+        waitUntil { stagedNow == 0 }
+        delay(100)
+        assertTrue(backend.running.isEmpty())
+        assertTrue(backend.done.isEmpty())
+    }
+
+    @Test
+    fun withLittleSpaceFilesAreCopiedOneAtATime() = withQueue(5, headroom = Long.MAX_VALUE / 4) {
+        upload(limit = 4)
+        waitUntil { backend.running.size == 1 }
+        delay(300)
+        assertEquals(1, stagedNow)
+        finishAll()
+        assertEquals(1, backend.most.get())
+        assertEquals(5, backend.done.size)
     }
 }

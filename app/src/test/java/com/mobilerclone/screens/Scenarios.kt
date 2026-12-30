@@ -170,6 +170,18 @@ object Scenarios {
         Scenario("37f_dialog_media_cache_wrong_number", state = ::busyExplorer, act = {
             tapMenu("Media cache"); type("Files to convert at once, number", "257")
         }),
+        Scenario("37g_dialog_transfer_limits", act = { tapMenu("Transfers at once") }),
+        Scenario("37h_dialog_transfer_limits_many", act = {
+            tapMenu("Transfers at once")
+            type("Files to upload at once, number", "0")
+            type("Files to download at once, number", "200")
+        }),
+        Scenario("37i_cache_other_folders", state = { s ->
+            s.inAlbum().copy(
+                mediaCacheConfig = MediaCacheConfig(enabled = true),
+                backgroundCacheStatus = BackgroundCacheStatus(true, processedFiles = 1204, totalFiles = 5310, elsewhere = true)
+            )
+        }),
         Scenario("38_dialog_media_cache_end", state = ::busyExplorer, act = {
             tapMenu("Media cache"); scrollTo("Show .img folders")
         }),

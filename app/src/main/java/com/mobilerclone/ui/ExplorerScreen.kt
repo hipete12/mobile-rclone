@@ -88,6 +88,7 @@ fun ExplorerScreen(
     var showDeviceUpload by remember { mutableStateOf(false) }
     var showGridLayout by remember { mutableStateOf(false) }
     var showMediaCache by remember { mutableStateOf(false) }
+    var showTransferLimits by remember { mutableStateOf(false) }
     var renameTarget by remember { mutableStateOf<FileEntry?>(null) }
     var deleteTargets by remember { mutableStateOf<List<FileEntry>?>(null) }
     var showSearch by remember { mutableStateOf(state.searchQuery.isNotEmpty()) }
@@ -123,7 +124,8 @@ fun ExplorerScreen(
                         if (!showSearch) controller.setSearchQuery("")
                     },
                     onOpenGridLayout = { showGridLayout = true },
-                    onOpenMediaCache = { showMediaCache = true }
+                    onOpenMediaCache = { showMediaCache = true },
+                    onOpenTransferLimits = { showTransferLimits = true }
                 )
             }
         },
@@ -233,6 +235,17 @@ fun ExplorerScreen(
                 controller.refreshFolderCache(state.currentPath)
             },
             onClearCurrentFolder = { controller.clearCurrentFolderCache() }
+        )
+    }
+
+    if (showTransferLimits) {
+        TransferLimitsDialog(
+            initial = state.transferLimits,
+            onDismiss = { showTransferLimits = false },
+            onSave = { limits ->
+                showTransferLimits = false
+                controller.setTransferLimits(limits)
+            }
         )
     }
 

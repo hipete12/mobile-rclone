@@ -251,7 +251,7 @@ object DemoData {
             failedFiles = failed,
             totalBytes = 640 * MB,
             completedBytes = 640 * MB * done / total,
-            activeFileName = if (status == UploadBatchStatus.UPLOADING) "IMG_20251208_183142_HDR_portrait_original_unedited.jpg" else "",
+            activeFileName = if (status == UploadBatchStatus.UPLOADING) "IMG_20251208_183142_HDR_portrait_original_unedited.jpg and 3 more" else "",
             activeFileIndex = if (status == UploadBatchStatus.UPLOADING) done else -1,
             activeFileTransferredBytes = if (status == UploadBatchStatus.UPLOADING) 5 * MB else 0,
             activeFileTotalBytes = if (status == UploadBatchStatus.UPLOADING) 9 * MB else 0,

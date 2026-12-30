@@ -3,6 +3,7 @@ package com.mobilerclone.cache
 import com.mobilerclone.rclone.FileEntry
 import com.mobilerclone.rclone.RcloneBackend
 import com.mobilerclone.rclone.RcloneConfigHelper
+import com.mobilerclone.rclone.JobLimiter
 import com.mobilerclone.ui.ThumbnailCacheCore
 import java.io.File
 import java.security.MessageDigest
@@ -16,9 +17,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -66,24 +64,6 @@ data class RunOutcome(
 class FileOperation internal constructor(private val paths: List<Pair<String, String>>) {
     fun affects(remote: String, path: String): Boolean =
         paths.any { (r, p) -> r == remote && CacheLocation(r, p).contains(remote, path) }
-}
-
-/** Limits how many files are converted at once. The limit can change at any time. */
-private class JobLimiter(limit: Int) {
-    private data class Jobs(val limit: Int, val active: Int)
-
-    private val jobs = MutableStateFlow(Jobs(limit, 0))
-
-    fun setLimit(limit: Int) = jobs.update { it.copy(limit = limit.coerceAtLeast(1)) }
-
-    suspend fun acquire() {
-        while (true) {
-            val free = jobs.first { it.active < it.limit }
-            if (jobs.compareAndSet(free, free.copy(active = free.active + 1))) return
-        }
-    }
-
-    fun release() = jobs.update { it.copy(active = it.active - 1) }
 }
 
 /** Work that is going on in one folder. Guarded by the manager, except for reading [revoked]. */

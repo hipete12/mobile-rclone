@@ -268,7 +268,7 @@ private fun BatchDetail(batch: UploadBatch, controller: MainController, onDismis
                     Metrics(transferMetrics(view, elapsed, "Files done" to "${batch.completedFiles} of ${batch.totalFiles}"))
                     if (batch.activeFileName.isNotBlank() && batch.status == UploadBatchStatus.UPLOADING) {
                         Text(
-                            "Current file",
+                            "Transferring now",
                             style = MaterialTheme.typography.labelMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.padding(top = 16.dp)
