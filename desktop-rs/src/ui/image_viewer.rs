@@ -426,7 +426,11 @@ fn render_strip(
         .auto_shrink([false, false])
         .show(&mut bar_ui, |ui| {
             ui.horizontal_centered(|ui| {
-                ui.add_space(((avail - total) * 0.5).floor().max(GUTTER));
+                let left = ((avail - total) * 0.5).floor().max(GUTTER);
+                ui.add_space(left);
+                // Previews load around what is shown, also when the strip is scrolled by hand.
+                let middle = ui.clip_rect().center().x - ui.min_rect().left() - left;
+                state.update_viewer_strip_focus((middle / (THUMB + SPACE_SM)).max(0.0) as usize);
                 for (idx, item) in viewer.entries.iter().enumerate() {
                     let selected = idx == viewer.current_index;
                     if thumbnail(ui, state, viewer, item, selected, follow, thumb_textures) {
@@ -452,18 +456,18 @@ fn thumbnail(
 ) -> bool {
     let p = ThemePalette::DARK;
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(THUMB), Sense::click());
-    let cached = state
-        .current_folder_cache_manifest
-        .entries
-        .get(&item.name)
-        .filter(|m| !m.cached_file_name.is_empty())
-        .map(|m| join_path(&media_cache_dir_path(&viewer.folder_path), &m.cached_file_name));
-    let (key, _) = state.prepare_thumbnail_key(&viewer.remote, item, 180, cached.as_deref());
-
     if selected && follow {
         resp.scroll_to_me(Some(Align::Center));
     }
     if ui.is_rect_visible(rect) {
+        let cached = state
+            .current_folder_cache_manifest
+            .entries
+            .get(&item.name)
+            .filter(|m| !m.cached_file_name.is_empty())
+            .map(|m| join_path(&media_cache_dir_path(&viewer.folder_path), &m.cached_file_name));
+        let (key, _) = state.prepare_thumbnail_key(&viewer.remote, item, 180, cached.as_deref());
+        state.thumb_used.insert(key.clone(), state.frame);
         // The current picture gets a ring with a gap, the others step back a little.
         let inner = if selected { rect.shrink(4.0) } else { rect };
         let radius = if selected { CornerRadius::same(5) } else { RADIUS_CONTROL };

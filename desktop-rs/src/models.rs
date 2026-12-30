@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SecuritySummary {
@@ -1021,7 +1022,8 @@ pub struct DesktopTransferBatch {
     pub only_changed: bool,
     /// Files found to be the same and skipped, part of `completed_files`.
     pub unchanged_files: usize,
-    pub items: Vec<DesktopBatchItem>,
+    /// Shared, because the lists of large batches are passed around a lot.
+    pub items: Arc<Vec<DesktopBatchItem>>,
 }
 
 impl DesktopTransferBatch {
@@ -1066,7 +1068,7 @@ impl DesktopTransferBatch {
 pub struct ImageViewerState {
     pub remote: String,
     pub folder_path: String,
-    pub entries: Vec<FileEntry>,
+    pub entries: Arc<Vec<FileEntry>>,
     pub current_index: usize,
     pub prefer_cached: bool,
     pub force_original_paths: HashSet<String>,

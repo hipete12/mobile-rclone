@@ -238,6 +238,60 @@ pub fn choose_open_strategy(entry: &FileEntry) -> OpenStrategy {
     OpenStrategy::DownloadCache
 }
 
+/// Names for the downloads of one folder.
+#[derive(Default)]
+pub struct LocalNames {
+    taken: std::collections::HashSet<String>,
+}
+
+impl LocalNames {
+    /// The name itself or, where this system can't store it or it is taken, a similar one.
+    pub fn free(&mut self, name: &str) -> String {
+        let clean = local_file_name(name, cfg!(windows));
+        // Windows and macOS see no difference between upper and lower case.
+        let key = |name: &str| {
+            if cfg!(any(windows, target_os = "macos")) { name.to_lowercase() } else { name.to_string() }
+        };
+        let (stem, ext) = match clean.rsplit_once('.') {
+            Some((stem, ext)) if !stem.is_empty() => (stem.to_string(), format!(".{ext}")),
+            _ => (clean.clone(), String::new()),
+        };
+        let mut free = clean;
+        let mut n = 1;
+        while !self.taken.insert(key(&free)) {
+            free = format!("{stem} ({n}){ext}");
+            n += 1;
+        }
+        free
+    }
+}
+
+/// Object stores allow names that a local path understands as something else, such as `..\x` on
+/// Windows. A download must not leave its folder because of them.
+pub fn local_file_name(name: &str, windows: bool) -> String {
+    let forbidden = |c: char| {
+        c == '/' || c == '\0' || windows && (c.is_control() || r#"<>:"\|?*"#.contains(c))
+    };
+    let mut clean: String = name.chars().map(|c| if forbidden(c) { '_' } else { c }).collect();
+    if windows {
+        let kept = clean.trim_end_matches(['.', ' ']).len();
+        let cut = clean.len() - kept;
+        clean.truncate(kept);
+        clean.push_str(&"_".repeat(cut));
+        let device = clean.split('.').next().unwrap_or_default().trim_end().to_ascii_uppercase();
+        let numbered = device.len() == 4
+            && (device.starts_with("COM") || device.starts_with("LPT"))
+            && device.ends_with(|c: char| c.is_ascii_digit());
+        if numbered || ["CON", "PRN", "AUX", "NUL"].contains(&device.as_str()) {
+            clean.insert(0, '_');
+        }
+    }
+    match clean.as_str() {
+        "" | "." | ".." => "_".repeat(clean.len().max(1)),
+        _ => clean,
+    }
+}
+
 pub fn cache_key_file_name(remote: &str, entry: &FileEntry) -> String {
     let mut hasher = Sha256::new();
     hasher.update(format!(
@@ -379,4 +433,34 @@ pub fn group_digits(n: usize) -> String {
         out.push(c);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn downloads_stay_in_their_folder() {
+        for (name, windows, unix) in [
+            ("a.jpg", "a.jpg", "a.jpg"),
+            (r"..\..\evil.exe", ".._.._evil.exe", r"..\..\evil.exe"),
+            (r"C:\x.txt", "C__x.txt", r"C:\x.txt"),
+            ("../x", ".._x", ".._x"),
+            ("..", "__", "__"),
+            (".", "_", "_"),
+            ("a?.jpg ", "a_.jpg_", "a?.jpg "),
+            ("nul.txt", "_nul.txt", "nul.txt"),
+            ("COM1", "_COM1", "COM1"),
+            ("comet.txt", "comet.txt", "comet.txt"),
+            ("照片.", "照片_", "照片."),
+        ] {
+            assert_eq!(local_file_name(name, true), windows);
+            assert_eq!(local_file_name(name, false), unix);
+        }
+        let mut names = LocalNames::default();
+        assert_eq!(names.free("a/b.txt"), "a_b.txt");
+        assert_eq!(names.free("a_b.txt"), "a_b (1).txt");
+        assert_eq!(names.free("a_b.txt"), "a_b (2).txt");
+        assert_eq!(names.free(".."), "__");
+    }
 }

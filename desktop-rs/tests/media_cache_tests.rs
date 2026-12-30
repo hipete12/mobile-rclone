@@ -680,7 +680,7 @@ async fn thumbnail_cache_prefers_img_cache_persists_l2_and_blocks_traversal() {
         cache_dir.path(),
         Some(local_root.path().to_path_buf()),
         2,
-        16,
+        16 * 1024 * 1024,
         8 * 1024 * 1024,
     );
 
@@ -706,7 +706,7 @@ async fn thumbnail_cache_prefers_img_cache_persists_l2_and_blocks_traversal() {
         cache_dir.path(),
         Some(local_root.path().to_path_buf()),
         2,
-        16,
+        16 * 1024 * 1024,
         8 * 1024 * 1024,
     );
     let thumb2 = thumb_cache_2
@@ -1140,7 +1140,7 @@ fn uploads_run_in_parallel_up_to_the_setting_and_survive_a_pause() {
             Arc::clone(&backend),
             paths.clone(),
             rt.handle().clone(),
-            Arc::new(ThumbnailCache::new(Arc::clone(&backend), &paths.cache_dir, None, 2, 16, 1024)),
+            Arc::new(ThumbnailCache::new(Arc::clone(&backend), &paths.cache_dir, None, 2, 1 << 24, 1024)),
             Arc::new(FolderMediaCacheManager::new(
                 Arc::clone(&backend),
                 Arc::new(StubCompressor::default()),

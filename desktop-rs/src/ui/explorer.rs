@@ -6,7 +6,7 @@ use crate::models::{
     ClipboardMode, ExplorerViewMode, FileEntry, OpenStrategy, ProgressDetailTarget, SortOrder,
     TransferBatchDirection, TransferBatchStatus,
 };
-use crate::state::DesktopAppState;
+use crate::state::{DesktopAppState, MAX_THUMB_BYTES};
 use crate::theme::{
     medium, regular, with_alpha, ThemePalette, CONTROL_H, CONTROL_H_SM, FONT_BADGE,
     FONT_BODY, FONT_BUTTON, FONT_ICON_ROW, FONT_ROW_META, FONT_ROW_TITLE, GUTTER, RADIUS_CARD,
@@ -1273,7 +1273,22 @@ fn render_list_view(
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             ui.add_space(SPACE_XS);
-            for entry in visible {
+            // Rows far from the screen are one empty space. It takes as many ids as the rows would,
+            // so that open menus survive scrolling.
+            let skip_rows = |ui: &mut egui::Ui, rows: usize| {
+                if rows > 0 {
+                    ui.allocate_exact_size(vec2(1.0, rows as f32 * ROW_H), Sense::hover());
+                    ui.skip_ahead_auto_ids(rows * 2 - 1);
+                }
+            };
+            let near = near_screen(ui);
+            let top = ui.cursor().top();
+            let row_at = |y: f32| (((y - top) / ROW_H).max(0.0) as usize).min(visible.len());
+            let (first, end) = (row_at(near.top()), row_at(near.bottom() + ROW_H));
+            skip_rows(ui, first);
+            for entry in &visible[first..end] {
+                let size = vec2(ui.available_width(), ROW_H);
+                let (row, _) = ui.allocate_exact_size(size, Sense::hover());
                 let cached_rec = state.current_folder_cache_manifest.entries.get(&entry.name);
                 let cached_thumb_path = cached_rec
                     .map(|r| r.preferred_thumbnail_file_name())
@@ -1288,18 +1303,15 @@ fn render_list_view(
                     let (key, ready_or_busy) =
                         state.prepare_thumbnail_key(&remote, entry, 64, thumb);
                     if !ready_or_busy && state.in_flight_thumbs.len() < MAX_THUMBS_IN_FLIGHT {
-                        Some(state.request_thumbnail(&remote, entry, 64, thumb))
-                    } else {
-                        Some(key)
+                        state.request_thumbnail(&remote, entry, 64, thumb);
                     }
+                    state.thumb_used.insert(key.clone(), state.frame);
+                    Some(key)
                 } else {
                     None
                 };
 
-                let size = vec2(ui.available_width(), ROW_H);
-                let (row, _) = ui.allocate_exact_size(size, Sense::hover());
                 if !ui.is_rect_visible(row) {
-                    // As many ids as a visible row takes, so that open menus survive scrolling.
                     ui.skip_ahead_auto_ids(1);
                     continue;
                 }
@@ -1316,6 +1328,7 @@ fn render_list_view(
                     pending_drop_folder,
                 );
             }
+            skip_rows(ui, visible.len() - end);
 
             // Empty space below the rows: a click clears the selection, a right click opens the
             // folder menu.
@@ -1453,6 +1466,70 @@ fn render_list_row(
 
 const MAX_THUMBS_IN_FLIGHT: usize = 4;
 
+/// The visible part and one screen more in each direction, which has its previews loaded.
+fn near_screen(ui: &egui::Ui) -> Rect {
+    let screen = ui.clip_rect();
+    screen.expand2(vec2(0.0, screen.height()))
+}
+
+/// The small copy that the media cache has for a preview of this entry.
+fn cached_preview_path(state: &DesktopAppState, entry: &FileEntry) -> Option<String> {
+    let record = state.current_folder_cache_manifest.entries.get(&entry.name)?;
+    let thumb = record.preferred_thumbnail_file_name();
+    (!thumb.is_empty()).then(|| join_path(&media_cache_dir_path(&state.current_path), thumb))
+}
+
+/// Key of the preview of a grid tile. Starts loading it when `load` is set and nothing else does.
+fn grid_thumb_key(
+    state: &mut DesktopAppState,
+    textures: &HashMap<String, (TextureHandle, f32)>,
+    entry: &FileEntry,
+    target_px: u32,
+    load: bool,
+) -> String {
+    // If this tile has already loaded or started loading a thumbnail for this grid session,
+    // keep the locked key so finishing `.img` caching never causes the tile to swap & blink.
+    if let Some(key) = state.active_grid_thumb_keys.get(&entry.path) {
+        if textures.contains_key(key)
+            || state.decoded_thumbs.contains_key(key)
+            || state.in_flight_thumbs.contains(key)
+        {
+            return key.clone();
+        }
+    }
+    let remote = state.current_remote.clone();
+    let cached = cached_preview_path(state, entry);
+    let (key, mut ready_or_busy) =
+        state.prepare_thumbnail_key(&remote, entry, target_px, cached.as_deref());
+    if !ready_or_busy && load && state.in_flight_thumbs.len() < MAX_THUMBS_IN_FLIGHT {
+        state.request_thumbnail(&remote, entry, target_px, cached.as_deref());
+        ready_or_busy = true;
+    }
+    if ready_or_busy {
+        state.active_grid_thumb_keys.insert(entry.path.clone(), key.clone());
+    }
+    key
+}
+
+/// Shape of a picture, 1 until its preview was loaded for the first time.
+fn grid_aspect(
+    state: &mut DesktopAppState,
+    textures: &HashMap<String, (TextureHandle, f32)>,
+    entry: &FileEntry,
+) -> f32 {
+    if let Some(aspect) = state.grid_aspects.get(&entry.path) {
+        return *aspect;
+    }
+    let loaded = state.active_grid_thumb_keys.get(&entry.path).and_then(|key| {
+        let texture = textures.get(key).map(|(_, aspect)| *aspect);
+        texture.or_else(|| Some(state.decoded_thumbs.get(key)?.as_ref()?.aspect_ratio()))
+    });
+    if let Some(aspect) = loaded {
+        state.grid_aspects.insert(entry.path.clone(), aspect);
+    }
+    loaded.unwrap_or(1.0)
+}
+
 fn partition_grid_indices(entries: &[FileEntry]) -> (Vec<usize>, Vec<usize>) {
     let mut picture_indices = Vec::new();
     let mut other_indices = Vec::new();
@@ -1467,7 +1544,7 @@ fn partition_grid_indices(entries: &[FileEntry]) -> (Vec<usize>, Vec<usize>) {
 }
 
 /// Uncropped masonry grid: pictures (and videos with a poster) first, then folders and other files
-/// as compact tiles. Thumbnails load progressively from top to bottom.
+/// as compact tiles. Previews load from top to bottom, the ones on the screen first.
 fn render_masonry_grid(
     ui: &mut egui::Ui,
     state: &mut DesktopAppState,
@@ -1488,97 +1565,11 @@ fn render_masonry_grid(
         _ => 280,
     };
 
-    let remote = state.current_remote.clone();
-    let current_path = state.current_path.clone();
-
     let (mut picture_indices, mut other_indices) = partition_grid_indices(visible);
-
-    let mut tile_keys: Vec<Option<String>> = vec![None; visible.len()];
-    let mut tile_cached_flags: Vec<bool> = vec![false; visible.len()];
-    let mut tile_aspects: Vec<f32> = vec![1.0; visible.len()];
-    let mut pending_thumb_requests: Vec<(usize, Option<String>)> = Vec::new();
-
-    // Prepare metadata & thumbnail keys starting strictly with the top Pictures section,
-    // then working down into Videos/Folders/Other items below.
-    for &idx in picture_indices.iter().chain(other_indices.iter()) {
-        let entry = &visible[idx];
-        let cached_rec = state.current_folder_cache_manifest.entries.get(&entry.name);
-        let cached_thumb_path = cached_rec
-            .map(|r| r.preferred_thumbnail_file_name())
-            .filter(|s| !s.is_empty())
-            .map(|thumb| join_path(&media_cache_dir_path(&current_path), thumb));
-        let has_cached = cached_rec.is_some_and(|r| !r.cached_file_name.is_empty());
-        tile_cached_flags[idx] = has_cached;
-
-        let can_load = is_image_entry(entry)
-            || (is_video_entry(entry) && cached_thumb_path.is_some());
-        if can_load {
-            // If this tile has already loaded or started loading a thumbnail for this grid session,
-            // keep the locked key so finishing `.img` caching never causes the tile to swap & blink.
-            let locked = state.active_grid_thumb_keys.get(&entry.path).cloned().filter(|k| {
-                textures.contains_key(k)
-                    || state.decoded_thumbs.contains_key(k)
-                    || state.in_flight_thumbs.contains(k)
-            });
-            let (key, ready_or_busy) = if let Some(k) = locked {
-                (k, true)
-            } else {
-                let (k, ready) = state.prepare_thumbnail_key(
-                    &remote,
-                    entry,
-                    target_px,
-                    cached_thumb_path.as_deref(),
-                );
-                if ready {
-                    state
-                        .active_grid_thumb_keys
-                        .insert(entry.path.clone(), k.clone());
-                }
-                (k, ready)
-            };
-            let aspect = textures
-                .get(&key)
-                .map(|(_, ar)| *ar)
-                .or_else(|| {
-                    state
-                        .decoded_thumbs
-                        .get(&key)
-                        .and_then(|o| o.as_ref())
-                        .map(|t| t.aspect_ratio())
-                })
-                .unwrap_or(1.0);
-            tile_keys[idx] = Some(key);
-            tile_aspects[idx] = aspect;
-            if !ready_or_busy {
-                pending_thumb_requests.push((idx, cached_thumb_path));
-            }
-        } else {
-            tile_keys[idx] = None;
-        }
-    }
-
-    // Dispatch uncached thumbnails strictly from top to bottom up to MAX_THUMBS_IN_FLIGHT
-    // so upper-row pictures always render first before lower items compete for I/O.
-    for (idx, cached_thumb_path) in pending_thumb_requests {
-        if state.in_flight_thumbs.len() >= MAX_THUMBS_IN_FLIGHT {
-            break;
-        }
-        let entry = &visible[idx];
-        let key = state.request_thumbnail(
-            &remote,
-            entry,
-            target_px,
-            cached_thumb_path.as_deref(),
-        );
-        state
-            .active_grid_thumb_keys
-            .insert(entry.path.clone(), key.clone());
-        tile_keys[idx] = Some(key);
-    }
-
     // Videos with a poster are pictures too: they follow the images.
     other_indices.retain(|&idx| {
-        let has_poster = tile_keys[idx].is_some();
+        let entry = &visible[idx];
+        let has_poster = cached_preview_path(state, entry).is_some() && is_video_entry(entry);
         if has_poster {
             picture_indices.push(idx);
         }
@@ -1601,9 +1592,9 @@ fn render_masonry_grid(
             Frame::new().inner_margin(margin).show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 let avail = ui.available_width();
-                let media_of = |idx: usize| TileMedia {
-                    texture: tile_keys[idx].as_ref().and_then(|k| textures.get(k)),
-                    has_cached: tile_cached_flags[idx],
+                let has_cached = |state: &DesktopAppState, entry: &FileEntry| {
+                    let record = state.current_folder_cache_manifest.entries.get(&entry.name);
+                    record.is_some_and(|r| !r.cached_file_name.is_empty())
                 };
 
                 if !picture_indices.is_empty() {
@@ -1620,7 +1611,10 @@ fn render_masonry_grid(
                     };
                     let heights: Vec<f32> = picture_indices
                         .iter()
-                        .map(|&idx| media_height(col_w, tile_aspects[idx]) + style.caption_h)
+                        .map(|&idx| {
+                            let aspect = grid_aspect(state, textures, &visible[idx]);
+                            media_height(col_w, aspect) + style.caption_h
+                        })
                         .collect();
                     let buckets = assign_masonry_columns(&heights, cols, spacing);
                     let mut tiles = Vec::with_capacity(heights.len());
@@ -1636,18 +1630,33 @@ fn render_masonry_grid(
                         }
                     }
                     let (area, _) = ui.allocate_exact_size(vec2(avail, total_h), Sense::hover());
+                    let near = near_screen(ui);
+                    let mut soon = Vec::new();
                     for (idx, rect) in tiles {
                         let rect = rect.translate(area.min.to_vec2());
+                        let entry = &visible[idx];
                         if !ui.is_rect_visible(rect) {
                             ui.skip_ahead_auto_ids(1);
+                            if near.intersects(rect) {
+                                soon.push(entry);
+                            }
                             continue;
                         }
-                        let media = media_of(idx);
-                        let entry = &visible[idx];
+                        let key = grid_thumb_key(state, textures, entry, target_px, true);
+                        let media = TileMedia {
+                            texture: textures.get(&key),
+                            has_cached: has_cached(state, entry),
+                        };
+                        state.thumb_used.insert(key, state.frame);
                         render_masonry_tile(
                             ui, rect, entry, visible, &media, &style, state, dialogs,
                         );
                     }
+                    for entry in soon {
+                        let key = grid_thumb_key(state, textures, entry, target_px, true);
+                        state.thumb_used.insert(key, state.frame);
+                    }
+                    preload_grid(state, textures, visible, &picture_indices, target_px);
                 }
 
                 if other_indices.is_empty() {
@@ -1676,7 +1685,10 @@ fn render_masonry_grid(
                         ui.skip_ahead_auto_ids(1);
                         continue;
                     }
-                    let media = media_of(idx);
+                    let media = TileMedia {
+                        texture: None,
+                        has_cached: has_cached(state, &visible[idx]),
+                    };
                     render_compact_tile(
                         ui,
                         rect,
@@ -1690,6 +1702,29 @@ fn render_masonry_grid(
                 }
             });
         });
+}
+
+/// Loads the rest of the folder from top to bottom while the screen is complete, as long as that
+/// doesn't take much memory.
+fn preload_grid(
+    state: &mut DesktopAppState,
+    textures: &HashMap<String, (TextureHandle, f32)>,
+    visible: &[FileEntry],
+    pictures: &[usize],
+    target_px: u32,
+) {
+    let list = visible.as_ptr() as usize;
+    if (state.grid_preloaded.0, state.grid_preloaded.1) != (list, target_px) {
+        state.grid_preloaded = (list, target_px, 0);
+    }
+    while state.in_flight_thumbs.len() < MAX_THUMBS_IN_FLIGHT
+        && state.thumb_bytes < MAX_THUMB_BYTES / 2
+        && state.grid_preloaded.2 < pictures.len()
+    {
+        let entry = &visible[pictures[state.grid_preloaded.2]];
+        state.grid_preloaded.2 += 1;
+        grid_thumb_key(state, textures, entry, target_px, true);
+    }
 }
 
 /// Height of a picture in a column of this width.
