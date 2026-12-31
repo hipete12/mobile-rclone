@@ -1,4 +1,5 @@
 pub mod dialogs;
+pub mod duplicates;
 pub mod editor;
 pub mod explorer;
 pub mod icons;
@@ -22,6 +23,7 @@ use crate::theme::{
 };
 use crate::thumbnail_cache::DecodedThumb;
 use crate::ui::dialogs::ExplorerDialogState;
+use crate::ui::duplicates::render_duplicates_screen;
 use crate::ui::editor::render_text_editor;
 use crate::ui::explorer::render_explorer_screen;
 use crate::ui::image_viewer::render_image_viewer;
@@ -191,6 +193,12 @@ impl DesktopApp {
         {
             self.state.toggle_grid_full_screen();
         }
+        if self.state.active_tab == AppTab::Duplicates && self.state.comparison.is_some() {
+            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.state.leave_comparison();
+            }
+            return;
+        }
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             if self.state.image_viewer.is_some() {
                 self.state.close_image_viewer();
@@ -289,6 +297,7 @@ impl DesktopApp {
                         .iter()
                         .filter(|b| b.status.is_active())
                         .count();
+                let duplicates = self.state.duplicates.view().groups.len();
                 let tabs = [
                     (AppTab::Explorer, icons::FOLDER, "Files", None),
                     (
@@ -302,6 +311,12 @@ impl DesktopApp {
                         icons::TRANSFER,
                         "Transfers",
                         (running > 0).then_some(running),
+                    ),
+                    (
+                        AppTab::Duplicates,
+                        icons::DUPLICATES,
+                        "Duplicates",
+                        (duplicates > 0).then_some(duplicates),
                     ),
                 ];
                 for (tab, icon, label, count) in tabs {
@@ -525,6 +540,9 @@ impl eframe::App for DesktopApp {
                     &mut self.remotes_dialogs,
                 ),
                 AppTab::Transfers => render_transfers_screen(ui, &mut self.state),
+                AppTab::Duplicates => {
+                    render_duplicates_screen(ctx, ui, &mut self.state, &self.textures)
+                }
                 AppTab::Settings => render_settings_screen(
                     ctx,
                     ui,

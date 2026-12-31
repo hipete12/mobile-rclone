@@ -335,6 +335,7 @@ pub enum AppTab {
     Explorer,
     Remotes,
     Transfers,
+    Duplicates,
     Settings,
 }
 
@@ -1108,6 +1109,52 @@ fn default_parallel_files() -> usize {
     DEFAULT_PARALLEL_FILES
 }
 
+/// Which folders with the same pictures are looked for.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DuplicateConfig {
+    /// Checks once a day while the app is open. Otherwise only when the user asks for it.
+    pub background: bool,
+    /// Folders with fewer pictures are left out.
+    pub min_images: usize,
+    /// How many of the pictures in the smaller folder have to be in the other one too.
+    pub min_percent: usize,
+    /// Folders that never take part, with everything inside them.
+    pub excluded: Vec<CacheLocation>,
+}
+
+impl Default for DuplicateConfig {
+    fn default() -> Self {
+        Self { background: true, min_images: 15, min_percent: 80, excluded: Vec::new() }
+    }
+}
+
+impl DuplicateConfig {
+    pub const MAX_IMAGES: usize = 10_000;
+    pub const SLIDER_IMAGES: usize = 200;
+    pub const MIN_PERCENT: usize = 20;
+
+    pub fn normalized(&self) -> Self {
+        let mut excluded: Vec<CacheLocation> = Vec::new();
+        for l in &self.excluded {
+            let l = CacheLocation::new(&l.remote, &l.path);
+            if !l.remote.is_empty() && !excluded.contains(&l) {
+                excluded.push(l);
+            }
+        }
+        Self {
+            background: self.background,
+            min_images: self.min_images.clamp(2, Self::MAX_IMAGES),
+            min_percent: self.min_percent.clamp(Self::MIN_PERCENT, 100),
+            excluded,
+        }
+    }
+
+    pub fn excludes(&self, remote: &str, path: &str) -> bool {
+        self.excluded.iter().any(|l| l.contains(remote, path))
+    }
+}
+
 /// Persistent desktop settings (grid options, `.img` media cache config, built-in viewer preference,
 /// theme mode, and "Always use this app" defaults per extension).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1132,6 +1179,8 @@ pub struct DesktopSettings {
     /// Files downloaded at once, counted over all transfers.
     #[serde(default = "default_parallel_files")]
     pub parallel_downloads: usize,
+    #[serde(default)]
+    pub duplicates: DuplicateConfig,
 }
 
 impl Default for DesktopSettings {
@@ -1145,6 +1194,7 @@ impl Default for DesktopSettings {
             theme_mode: ThemeMode::Dark,
             parallel_uploads: DEFAULT_PARALLEL_FILES,
             parallel_downloads: DEFAULT_PARALLEL_FILES,
+            duplicates: DuplicateConfig::default(),
         }
     }
 }

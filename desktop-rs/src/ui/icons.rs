@@ -103,6 +103,8 @@ icons! {
     GENERATE = SHUFFLE;
     /// The per-folder media cache.
     CACHE = IMAGES;
+    /// Folders with the same pictures.
+    DUPLICATES = COPY_SIMPLE;
 
     // Status
     CHECK = CHECK;

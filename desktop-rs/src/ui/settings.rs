@@ -1,7 +1,7 @@
 //! Settings page. Every change applies and is saved right away.
 
 use crate::models::{
-    CacheLocation, MediaCacheConfig, ThemeMode, MAX_PARALLEL_FILES, SLIDER_PARALLEL_FILES,
+    CacheLocation, DuplicateConfig, MediaCacheConfig, ThemeMode, MAX_PARALLEL_FILES, SLIDER_PARALLEL_FILES,
 };
 use crate::state::DesktopAppState;
 use crate::theme::{
@@ -24,6 +24,9 @@ pub struct SettingsPageState {
     /// Remote and folder of the place being added.
     pub new_remote: String,
     pub new_path: String,
+    /// The same for the folder that is left out of the search for duplicates.
+    pub left_out_remote: String,
+    pub left_out_path: String,
 }
 
 pub fn render_settings_screen(
@@ -43,6 +46,7 @@ pub fn render_settings_screen(
                 ui.spacing_mut().item_spacing.y = SPACE_SM;
                 section(ui, "Transfers", |ui| transfers(ui, state));
                 section(ui, "Media cache", |ui| media_cache(ui, state, page, dialogs));
+                section(ui, "Duplicates", |ui| duplicates(ui, state, page));
                 section(ui, "Appearance", |ui| appearance(ui, state));
             });
         });
@@ -97,7 +101,12 @@ fn media_cache(
         segmented_fill(ui, &mut config.all_remotes, &options);
     });
     if !config.all_remotes {
-        places(ui, state, page, &mut config.locations);
+        let form = (&mut page.new_remote, &mut page.new_path);
+        places(ui, state, "cache", CACHED_PLACES, form, &mut config.locations);
+        if config.locations.is_empty() {
+            note(ui, Tone::Warn, "Nothing is chosen, so nothing new is cached.");
+        }
+        ui.add_space(SPACE_XS);
     }
 
     number_row(
@@ -119,10 +128,66 @@ fn media_cache(
     }
 }
 
+/// Texts of a list of remotes and folders: help for adding one, and the button to remove one.
+type PlaceTexts = (&'static str, &'static str);
+const CACHED_PLACES: PlaceTexts = (
+    "The folder and everything in it. Copies are made when you open a folder.",
+    "Stop caching this folder",
+);
+const LEFT_OUT_PLACES: PlaceTexts =
+    ("The folder and everything in it.", "Look for duplicates here again");
+
+fn duplicates(ui: &mut Ui, state: &mut DesktopAppState, page: &mut SettingsPageState) {
+    let mut config = state.duplicate_config.clone();
+    switch_row(
+        ui,
+        &mut config.background,
+        "Look for duplicates once a day",
+        Some("While the app is open and has nothing else to do. The Duplicates page also has a button."),
+    );
+    note(ui, Tone::Secure, "Files on this device are never compared or deleted.");
+    ui.add_space(SPACE_XS);
+    number_row(
+        ui,
+        "Pictures a folder needs to take part",
+        &mut config.min_images,
+        2..=DuplicateConfig::SLIDER_IMAGES,
+        DuplicateConfig::MAX_IMAGES,
+        "Only very large folders take part.",
+    );
+    number_row(
+        ui,
+        "Percent of the pictures that have to match",
+        &mut config.min_percent,
+        DuplicateConfig::MIN_PERCENT..=100,
+        100,
+        "",
+    );
+    help_text(ui, "Counted in the smaller one of the two folders. Subfolders count on their own.");
+    ui.add_space(SPACE_XS);
+    section_title(ui, "Left out", None);
+    let form = (&mut page.left_out_remote, &mut page.left_out_path);
+    places(ui, state, "left_out", LEFT_OUT_PLACES, form, &mut config.excluded);
+
+    let kept = state.duplicates.view().kept;
+    if kept > 0 {
+        ui.add_space(SPACE_XS);
+        let label = format!("List folders again that you kept ({kept})");
+        if Btn::tonal(label).icon(icons::UNDO).show(ui).clicked() {
+            state.duplicates.list_kept_again();
+        }
+    }
+    if config != state.duplicate_config {
+        state.set_duplicate_config(config);
+    }
+}
+
 fn places(
     ui: &mut Ui,
     state: &DesktopAppState,
-    page: &mut SettingsPageState,
+    salt: &str,
+    (help, remove_tip): PlaceTexts,
+    (new_remote, new_path): (&mut String, &mut String),
     locations: &mut Vec<CacheLocation>,
 ) {
     let p = ThemePalette::of(ui);
@@ -154,7 +219,7 @@ fn places(
     for (i, place) in locations.iter().enumerate().filter(|(_, l)| !l.path.is_empty()) {
         let (_, remove) = split_row(
             ui,
-            ("place", i),
+            (salt, "place", i),
             CONTROL_H,
             80.0,
             |ui| {
@@ -163,7 +228,7 @@ fn places(
                 let label = format!("{}:/{}", place.remote, place.path);
                 elided_label(ui, &label, regular(FONT_BODY), p.text_primary);
             },
-            |ui| icon_button(ui, icons::CLOSE, "Stop caching this folder").clicked(),
+            |ui| icon_button(ui, icons::CLOSE, remove_tip).clicked(),
         );
         if remove {
             removed = Some(i);
@@ -173,31 +238,30 @@ fn places(
         locations.remove(i);
     }
 
-    if !online.contains(&page.new_remote.as_str()) {
-        page.new_remote = online[0].to_string();
+    if !online.contains(&new_remote.as_str()) {
+        *new_remote = online[0].to_string();
     }
-    let help = "The folder and everything in it. Copies are made when you open a folder.";
     field(ui, "Add a folder", Some(help), None, |ui| {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = SPACE_SM;
-            let chosen = page.new_remote.clone();
-            select(ui, "place_remote", &chosen, 170.0, |ui| {
+            let chosen = new_remote.clone();
+            select(ui, (salt, "place_remote"), &chosen, 170.0, |ui| {
                 for name in &online {
                     if MenuItem::choice(chosen == *name, *name).show(ui).clicked() {
-                        page.new_remote = name.to_string();
+                        *new_remote = name.to_string();
                     }
                 }
             });
-            let place = CacheLocation::new(&page.new_remote, &page.new_path);
+            let place = CacheLocation::new(new_remote, new_path);
             let can_add = !place.path.is_empty() && !locations.contains(&place);
             let add = std::cell::Cell::new(false);
             split_row(
                 ui,
-                "place_path",
+                (salt, "place_path"),
                 CONTROL_H,
                 120.0,
                 |ui| {
-                    let edit = TextInput::new(&mut page.new_path).hint("Pictures/2025").show(ui);
+                    let edit = TextInput::new(new_path).hint("Pictures/2025").show(ui);
                     add.set(edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
                 },
                 |ui| {
@@ -210,7 +274,7 @@ fn places(
             );
             if add.get() && can_add {
                 locations.push(place);
-                page.new_path.clear();
+                new_path.clear();
             }
         });
     });
@@ -225,10 +289,6 @@ fn places(
             locations.push(open);
         }
     }
-    if locations.is_empty() {
-        note(ui, Tone::Warn, "Nothing is chosen, so nothing new is cached.");
-    }
-    ui.add_space(SPACE_XS);
 }
 
 fn appearance(ui: &mut Ui, state: &mut DesktopAppState) {

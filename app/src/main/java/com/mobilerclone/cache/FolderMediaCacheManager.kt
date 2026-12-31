@@ -157,6 +157,9 @@ private class OpenFolder(val run: ActiveRun) {
     val cacheDir = RcloneConfigHelper.mediaCacheDirPath(run.path)
     val creating = Mutex()
     var created = false
+
+    /** Fingerprints of new copies, until they are saved together with the manifest. */
+    val newPrints = ConcurrentHashMap<String, PrintRecord>()
 }
 
 /**
@@ -758,7 +761,30 @@ class FolderMediaCacheManager(
             }!!
             val path = RcloneConfigHelper.joinPath(folder.cacheDir, RcloneConfigHelper.MEDIA_CACHE_MANIFEST_NAME)
             ignoringErrors { backend.writeText(remote, path, json.encodeToString(merged)) }
+            ignoringErrors { savePrints(folder, removed) }
         }
+    }
+
+    /** Adds the fingerprints of new copies to the ones that are there. */
+    private suspend fun savePrints(folder: OpenFolder, removed: List<String>) {
+        val prints = folder.newPrints.toMap()
+        if (prints.isEmpty()) return
+        val remote = folder.run.remote
+        val dir = RcloneConfigHelper.joinPath(folder.cacheDir, ImageFingerprint.DIR)
+        val path = RcloneConfigHelper.joinPath(dir, ImageFingerprint.FILE)
+        val stored = try {
+            val raw = backend.readText(remote, path, maxBytes = MAX_MANIFEST_BYTES)
+            runCatching { json.decodeFromString<PrintFile>(raw).images }.getOrDefault(emptyMap())
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            if (!isMissingError(e)) throw e
+            backend.mkdir(remote, dir)
+            emptyMap()
+        }
+        val body = json.encodeToString(PrintFile(stored - removed.toSet() + prints))
+        backend.writeText(remote, path, body)
+        prints.forEach { (name, record) -> folder.newPrints.remove(name, record) }
     }
 
     /** Puts a finished copy into `.img`. */
@@ -857,6 +883,7 @@ class FolderMediaCacheManager(
         config: MediaCacheConfig,
         localSource: File? = null
     ): CachedMediaEntry = withTempFile("img_out", config.imageAlgorithm.fileExtension) { out ->
+        var print: ImagePrint? = null
         val compress: suspend (File) -> CompressedOutput = { source ->
             converting {
                 compressor.compressImage(
@@ -866,12 +893,19 @@ class FolderMediaCacheManager(
                     qualityPercent = config.imageQualityPercent,
                     maxDimensionPx = config.imageMaxDimensionPx
                 )
+            }.also { copy ->
+                print = ignoringErrors { compressor.fingerprint(copy.outputFile, source) }
             }
         }
         val usable = localSource?.takeIf { it.isFile && it.length() > 0L }
         val copy = if (usable != null) compress(usable) else withSourceFile(folder.run.remote, entry, compress)
         val name = config.cachedImageFileName(entry.name)
         store(folder, entry, copy.outputFile, name)
+        val made = nowMillis()
+        print?.let {
+            folder.newPrints[entry.name] =
+                PrintRecord(entry.size, entry.modTimeMillis, made, it.print, it.width, it.height)
+        }
         CachedMediaEntry(
             sourceName = entry.name,
             sourceSize = entry.size,
@@ -881,7 +915,7 @@ class FolderMediaCacheManager(
             cachedMimeType = copy.mimeType,
             cachedSize = copy.sizeBytes,
             settingsFingerprint = config.imageSettingsFingerprint(),
-            updatedAtMillis = nowMillis()
+            updatedAtMillis = made
         )
     }
 

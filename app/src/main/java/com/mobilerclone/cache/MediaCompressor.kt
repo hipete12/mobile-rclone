@@ -2,6 +2,7 @@ package com.mobilerclone.cache
 
 import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Build
@@ -69,6 +70,9 @@ interface MediaCompressionEngine {
         qualityPercent: Int,
         maxWidthPx: Int
     ): CompressedOutput
+
+    /** The fingerprint of a picture, from its small [copy]. Null when it can't be read. */
+    suspend fun fingerprint(copy: File, source: File): ImagePrint? = null
 }
 
 /**
@@ -128,6 +132,21 @@ class AndroidMediaCompressor(
             sizeBytes = destFile.length(),
             mimeType = algorithm.mimeType
         )
+    }
+
+    override suspend fun fingerprint(copy: File, source: File): ImagePrint? = onConverter(Dispatchers.IO) {
+        val bitmap = BitmapFactory.decodeFile(copy.absolutePath) ?: return@onConverter null
+        val (width, height) = bitmap.width to bitmap.height
+        val pixels = IntArray(width * height)
+        bitmap.getPixels(pixels, 0, width, 0, 0, width, height)
+        bitmap.recycle()
+        val original = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(source.absolutePath, original)
+        // The copy is upright, the file may say that it has to be turned.
+        val isTurned = (original.outWidth > original.outHeight) != (width > height) && width != height
+        val size = listOf(original.outWidth, original.outHeight).map { it.coerceAtLeast(0) }
+        val (w, h) = if (isTurned) size.reversed() else size
+        ImagePrint(ImageFingerprint.of(pixels, width, height), w, h)
     }
 
     override suspend fun extractVideoPoster(
