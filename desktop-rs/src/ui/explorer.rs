@@ -3,7 +3,7 @@ use crate::helpers::{
     is_image_entry, is_video_entry, join_path, media_cache_dir_path, parent_path,
 };
 use crate::models::{
-    ClipboardMode, ExplorerViewMode, FileEntry, OpenStrategy, ProgressDetailTarget, SortOrder,
+    CacheLocation, ClipboardMode, ExplorerViewMode, FileEntry, OpenStrategy, ProgressDetailTarget, SortOrder,
     TransferBatchDirection, TransferBatchStatus,
 };
 use crate::state::{DesktopAppState, MAX_THUMB_BYTES};
@@ -2000,6 +2000,20 @@ fn render_entry_action_menu(
             && clicked(ui, MenuItem::new(icons::CACHE, "Refresh cached copies"))
         {
             state.refresh_folder_cache(&entry.path);
+        }
+        let remote = state.current_remote.clone();
+        if !state.is_local_storage(&remote) {
+            let place = CacheLocation::new(&remote, &entry.path);
+            let is_left_out = state.duplicate_config.excluded.contains(&place);
+            let by_parent = !is_left_out && state.duplicate_config.excludes(&remote, &entry.path);
+            let (icon, label) = if is_left_out {
+                (icons::DUPLICATES, "Look for duplicates here again")
+            } else {
+                (icons::CANCELLED, "Leave out of duplicates")
+            };
+            if !by_parent && clicked(ui, MenuItem::new(icon, label)) {
+                state.leave_out_of_duplicates(&remote, &entry.path, !is_left_out);
+            }
         }
     } else {
         if clicked(ui, MenuItem::new(icons::OPEN, "Open").shortcut("Enter")) {

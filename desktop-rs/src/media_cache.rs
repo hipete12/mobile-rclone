@@ -4,6 +4,7 @@ use crate::helpers::{
     is_inside_media_cache_path, is_video_entry, join_path, media_cache_dir_path,
     MEDIA_CACHE_MANIFEST_NAME,
 };
+use crate::fingerprint::PrintRecord;
 use crate::models::{
     CachedMediaEntry, FileEntry, FolderCacheStatus,
     ImageCompressionAlgorithm, MediaCacheConfig, MediaCacheManifest, MediaKind,
@@ -22,6 +23,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 use tokio::sync::{Mutex as AsyncMutex, Notify, OnceCell, RwLock, RwLockReadGuard, Semaphore};
 use uuid::Uuid;
 
+mod prints;
+
+pub use prints::FolderPrints;
 pub use crate::cache_scheduler::PriorityMediaCacheScheduler;
 
 #[derive(Debug, Clone)]
@@ -701,6 +705,8 @@ pub struct FolderMediaCacheManager {
     manifests: Mutex<HashMap<String, MediaCacheManifest>>,
     read_only_remotes: Mutex<HashSet<String>>,
     failed: Mutex<FailedFiles>,
+    /// Fingerprints of new copies by folder, until they are saved together with the manifest.
+    new_prints: Mutex<HashMap<String, BTreeMap<String, PrintRecord>>>,
     access: Mutex<FolderAccess>,
     jobs: JobLimiter,
 }
@@ -732,6 +738,7 @@ impl FolderMediaCacheManager {
             manifests: Mutex::new(HashMap::new()),
             read_only_remotes: Mutex::new(HashSet::new()),
             failed: Mutex::new(FailedFiles::load(work_root.join("media_cache_failed.json"))),
+            new_prints: Mutex::new(HashMap::new()),
             access: Mutex::new(FolderAccess::default()),
             jobs: JobLimiter::new(MediaCacheConfig::DEFAULT_PARALLEL_JOBS),
         }
@@ -1326,6 +1333,7 @@ impl FolderMediaCacheManager {
             let path = join_path(folder.cache_dir, MEDIA_CACHE_MANIFEST_NAME);
             let _ = self.backend.write_text(folder.remote, &path, &body).await;
         }
+        self.save_new_prints(folder, key).await;
     }
 
     /// Makes sure that there is a `.img`. Converting takes a while: when `entry` is gone by now, its
@@ -1439,9 +1447,13 @@ impl FolderMediaCacheManager {
             )
             .await
             .map_err(CacheError::Broken)?;
+        let print = Self::print_of_copy(entry, &copy.output_file, Some(source.path()), now_millis()).await;
         drop(source);
         let name = cfg.cached_image_file_name(&entry.name);
         self.store(folder, entry, &copy.output_file, &name).await?;
+        if let Some(print) = print {
+            self.add_new_print(folder, entry, print);
+        }
         record.media_kind = MediaKind::Image;
         record.cached_file_name = name;
         record.cached_mime_type = copy.mime_type;
@@ -1665,7 +1677,7 @@ impl FolderMediaCacheManager {
 }
 
 /// The storage answered, and there is no such file or folder.
-fn is_missing_error(msg: &str) -> bool {
+pub(crate) fn is_missing_error(msg: &str) -> bool {
     let l = msg.to_ascii_lowercase();
     ["not found", "no such file", "does not exist", "doesn't exist"].iter().any(|m| l.contains(m))
 }

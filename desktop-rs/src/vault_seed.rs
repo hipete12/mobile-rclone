@@ -103,7 +103,7 @@ impl DesktopPaths {
 
 /// Writes a file that only this user can read, at no time with other permissions. After a crash
 /// there is either the old or the new content, never half of it.
-fn replace_private_file(path: &Path, content: &str) -> std::io::Result<()> {
+pub(crate) fn replace_private_file(path: &Path, content: &str) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }

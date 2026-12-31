@@ -1,7 +1,9 @@
 pub mod audio_out;
 pub mod backend;
 pub mod cache_scheduler;
+pub mod duplicates;
 pub mod external_open;
+pub mod fingerprint;
 pub mod fonts;
 pub mod helpers;
 pub mod media_cache;

@@ -8,8 +8,9 @@ use crate::helpers::{
 use crate::media_cache::{
     FolderMediaCacheManager, MediaCompressionEngine, PriorityMediaCacheScheduler, RustMediaCompressor,
 };
+use crate::duplicates::{CompareError, Comparison, DuplicateFinder, Which};
 use crate::models::{
-    AppTab, BackendSchema, BackendTemplate, BackgroundCacheStatus, CachePause, ClipboardEntry, ClipboardMode,
+    AppTab, BackendSchema, BackendTemplate, BackgroundCacheStatus, CacheLocation, CachePause, DuplicateConfig, ClipboardEntry, ClipboardMode,
     ClipboardState, CryptSetupRequest, DesktopBatchItem, DesktopSettings, DesktopTransferBatch,
     EditorDocument, EntropyEstimate, ExplorerViewMode, FileEntry, FolderCacheStatus,
     GeneratedSecret, GridViewConfig, ImageViewerState, MediaCacheConfig, MediaCacheManifest,
@@ -125,6 +126,16 @@ pub enum AppMessage {
         token: String,
         status: StreamStatus,
     },
+    ComparisonReady {
+        request: u64,
+        result: Result<Comparison, CompareError>,
+    },
+    DuplicatesDeleted {
+        request: u64,
+        which: Which,
+        folder: bool,
+        result: Result<usize, CompareError>,
+    },
     LocalPickerLoaded {
         path: String,
         entries: Result<Vec<FileEntry>, String>,
@@ -219,6 +230,24 @@ impl UndoAction {
             Self::CreatedFolder { remote, path } => vec![(remote.clone(), path.clone())],
         }
     }
+}
+
+/// Two folders next to each other on the page for duplicates.
+pub struct OpenComparison {
+    pub remote: String,
+    pub left: String,
+    pub right: String,
+    /// `None` until both folders were read.
+    pub data: Option<Arc<Comparison>>,
+    pub is_deleting: bool,
+    pub error: Option<String>,
+    /// Why the folders were read again.
+    pub changed: bool,
+    /// The matching pair that is shown large.
+    pub large: Option<usize>,
+    /// The side the user wants to delete, until it is confirmed, and whether as a whole folder.
+    pub confirm: Option<(Which, bool)>,
+    request: u64,
 }
 
 /// The video in the built-in player.
@@ -383,6 +412,12 @@ pub struct DesktopAppState {
     parallel_uploads: Arc<AtomicUsize>,
     parallel_downloads: Arc<AtomicUsize>,
 
+    // Folders with the same pictures
+    pub duplicates: Arc<DuplicateFinder>,
+    pub duplicate_config: DuplicateConfig,
+    pub comparison: Option<OpenComparison>,
+    comparison_requests: u64,
+
     // Repaint hook for GUI mode
     pub on_notify: Option<Arc<dyn Fn() + Send + Sync>>,
     notify_slot: Arc<StdMutex<Option<Arc<dyn Fn() + Send + Sync>>>>,
@@ -450,6 +485,22 @@ impl DesktopAppState {
             on_manifest,
             on_folder_status,
             on_bg_status,
+        ));
+
+        let slot_d = Arc::clone(&notify_slot);
+        let duplicate_config = settings.duplicates.normalized();
+        let duplicates = Arc::new(DuplicateFinder::new(
+            Arc::clone(&media_cache_manager),
+            Arc::clone(&media_cache_scheduler),
+            rt.clone(),
+            paths.data_dir.join("duplicates"),
+            duplicate_config.clone(),
+            initial_media_cfg.clone(),
+            move || {
+                if let Some(cb) = slot_d.lock().ok().as_ref().and_then(|slot| slot.as_ref()) {
+                    cb();
+                }
+            },
         ));
 
         remove_opened_media(&paths.open_cache_dir());
@@ -538,6 +589,10 @@ impl DesktopAppState {
             error_message: None,
             parallel_uploads: Arc::new(AtomicUsize::new(clamp_parallel(settings.parallel_uploads))),
             parallel_downloads: Arc::new(AtomicUsize::new(clamp_parallel(settings.parallel_downloads))),
+            duplicates,
+            duplicate_config,
+            comparison: None,
+            comparison_requests: 0,
             on_notify: None,
             notify_slot,
         }
@@ -629,6 +684,7 @@ impl DesktopAppState {
             theme_mode: self.theme_mode,
             parallel_uploads: self.parallel_uploads(),
             parallel_downloads: self.parallel_downloads(),
+            duplicates: self.duplicate_config.clone(),
         };
         let _ = self.paths.save_settings(&settings);
     }
@@ -731,6 +787,7 @@ impl DesktopAppState {
         self.error_message = None;
         // Asks the system once, so that the first video opens without a delay.
         self.rt.spawn_blocking(|| RustMediaCompressor.handles_videos());
+        self.duplicates.check_daily(std::time::Duration::from_secs(60));
         let backend = Arc::clone(&self.backend);
         let paths = self.paths.clone();
         let tx = self.tx.clone();
@@ -827,6 +884,8 @@ impl DesktopAppState {
                 AppMessage::RemotesLoaded(list) => {
                     self.remotes = list;
                     self.leave_removed_remote();
+                    let online = self.remotes.iter().filter(|r| !self.is_local_storage(&r.name));
+                    self.duplicates.set_remotes(online.map(|r| r.name.clone()).collect());
                 }
                 AppMessage::DirectoryLoaded {
                     remote,
@@ -1028,6 +1087,12 @@ impl DesktopAppState {
                 AppMessage::BackgroundCacheStatusUpdated(status) => {
                     self.background_cache_status = status;
                 }
+                AppMessage::ComparisonReady { request, result } => {
+                    self.show_comparison(request, result)
+                }
+                AppMessage::DuplicatesDeleted { request, which, folder, result } => {
+                    self.after_deleting_duplicates(request, which, folder, result)
+                }
                 AppMessage::LocalPickerLoaded { path, entries } => {
                     if path == self.local_picker_path {
                         self.local_picker_loading = false;
@@ -1082,7 +1147,7 @@ impl DesktopAppState {
             AppTab::Remotes => self.refresh_remotes(),
             AppTab::Transfers => self.refresh_transfers(),
             AppTab::Settings => self.refresh_remotes(),
-            AppTab::Explorer => {}
+            AppTab::Explorer | AppTab::Duplicates => {}
         }
     }
 
@@ -1232,6 +1297,7 @@ impl DesktopAppState {
         self.persist_settings();
         self.media_cache_scheduler
             .update_config(self.media_cache_config.clone());
+        self.duplicates.set_cache_config(self.media_cache_config.clone());
         let remote = self.current_remote.clone();
         let path = self.current_path.clone();
         if !self.caches_folder(&remote, &path) {
@@ -1296,8 +1362,10 @@ impl DesktopAppState {
         let transferring = self.batches.iter().any(|b| b.status.is_active())
             || self.transfers.iter().any(|t| matches!(t.status.as_str(), "running" | "pending"));
         self.media_cache_scheduler.set_paused(CachePause::Transfer, transferring);
-        self.media_cache_scheduler
-            .set_paused(CachePause::Playback, self.active_stream.is_some() || self.video.is_some());
+        let playing = self.active_stream.is_some() || self.video.is_some();
+        self.media_cache_scheduler.set_paused(CachePause::Playback, playing);
+        self.duplicates
+            .set_waiting(transferring || playing, self.background_cache_status.is_running);
     }
 
     pub fn clear_current_folder_cache(&mut self) {
@@ -1586,6 +1654,7 @@ impl DesktopAppState {
                 .to_string()
         };
 
+        let duplicates = Arc::clone(&self.duplicates);
         let scheduler = Arc::clone(&self.media_cache_scheduler);
         self.rt.spawn(async move {
             let paths = moves
@@ -1594,6 +1663,8 @@ impl DesktopAppState {
                 .map(|path| (remote.clone(), path))
                 .collect();
             let _waiting = scheduler.begin_file_operation(paths).await;
+            let folders = moves.iter().filter(|(entry, _)| entry.is_dir);
+            let folders = folders.map(|(entry, _)| (remote.clone(), entry.path.clone())).collect();
             let mut moved_records: Vec<(String, String, String, String, bool)> = Vec::new();
             let mut merged = 0usize;
             let mut first_err = None;
@@ -1647,6 +1718,7 @@ impl DesktopAppState {
                 Self::emit_from(&tx, &notify, AppMessage::Error(err));
             }
             Self::emit_from(&tx, &notify, AppMessage::RefreshDirectory);
+            duplicates.forget_if_gone(folders).await;
         });
     }
 
@@ -1660,9 +1732,11 @@ impl DesktopAppState {
         let tx = self.tx.clone();
         let notify = self.on_notify.clone();
 
+        let duplicates = Arc::clone(&self.duplicates);
         let scheduler = Arc::clone(&self.media_cache_scheduler);
         self.rt.spawn(async move {
-            let _waiting = scheduler.begin_file_operation(action.paths()).await;
+            let paths = action.paths();
+            let _waiting = scheduler.begin_file_operation(paths.clone()).await;
             let res: Result<String, String> = match action {
                 UndoAction::Moved { items } => {
                     let mut restored = 0usize;
@@ -1747,6 +1821,7 @@ impl DesktopAppState {
                 Err(err) => Self::emit_from(&tx, &notify, AppMessage::Error(err)),
             }
             Self::emit_from(&tx, &notify, AppMessage::RefreshDirectory);
+            duplicates.forget_if_gone(paths).await;
         });
     }
 
@@ -1765,6 +1840,7 @@ impl DesktopAppState {
             self.clipboard = None;
         }
 
+        let duplicates = Arc::clone(&self.duplicates);
         let scheduler = Arc::clone(&self.media_cache_scheduler);
         self.rt.spawn(async move {
             let mut paths = Vec::new();
@@ -1775,6 +1851,8 @@ impl DesktopAppState {
                 }
             }
             let _waiting = scheduler.begin_file_operation(paths).await;
+            let folders = cb.items.iter().filter(|item| is_cut && item.entry.is_dir);
+            let folders = folders.map(|item| (item.remote.clone(), item.entry.path.clone())).collect();
             let mut job_ids = Vec::new();
             let mut started = 0usize;
             let mut first_err = None;
@@ -1873,6 +1951,7 @@ impl DesktopAppState {
             if started > 0 {
                 Self::emit_from(&tx, &notify, AppMessage::RefreshDirectory);
             }
+            duplicates.forget_if_gone(folders).await;
         });
     }
 
@@ -1994,6 +2073,146 @@ impl DesktopAppState {
         }
     }
 
+    /// Reads two folders and shows them next to each other.
+    pub fn compare_folders(&mut self, remote: &str, left: &str, right: &str) {
+        self.comparison = Some(OpenComparison {
+            remote: remote.to_string(),
+            left: left.to_string(),
+            right: right.to_string(),
+            data: None,
+            is_deleting: false,
+            error: None,
+            changed: false,
+            large: None,
+            confirm: None,
+            request: 0,
+        });
+        self.read_comparison();
+    }
+
+    /// Reads the open pair again. What is shown stays until that is done.
+    pub fn read_comparison(&mut self) {
+        let Some(open) = &mut self.comparison else { return };
+        self.comparison_requests += 1;
+        open.request = self.comparison_requests;
+        open.error = None;
+        open.confirm = None;
+        let request = open.request;
+        let (remote, left, right) = (open.remote.clone(), open.left.clone(), open.right.clone());
+        let duplicates = Arc::clone(&self.duplicates);
+        let tx = self.tx.clone();
+        let notify = self.on_notify.clone();
+        self.rt.spawn(async move {
+            let result = duplicates.compare(&remote, &left, &right).await;
+            Self::emit_from(&tx, &notify, AppMessage::ComparisonReady { request, result });
+        });
+    }
+
+    /// One step back: out of the dialog, the large pictures or the comparison.
+    pub fn leave_comparison(&mut self) {
+        match &mut self.comparison {
+            Some(open) if open.confirm.is_some() => open.confirm = None,
+            Some(open) if open.large.is_some() => open.large = None,
+            _ => self.comparison = None,
+        }
+    }
+
+    fn show_comparison(&mut self, request: u64, result: Result<Comparison, CompareError>) {
+        let Some(open) = self.comparison.as_mut().filter(|open| open.request == request) else {
+            return;
+        };
+        match result {
+            Ok(data) => {
+                open.large = None;
+                open.data = Some(Arc::new(data));
+            }
+            Err(CompareError::Gone(text)) => {
+                self.comparison = None;
+                self.status_message = Some(format!("{text}, so the pair was removed from the list"));
+            }
+            Err(CompareError::Failed(text)) => open.error = Some(text),
+            Err(CompareError::Changed) => {}
+        }
+    }
+
+    /// Deletes the matching pictures of one side, or the whole folder.
+    pub fn delete_duplicates(&mut self, which: Which, folder: bool) {
+        let Some(open) = self.comparison.as_mut().filter(|open| !open.is_deleting) else { return };
+        let Some(data) = open.data.clone() else { return };
+        open.is_deleting = true;
+        open.confirm = None;
+        open.changed = false;
+        let request = open.request;
+        let duplicates = Arc::clone(&self.duplicates);
+        let tx = self.tx.clone();
+        let notify = self.on_notify.clone();
+        self.rt.spawn(async move {
+            let result = duplicates.delete(&data, which, folder).await;
+            let done = AppMessage::DuplicatesDeleted { request, which, folder, result };
+            Self::emit_from(&tx, &notify, done);
+            Self::emit_from(&tx, &notify, AppMessage::RefreshDirectory);
+        });
+    }
+
+    fn after_deleting_duplicates(
+        &mut self,
+        request: u64,
+        which: Which,
+        folder: bool,
+        result: Result<usize, CompareError>,
+    ) {
+        let open = self.comparison.as_mut().filter(|open| open.request == request);
+        let path = open.as_ref().map(|open| match which {
+            Which::Left => open.left.clone(),
+            Which::Right => open.right.clone(),
+        });
+        match result {
+            Ok(count) => {
+                let files = if count == 1 { "1 file" } else { &format!("{count} files") };
+                let name = path.as_deref().and_then(|p| p.rsplit('/').next()).unwrap_or("the folder");
+                self.status_message = Some(match folder {
+                    true => format!("Deleted {name} with {files}"),
+                    false => format!("Deleted {files} from {name}"),
+                });
+                self.error_message = None;
+                if path.is_some() {
+                    self.comparison = None;
+                }
+            }
+            Err(CompareError::Changed) => {
+                if let Some(open) = open {
+                    open.is_deleting = false;
+                    open.changed = true;
+                    self.read_comparison();
+                }
+            }
+            Err(CompareError::Gone(text) | CompareError::Failed(text)) => {
+                if let Some(open) = open {
+                    open.is_deleting = false;
+                    self.read_comparison();
+                }
+                self.error_message = Some(text);
+            }
+        }
+    }
+
+    pub fn set_duplicate_config(&mut self, config: DuplicateConfig) {
+        self.duplicate_config = config.normalized();
+        self.persist_settings();
+        self.duplicates.set_config(self.duplicate_config.clone());
+    }
+
+    /// Leaves a folder and everything in it out of the search for duplicates, or not any more.
+    pub fn leave_out_of_duplicates(&mut self, remote: &str, path: &str, leave_out: bool) {
+        let mut config = self.duplicate_config.clone();
+        let place = CacheLocation::new(remote, path);
+        config.excluded.retain(|l| *l != place);
+        if leave_out {
+            config.excluded.push(place);
+        }
+        self.set_duplicate_config(config);
+    }
+
     pub fn rename_entry(&mut self, entry: FileEntry, new_name: &str) {
         let trimmed = new_name.trim();
         if trimmed.is_empty() || trimmed.contains('/') {
@@ -2011,6 +2230,7 @@ impl DesktopAppState {
         let tx = self.tx.clone();
         let notify = self.on_notify.clone();
 
+        let duplicates = Arc::clone(&self.duplicates);
         let scheduler = Arc::clone(&self.media_cache_scheduler);
         self.rt.spawn(async move {
             let paths = [&old_path, &new_path].map(|path| (remote.clone(), path.clone()));
@@ -2024,8 +2244,8 @@ impl DesktopAppState {
                         &tx,
                         &notify,
                         AppMessage::PushUndo(UndoAction::Renamed {
-                            remote,
-                            old_path,
+                            remote: remote.clone(),
+                            old_path: old_path.clone(),
                             new_path,
                             is_dir: entry.is_dir,
                         }),
@@ -2036,6 +2256,9 @@ impl DesktopAppState {
                         AppMessage::Status(format!("Renamed to {} (Ctrl+Z to undo)", label)),
                     );
                     Self::emit_from(&tx, &notify, AppMessage::RefreshDirectory);
+                    if entry.is_dir {
+                        duplicates.forget_if_gone(vec![(remote, old_path)]).await;
+                    }
                 }
                 Err(err) => Self::emit_from(&tx, &notify, AppMessage::Error(err.to_string())),
             }
@@ -2053,10 +2276,13 @@ impl DesktopAppState {
         let tx = self.tx.clone();
         let notify = self.on_notify.clone();
 
+        let duplicates = Arc::clone(&self.duplicates);
         let scheduler = Arc::clone(&self.media_cache_scheduler);
         self.rt.spawn(async move {
             let paths = targets.iter().map(|e| (remote.clone(), e.path.clone())).collect();
             let _waiting = scheduler.begin_file_operation(paths).await;
+            let folders = targets.iter().filter(|e| e.is_dir);
+            let folders = folders.map(|e| (remote.clone(), e.path.clone())).collect();
             let mut deleted = 0usize;
             let mut first_err = None;
             for entry in targets {
@@ -2079,6 +2305,7 @@ impl DesktopAppState {
                 );
             }
             Self::emit_from(&tx, &notify, AppMessage::RefreshDirectory);
+            duplicates.forget_if_gone(folders).await;
         });
     }
 
@@ -3730,6 +3957,7 @@ impl DesktopAppState {
         let n = name.to_string();
         let tx = self.tx.clone();
         let notify = self.on_notify.clone();
+        let duplicates = Arc::clone(&self.duplicates);
         self.rt.spawn(async move {
             match backend.delete_remote(&n).await {
                 Ok(()) => {
@@ -3741,6 +3969,7 @@ impl DesktopAppState {
                         &notify,
                         AppMessage::Status(format!("Removed remote {}", n)),
                     );
+                    duplicates.forget_folder(&n, "").await;
                 }
                 Err(err) => Self::emit_from(&tx, &notify, AppMessage::Error(err.to_string())),
             }
