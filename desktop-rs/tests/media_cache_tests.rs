@@ -844,6 +844,8 @@ struct SlowCompressor {
     most: AtomicUsize,
     calls: AtomicUsize,
     millis: u64,
+    /// Waits here for another client, so that both work at the same speed.
+    meeting: Option<Arc<tokio::sync::Barrier>>,
 }
 
 #[async_trait]
@@ -860,6 +862,10 @@ impl MediaCompressionEngine for SlowCompressor {
         let now = self.running.fetch_add(1, Ordering::SeqCst) + 1;
         self.most.fetch_max(now, Ordering::SeqCst);
         tokio::time::sleep(std::time::Duration::from_millis(self.millis)).await;
+        if let Some(meeting) = &self.meeting {
+            let wait = std::time::Duration::from_millis(500);
+            let _ = tokio::time::timeout(wait, meeting.wait()).await;
+        }
         self.running.fetch_sub(1, Ordering::SeqCst);
         fs::write(dest_file, b"copy").map_err(|e| e.to_string())?;
         Ok(CompressedOutput {
@@ -1189,4 +1195,254 @@ async fn files_that_cannot_be_converted_are_not_tried_at_every_start() {
     // Asking for it tries again.
     sync_after_restart(&rig, "a", true).await;
     assert_eq!(downloads(), 3);
+}
+
+fn downloads(backend: &FakeBackend) -> usize {
+    backend.state.lock().unwrap().download_calls.load(Ordering::SeqCst)
+}
+
+fn copies(rig: &CacheRig, folder: &str) -> usize {
+    let start = format!("{folder}/.img/");
+    rig.files().iter().filter(|f| f.starts_with(&start) && f.ends_with(".webp")).count()
+}
+
+impl CacheRig {
+    /// Another computer that uses the same storage.
+    fn other_client(&self, millis: u64, cfg: MediaCacheConfig) -> Self {
+        let mut other = Self::new(&[], millis, cfg.clone());
+        other.backend = Arc::clone(&self.backend);
+        other.manager = Arc::new(FolderMediaCacheManager::new(
+            Arc::clone(&self.backend) as Arc<dyn RcloneBackend>,
+            Arc::clone(&other.compressor) as Arc<dyn MediaCompressionEngine>,
+            other._work.path(),
+            None,
+        ));
+        let sink = Arc::clone(&other.reports);
+        other.scheduler = PriorityMediaCacheScheduler::new(
+            Arc::clone(&other.manager),
+            tokio::runtime::Handle::current(),
+            cfg,
+            Arc::new(|_, _, _| {}),
+            Arc::new(|_, _, _| {}),
+            Arc::new(move |status| sink.lock().unwrap().push(status)),
+        );
+        other
+    }
+
+    fn calls(&self) -> usize {
+        self.compressor.calls.load(Ordering::SeqCst)
+    }
+
+    /// How many pictures in a folder this client can show a copy of.
+    fn known(&self, folder: &str) -> usize {
+        let entries = self.backend.state.lock().unwrap().list_entries("cloud", folder);
+        let has_copy =
+            |e: &&FileEntry| self.manager.get_cached_entry("cloud", folder, &e.name).is_some();
+        entries.iter().filter(has_copy).count()
+    }
+
+    /// Uploads a file from this device, the way the app does it.
+    async fn upload(&self, name: &str, bytes: &[u8], path: &str) -> PathBuf {
+        let file = self._work.path().join(name);
+        fs::write(&file, bytes).unwrap();
+        self.backend.upload_local(&file.to_string_lossy(), "cloud", path).await.unwrap();
+        self.scheduler.add_uploaded("cloud", path, file.clone(), true);
+        file
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_clients_share_the_work_in_a_folder() {
+    use std::time::Duration;
+    for (folder_is_open, both_look) in [(true, true), (false, true), (true, false)] {
+        let what = format!("open {folder_is_open}, both look {both_look}");
+        let count = 60;
+        let cfg = MediaCacheConfig { parallel_jobs: 2, ..caching() };
+        let a = CacheRig::new(&numbered("top/trip", count), 40, cfg.clone());
+        let b = a.other_client(40, cfg);
+        a.manager.set_look_every(Duration::from_millis(100));
+        if both_look {
+            b.manager.set_look_every(Duration::from_millis(100));
+        }
+        let folder = if folder_is_open { "top/trip" } else { "top" };
+        a.open(folder);
+        b.open(folder);
+        a.wait_until_idle().await;
+        b.wait_until_idle().await;
+
+        // Alone each of them would make all of them.
+        let (made_a, made_b) = (a.calls(), b.calls());
+        let limit = if both_look { count * 3 / 2 } else { count * 7 / 4 };
+        assert!(made_a + made_b <= limit, "{what}: {made_a} + {made_b}");
+        assert!(made_a >= count / 5 && made_b >= count / 5, "{what}: {made_a} + {made_b}");
+        assert_eq!(copies(&a, "top/trip"), count, "{what}");
+        for rig in [&a, &b] {
+            let known = rig.known("top/trip");
+            assert_eq!(known, count, "{what}: every client can show every copy");
+        }
+        assert_eq!(sync_after_restart(&a, "top/trip", false).await, 0, "{what}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_clients_at_the_same_speed_notice_each_other() {
+    let cfg = MediaCacheConfig { parallel_jobs: 1, ..caching() };
+    let rig = CacheRig::new(&numbered("trip", 60), 1, cfg.clone());
+    let entries = rig.backend.state.lock().unwrap().list_entries("cloud", "trip");
+    let meeting = Arc::new(tokio::sync::Barrier::new(2));
+    let clients = [(); 2].map(|()| {
+        let engine = SlowCompressor { meeting: Some(Arc::clone(&meeting)), ..Default::default() };
+        let (engine, work) = (Arc::new(engine), TempDir::new().unwrap());
+        let backend = Arc::clone(&rig.backend) as Arc<dyn RcloneBackend>;
+        let manager = FolderMediaCacheManager::new(
+            backend,
+            Arc::clone(&engine) as Arc<dyn MediaCompressionEngine>,
+            work.path(),
+            None,
+        );
+        manager.set_look_every(std::time::Duration::from_millis(5));
+        manager.set_parallel_jobs(1);
+        (manager, engine, work)
+    });
+    let stop = || Arc::new(AtomicBool::new(false));
+    let run = |i: usize| {
+        clients[i].0.sync_folder("cloud", "trip", &entries, &cfg, false, stop(), |_| {}, |_| {})
+    };
+    let (a, b) = tokio::join!(run(0), run(1));
+    let made: Vec<usize> = clients.iter().map(|c| c.1.calls.load(Ordering::SeqCst)).collect();
+    assert!(made[0] + made[1] <= 100, "{made:?}");
+    assert_eq!((a.cached_item_count, b.cached_item_count), (60, 60));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn copies_of_uploads_come_from_the_file_on_this_device() {
+    use std::time::Duration;
+    let rig = CacheRig::new(&[], 1, caching());
+    rig.manager.set_look_every(Duration::from_millis(30));
+    // Transfers don't hold these copies back, videos do.
+    rig.scheduler.set_paused(CachePause::Transfer, true);
+    rig.scheduler.set_paused(CachePause::Playback, true);
+    for n in 0..5 {
+        rig.upload(&format!("{n}.jpg"), &[n; 900], &format!("trip/{n}.jpg")).await;
+    }
+    rig.upload("notes.txt", b"text", "trip/notes.txt").await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(copies(&rig, "trip"), 0);
+    rig.scheduler.set_paused(CachePause::Playback, false);
+    rig.wait("copies", |r| copies(r, "trip") == 5).await;
+    assert_eq!(downloads(&rig.backend), 0);
+
+    // Files that changed on either side are not the same picture any more.
+    rig.scheduler.set_paused(CachePause::Playback, true);
+    let changed = rig.upload("here.jpg", &[1; 900], "trip/here.jpg").await;
+    fs::write(&changed, [2; 950]).unwrap();
+    rig.upload("there.jpg", &[1; 900], "trip/there.jpg").await;
+    let later = chrono::Utc::now().timestamp_millis() + 3_600_000;
+    rig.backend.state.lock().unwrap().put_file("cloud", "trip/there.jpg", vec![3; 900], later);
+    let gone = rig.upload("gone.jpg", &[1; 900], "trip/gone.jpg").await;
+    fs::remove_file(gone).unwrap();
+    rig.scheduler.set_paused(CachePause::Playback, false);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!((copies(&rig, "trip"), downloads(&rig.backend)), (5, 0));
+    // They get their copies the normal way.
+    rig.scheduler.set_paused(CachePause::Transfer, false);
+    rig.open("trip");
+    rig.wait("the others", |r| copies(r, "trip") == 8).await;
+    assert_eq!(downloads(&rig.backend), 3);
+    rig.wait("the records", |r| r.known("trip") == 8).await;
+    rig.wait_until_idle().await;
+    assert_eq!(sync_after_restart(&rig, "trip", false).await, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn uploads_elsewhere_get_no_copies() {
+    use std::time::Duration;
+    let chosen = CacheLocation { remote: "cloud".into(), path: "yes".into() };
+    let cfg = MediaCacheConfig { all_remotes: false, locations: vec![chosen], ..caching() };
+    let rig = CacheRig::new(&[], 1, cfg);
+    rig.manager.set_look_every(Duration::from_millis(20));
+    rig.upload("a.jpg", &[1; 900], "no/a.jpg").await;
+    let file = rig.upload("b.jpg", &[1; 900], "yes/b.jpg").await;
+    let place = file.to_string_lossy();
+    rig.backend.upload_local(&place, "local", "yes/c.jpg").await.unwrap();
+    rig.scheduler.add_uploaded("local", "yes/c.jpg", file.clone(), true);
+    rig.wait("the chosen folder", |r| copies(r, "yes") == 1).await;
+    // Switched off: nothing is made any more.
+    rig.scheduler.update_config(MediaCacheConfig::default());
+    rig.upload("d.jpg", &[1; 900], "yes/d.jpg").await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let hidden: Vec<String> = rig.files().into_iter().filter(|f| f.ends_with(".webp")).collect();
+    assert_eq!(hidden.len(), 1, "{hidden:?}");
+}
+
+#[test]
+fn an_upload_of_a_folder_makes_its_copies_on_the_way() {
+    use mobile_rclone_desktop::state::DesktopAppState;
+    use mobile_rclone_desktop::vault_seed::DesktopPaths;
+    use std::time::Duration;
+
+    let tmp = TempDir::new().unwrap();
+    let source = tmp.path().join("stuff");
+    fs::create_dir_all(source.join("sub")).unwrap();
+    for i in 0..90 {
+        let folder = if i % 3 == 0 { source.join("sub") } else { source.clone() };
+        fs::write(folder.join(format!("{i:02}.jpg")), vec![i as u8; 500]).unwrap();
+    }
+    fs::write(source.join("notes.txt"), "text").unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let fake = Arc::new(FakeBackend::new());
+    let backend = Arc::clone(&fake) as Arc<dyn RcloneBackend>;
+    let paths = DesktopPaths::resolve(Some(&tmp.path().join("data")), Some(tmp.path()));
+    let compressor = Arc::new(StubCompressor::default());
+    let manager = Arc::new(FolderMediaCacheManager::new(
+        Arc::clone(&backend),
+        Arc::clone(&compressor) as Arc<dyn MediaCompressionEngine>,
+        &paths.cache_dir,
+        None,
+    ));
+    manager.set_look_every(Duration::from_millis(100));
+    let mut app = DesktopAppState::new(
+        Arc::clone(&backend),
+        paths.clone(),
+        rt.handle().clone(),
+        Arc::new(ThumbnailCache::new(Arc::clone(&backend), &paths.cache_dir, None, 2, 1 << 24, 1024)),
+        manager,
+    );
+    app.update_media_cache_config(caching());
+    app.set_parallel_files(1, 1);
+    app.current_remote = "cloud".to_string();
+    let made = || {
+        let st = fake.state.lock().unwrap();
+        st.files.keys().filter(|k| k.contains("/.img/") && k.ends_with(".webp")).count()
+    };
+    let mut made_during_upload = 0;
+    let mut upload = |app: &mut DesktopAppState, only_changed: bool, wanted: usize| {
+        if only_changed {
+            app.update_from_host_paths(vec![source.clone()]);
+        } else {
+            app.upload_host_paths(vec![source.clone()]);
+        }
+        for _ in 0..2000 {
+            app.poll_messages();
+            let is_active = app.batches.iter().any(|b| b.status.is_active());
+            if is_active {
+                made_during_upload = made();
+            } else if made() == wanted {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("{} copies, {:?}", made(), app.batches);
+    };
+    upload(&mut app, false, 90);
+    assert_eq!(downloads(&fake), 0);
+    assert_eq!(compressor.image_calls.load(Ordering::SeqCst), 90);
+    // Adding files later only makes the new copies.
+    fs::write(source.join("new.jpg"), [7; 700]).unwrap();
+    upload(&mut app, true, 91);
+    assert_eq!(downloads(&fake), 0);
+    assert_eq!(compressor.image_calls.load(Ordering::SeqCst), 91);
+    assert!(made_during_upload > 0, "copies are made while the upload is running");
+    let hidden = walkdir::WalkDir::new(&source).into_iter().flatten().any(|f| f.file_name() == ".img");
+    assert!(!hidden, "nothing is written next to the files on this device");
 }

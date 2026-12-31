@@ -296,11 +296,13 @@ impl RcloneBackend for FakeBackend {
     }
     async fn upload_local(&self, local_path: &str, remote: &str, path: &str) -> BackendResult<()> {
         let bytes = fs::read(local_path).map_err(|e| BackendError::Remote(e.to_string()))?;
+        let modified = fs::metadata(local_path).and_then(|m| m.modified()).unwrap();
+        let modified = modified.duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64;
         let mut st = self.state.lock().unwrap();
         if st.read_only_remotes.contains(remote) {
             return Err(BackendError::Remote("403 permission denied: read-only".to_string()));
         }
-        st.put_file(remote, path, bytes, 1_700_000_000_000);
+        st.put_file(remote, path, bytes, modified);
         Ok(())
     }
     async fn upload_local_tracked_with_id(

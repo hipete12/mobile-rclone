@@ -20,6 +20,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
 
 /** A folder to look at. */
@@ -48,6 +50,9 @@ private fun folderKey(remote: String, path: String) = "$remote::$path"
  *
  * One loop looks through folders and counts what has to be converted, a second one converts. The
  * open folder always goes first. File operations, transfers and videos pause both.
+ *
+ * A third loop makes the copies of pictures that are being uploaded from this device, from the files
+ * that are here. It doesn't wait for transfers.
  */
 class PriorityMediaCacheScheduler(
     private val manager: FolderMediaCacheManager,
@@ -56,6 +61,14 @@ class PriorityMediaCacheScheduler(
     initialConfig: MediaCacheConfig = MediaCacheConfig()
 ) {
     private class Running(var task: Task, val stop: AtomicBoolean)
+
+    /** A folder with pictures that were uploaded from this device. */
+    private class Uploaded(val remote: String, val path: String) {
+        val since = System.nanoTime()
+
+        /** No more files are coming. */
+        var complete = false
+    }
 
     private val scope = CoroutineScope(SupervisorJob() + dispatcher)
     private val lock = Any()
@@ -77,6 +90,10 @@ class PriorityMediaCacheScheduler(
     private var scanning: Task? = null
     private val ready = mutableListOf<Pair<Task, FolderPlan>>()
     private var running: Running? = null
+    private val uploaded = LinkedHashMap<String, Uploaded>()
+
+    /** Ends the work on a folder with uploaded pictures. */
+    private var stopUploaded: AtomicBoolean? = null
 
     /** Folders found in this session, so that none is looked through twice. */
     private val seen = HashSet<String>()
@@ -106,6 +123,9 @@ class PriorityMediaCacheScheduler(
 
     private val isActive get() = config.enabled && !stopped && !shutdown
     private val isPaused get() = fileOperations > 0 || pauses.isNotEmpty()
+
+    /** Copies of uploaded pictures are made while files are transferred, that is what they are for. */
+    private val isUploadedPaused get() = fileOperations > 0 || pauses.any { it != CachePause.TRANSFER }
     private val hasWork
         get() = open != null || scanning != null || running != null || queue.isNotEmpty() || ready.isNotEmpty()
 
@@ -141,6 +161,7 @@ class PriorityMediaCacheScheduler(
         if (first) {
             scope.launch { scanLoop() }
             scope.launch { convertLoop() }
+            scope.launch { uploadLoop() }
         }
     }
 
@@ -224,7 +245,9 @@ class PriorityMediaCacheScheduler(
                     val files = planned.plan.files
                     total += files
                     if (current.opened) stopRunning { !it.opened }
-                    ready += current.copy(counted = files, entries = null) to planned.plan
+                    val isWatched = current.opened || task.refreshBefore != null
+                    val plan = if (isWatched) planned.plan else planned.plan.mixed()
+                    ready += current.copy(counted = files, entries = null) to plan
                 }
             }
         }
@@ -247,6 +270,64 @@ class PriorityMediaCacheScheduler(
         throw e
     } catch (_: Exception) {
         null
+    }
+
+    /**
+     * Makes copies of the pictures that are uploaded, a while after the first one of a folder has
+     * arrived and again when all of them have.
+     */
+    private suspend fun uploadLoop() {
+        while (true) {
+            val version = changes.value
+            val every = manager.lookEveryMillis
+            // Null when only a change can bring new work.
+            var wait: Long? = null
+            val stop = AtomicBoolean(false)
+            val next = synchronized(lock) {
+                fun left(folder: Uploaded) =
+                    if (folder.complete) 0L else every - (System.nanoTime() - folder.since) / 1_000_000
+                val found = uploaded.entries.firstOrNull { left(it.value) <= 0 }
+                    ?.takeIf { isActive && !isUploadedPaused }
+                if (found == null) {
+                    wait = uploaded.values.map(::left).filter { it > 0 }.minOrNull()
+                    null
+                } else {
+                    uploaded.remove(found.key)
+                    stopUploaded = stop
+                    found.toPair() to config
+                }
+            }
+            if (next == null) {
+                val time = wait
+                if (time == null) {
+                    changes.first { it != version }
+                } else {
+                    withTimeoutOrNull(time) { changes.first { it != version } }
+                }
+                continue
+            }
+            val (item, cfg) = next
+            val (key, folder) = item
+            val done = try {
+                manager.cacheUploaded(folder.remote, folder.path, cfg, stop) {
+                    _manifestUpdates.tryEmit(Triple(folder.remote, folder.path, it))
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                true
+            }
+            val isOver = synchronized(lock) {
+                stopUploaded = null
+                // Interrupted, for example by a video.
+                if (!done && stop.get() && isActive && config.covers(folder.remote, folder.path)) {
+                    val again = uploaded.getOrPut(key) { Uploaded(folder.remote, folder.path) }
+                    again.complete = again.complete || folder.complete
+                }
+                key !in uploaded
+            }
+            if (isOver) manager.forgetUploads { remote, path -> folderKey(remote, path) == key }
+        }
     }
 
     private suspend fun convertLoop() {
@@ -318,7 +399,11 @@ class PriorityMediaCacheScheduler(
                 stopRunning { !it.opened && it.refreshBefore == null }
             }
             // The folder in work continues with the new settings.
-            if (old.copy(parallelJobs = cfg.parallelJobs) != cfg) stopRunning()
+            if (old.copy(parallelJobs = cfg.parallelJobs) != cfg) {
+                stopRunning()
+                stopUploaded?.set(true)
+            }
+            dropUploaded { remote, path -> !cfg.covers(remote, path) }
         }
         if (cfg.enabled) start()
     }
@@ -395,6 +480,43 @@ class PriorityMediaCacheScheduler(
         start()
     }
 
+    /**
+     * Call this when a file from this device has arrived on a remote. If it is a picture, its copy is
+     * made soon, without downloading it. [isNew] is false for files that were there already. The caller
+     * deletes a [temporary] file afterwards; it is moved away when it is still needed.
+     */
+    fun addUploaded(remote: String, path: String, file: File, temporary: Boolean, isNew: Boolean) {
+        val clean = path.trim('/')
+        val folder = RcloneConfigHelper.parentPath(clean)
+        val entry = FolderMediaCacheManager.mediaEntry(clean.substringAfterLast('/'))
+        val isPicture = RcloneConfigHelper.isImageEntry(entry)
+        if (RcloneConfigHelper.isInsideMediaCachePath(clean) || !RcloneConfigHelper.isCacheableMediaEntry(entry)) return
+        if (synchronized(lock) { !config.enabled || !config.covers(remote, folder) || (temporary && stopped) }) return
+        // Videos take long and a lot of power. They are left to the normal caching.
+        if (temporary && !(isPicture && isNew)) return
+        if (isNew && isPicture) update { uploaded.getOrPut(folderKey(remote, folder)) { Uploaded(remote, folder) } }
+        manager.addLocalCopy(remote, clean, file, temporary)
+        if (isNew && isPicture) start()
+    }
+
+    /** The same for a file or folder of the local storage that was copied to [path]. */
+    suspend fun addUploadedFromStorage(storagePath: String, remote: String, path: String) {
+        for ((inside, file) in manager.localMedia(storagePath)) {
+            val target = if (inside.isEmpty()) path else RcloneConfigHelper.joinPath(path, inside)
+            addUploaded(remote, target, file, temporary = false, isNew = true)
+        }
+    }
+
+    /** Nothing more is uploaded to this remote for now. */
+    fun finishUploads(remote: String) = update {
+        uploaded.values.filter { it.remote == remote }.forEach { it.complete = true }
+    }
+
+    private fun dropUploaded(which: (remote: String, path: String) -> Boolean) {
+        uploaded.values.removeAll { which(it.remote, it.path) }
+        scope.launch { manager.forgetUploads(which) }
+    }
+
     /** Waits or goes on, for example while files are uploaded. */
     fun setPaused(reason: CachePause, paused: Boolean) {
         if (synchronized(lock) { reason in pauses } == paused) return
@@ -402,6 +524,7 @@ class PriorityMediaCacheScheduler(
             if (paused) {
                 pauses += reason
                 stopRunning()
+                if (isUploadedPaused) stopUploaded?.set(true)
             } else {
                 pauses -= reason
             }
@@ -417,6 +540,7 @@ class PriorityMediaCacheScheduler(
         update {
             fileOperations++
             stopRunning()
+            stopUploaded?.set(true)
             uncount(takeWaiting { affected.affects(it.remote, it.path) })
             scanning?.takeIf { affected.affects(it.remote, it.path) }?.let {
                 uncount(it.counted)
@@ -441,6 +565,8 @@ class PriorityMediaCacheScheduler(
         scanning = null
         seen.clear()
         stopRunning()
+        stopUploaded?.set(true)
+        dropUploaded { _, _ -> true }
         processed = 0
         total = 0
     }

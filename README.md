@@ -23,6 +23,10 @@ A fast, native Android file explorer powered by an embedded **Go `rclone`** core
   - Plays videos from any remote, also through `crypt`, without downloading them first. Double-tap to skip 10 seconds, drag sideways to move through the video, swipe down to close. The time line shows which parts are loaded.
   - Reads ahead in memory only (64 MiB on phones, 128 MiB on computers); closing the player ends the stream and drops it.
   - Switches between the small copy from the media cache and the original while it plays. The player and the picture viewer remember the choice for the next files. The desktop app needs `ffmpeg` on the `PATH`.
+- **Media Cache (Android & Desktop)**
+  - Keeps small copies of pictures and videos in `.img` next to them on the remote, so that all your devices share them. Files on the device never get one.
+  - Pictures that are uploaded get their copy from the file on the device, while the upload is still running. They are not downloaded again for it.
+  - Devices that work on the same folder at the same time look every 20 seconds which copies the others have made, and take other files.
 - **Duplicate Folders (Desktop)**
   - Finds folders on the same remote with the same pictures, at any depth, also when they are smaller copies or in another format. Shows both folders next to each other, match by match, and deletes the matching pictures or the whole folder on one side.
   - Compares fingerprints of about 200 bytes per picture, which both apps make together with the small copies and keep in `.img/fingerprints/`. Only new pictures are ever read, and only folders with small copies take part.

@@ -14,12 +14,13 @@ use crate::thumbnail_cache::resolve_safe_local_file;
 use async_trait::async_trait;
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use tokio::sync::{Mutex as AsyncMutex, Notify, OnceCell, RwLock, RwLockReadGuard, Semaphore};
 use uuid::Uuid;
 
@@ -432,6 +433,10 @@ impl MediaCompressionEngine for RustMediaCompressor {
 /// The manifest is saved after this many new copies, and at the end.
 const SAVE_EVERY: usize = 8;
 
+/// How often to look for copies that other clients made in the same folder. New copies are also
+/// saved after this time, so that the others know about them.
+const LOOK_EVERY: Duration = Duration::from_secs(20);
+
 /// Room for the records of more than 100,000 files.
 const MAX_MANIFEST_BYTES: i64 = 64 * 1024 * 1024;
 
@@ -463,12 +468,29 @@ pub struct FolderPlan {
     known: BTreeMap<String, CachedMediaEntry>,
     diff: FolderCacheDiff,
     refresh_before: Option<i64>,
+    made: Instant,
 }
 
 impl FolderPlan {
     pub fn files(&self) -> usize {
         self.diff.to_process.len()
     }
+
+    /// For folders that nobody looks at. Another client that works on the same folder then rarely
+    /// takes the same files.
+    pub fn shuffle(&mut self) {
+        shuffle(&mut self.diff.to_process, is_image_entry);
+    }
+}
+
+pub(crate) fn is_media_file(file: &Path) -> bool {
+    let name = file.file_name().and_then(|n| n.to_str()).unwrap_or_default().to_string();
+    is_cacheable_media_entry(&FileEntry { name, size: 1, ..Default::default() })
+}
+
+/// Mixes the files, pictures stay in front of videos.
+fn shuffle<T>(files: &mut [T], is_image: impl Fn(&T) -> bool) {
+    files.sort_by_cached_key(|file| (!is_image(file), Uuid::new_v4()));
 }
 
 #[derive(Default)]
@@ -528,6 +550,13 @@ impl Drop for JobSlot<'_> {
         self.0.active.fetch_sub(1, Ordering::SeqCst);
         self.0.freed.notify_waiters();
     }
+}
+
+/// The file on this device that was uploaded.
+#[derive(Clone)]
+struct LocalCopy {
+    file: PathBuf,
+    uploaded_at: i64,
 }
 
 /// Work that is going on in one folder.
@@ -669,6 +698,10 @@ struct OpenFolder<'a> {
     cache_dir: &'a str,
     run: &'a RunGuard<'a>,
     created: OnceCell<()>,
+    /// Names of the copies that this client uploaded.
+    stored: Mutex<HashSet<String>>,
+    /// Another client makes copies in this folder too.
+    shared: AtomicBool,
 }
 
 /// A file on this device. Temporary ones are deleted when they are no longer needed.
@@ -707,6 +740,9 @@ pub struct FolderMediaCacheManager {
     failed: Mutex<FailedFiles>,
     /// Fingerprints of new copies by folder, until they are saved together with the manifest.
     new_prints: Mutex<HashMap<String, BTreeMap<String, PrintRecord>>>,
+    /// Files that were uploaded from this device, by their remote and path.
+    local_copies: Mutex<HashMap<(String, String), LocalCopy>>,
+    look_every: Mutex<Duration>,
     access: Mutex<FolderAccess>,
     jobs: JobLimiter,
 }
@@ -739,6 +775,8 @@ impl FolderMediaCacheManager {
             read_only_remotes: Mutex::new(HashSet::new()),
             failed: Mutex::new(FailedFiles::load(work_root.join("media_cache_failed.json"))),
             new_prints: Mutex::new(HashMap::new()),
+            local_copies: Mutex::default(),
+            look_every: Mutex::new(LOOK_EVERY),
             access: Mutex::new(FolderAccess::default()),
             jobs: JobLimiter::new(MediaCacheConfig::DEFAULT_PARALLEL_JOBS),
         }
@@ -987,6 +1025,7 @@ impl FolderMediaCacheManager {
             known: known.entries,
             diff,
             refresh_before,
+            made: Instant::now(),
         })
     }
 
@@ -1011,7 +1050,9 @@ impl FolderMediaCacheManager {
             return RunOutcome { left: total, moved: true, ..Default::default() };
         };
         let cache_dir = media_cache_dir_path(path);
-        let folder = OpenFolder { remote, cache_dir: &cache_dir, run: &run, created: OnceCell::new() };
+        let (stored, shared) = Default::default();
+        let folder =
+            OpenFolder { remote, cache_dir: &cache_dir, run: &run, created: OnceCell::new(), stored, shared };
 
         for orphan in &plan.diff.orphan_cache_files {
             if stop.load(Ordering::Relaxed) {
@@ -1040,11 +1081,24 @@ impl FolderMediaCacheManager {
         };
         on_progress(status(0, true, None));
 
-        let mut waiting = plan.diff.to_process.iter();
+        let mut waiting: VecDeque<&FileEntry> = plan.diff.to_process.iter().collect();
         let mut running = FuturesUnordered::new();
+        let look_every = self.look_every();
+        let mut saved_at = Instant::now();
+        // The plan may have waited for a long time.
+        let mut looked_at = plan.made;
+        let mut in_order = true;
         loop {
+            if !waiting.is_empty() && looked_at.elapsed() >= look_every {
+                self.take_over(&folder, plan, &cfg, on_manifest).await;
+                looked_at = Instant::now();
+            }
+            if in_order && folder.shared.load(Ordering::Relaxed) {
+                in_order = false;
+                shuffle(waiting.make_contiguous(), |entry| is_image_entry(entry));
+            }
             while running.len() < self.jobs.limit() {
-                let Some(entry) = waiting.next() else { break };
+                let Some(entry) = waiting.pop_front() else { break };
                 let (folder, cfg, run) = (&folder, &cfg, &run);
                 running.push(async move {
                     let _slot = self.jobs.acquire().await;
@@ -1090,9 +1144,10 @@ impl FolderMediaCacheManager {
             processed += 1;
             on_file();
             on_progress(status(processed, true, None));
-            if unsaved >= SAVE_EVERY {
+            if unsaved >= SAVE_EVERY || unsaved > 0 && saved_at.elapsed() >= look_every {
                 self.save_manifest(&folder, &key, &plan.diff.removed_source_names, witness.as_ref()).await;
                 unsaved = 0;
+                saved_at = Instant::now();
             }
         }
         drop(running);
@@ -1108,6 +1163,138 @@ impl FolderMediaCacheManager {
         status.read_only_skipped = self.is_remote_read_only(remote);
         on_progress(status.clone());
         RunOutcome { left: total - processed, moved, status }
+    }
+
+    /// Takes over the copies that other clients made in this folder since it was planned, so that
+    /// they are not made again. This is one request as long as nobody else works here.
+    async fn take_over(
+        &self,
+        folder: &OpenFolder<'_>,
+        plan: &FolderPlan,
+        config: &MediaCacheConfig,
+        on_manifest: &mut (dyn FnMut(MediaCacheManifest) + Send),
+    ) {
+        // A copy of the other client and an old one that has to be made again look the same.
+        if plan.refresh_before.is_some() {
+            return;
+        }
+        let Ok(mut files) = self.backend.list(folder.remote, folder.cache_dir).await else { return };
+        {
+            let ours = folder.stored.lock().unwrap();
+            files.retain(|f| {
+                !f.is_dir && f.name != MEDIA_CACHE_MANIFEST_NAME && !ours.contains(&f.name)
+            });
+        }
+        if files.iter().all(|f| plan.existing_files.contains(&f.name)) {
+            return;
+        }
+        folder.shared.store(true, Ordering::Relaxed);
+        let theirs = self.read_manifest(folder.remote, folder.cache_dir).await.unwrap_or_default();
+        let all: HashMap<&str, &FileEntry> = files.iter().map(|f| (f.name.as_str(), f)).collect();
+        let mut new = all.clone();
+        new.retain(|name, _| !plan.existing_files.contains(*name));
+        let mut found = false;
+        let manifest = {
+            let mut map = self.manifests.lock().unwrap();
+            let manifest = map.entry(Self::folder_key(&plan.remote, &plan.path)).or_default();
+            for entry in &plan.diff.to_process {
+                if manifest.entries.get(&entry.name) != plan.known.get(&entry.name) {
+                    continue;
+                }
+                let recorded = theirs.entries.get(&entry.name).filter(|record| {
+                    record.describes(entry) && copies_exist(record, &all)
+                });
+                // A video has two copies, and maybe only the first one is there.
+                let copied = || adopt_copies(entry, &new, config).filter(|_| is_image_entry(entry));
+                if let Some(record) = recorded.cloned().or_else(copied) {
+                    manifest.entries.insert(entry.name.clone(), record);
+                    found = true;
+                }
+            }
+            manifest.clone()
+        };
+        if found {
+            on_manifest(manifest);
+        }
+    }
+
+    /// Remembers that a file on a remote was uploaded from this device. Its copies are made from
+    /// `file` then, without downloading it again.
+    pub fn add_local_copy(&self, remote: &str, path: &str, file: PathBuf) {
+        let place = (remote.to_string(), path.trim_matches('/').to_string());
+        let copy = LocalCopy { file, uploaded_at: now_millis() };
+        self.local_copies.lock().unwrap().insert(place, copy);
+    }
+
+    /// The file on this device that this one was uploaded from, unless one of them changed.
+    fn local_copy(&self, remote: &str, entry: &FileEntry) -> Option<PathBuf> {
+        const TOLERANCE: i64 = MediaCacheManifest::MOD_TIME_TOLERANCE_MS;
+        /// The clock of the storage may be a bit ahead.
+        const CLOCK_DIFFERENCE: i64 = 60_000;
+        let place = (remote.to_string(), entry.path.trim_matches('/').to_string());
+        let copy = self.local_copies.lock().unwrap().get(&place)?.clone();
+        let file = fs::metadata(&copy.file).ok().filter(|m| m.is_file() && m.len() > 0)?;
+        let time = file.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_millis() as i64;
+        let remote_time = entry.mod_time_millis;
+        // Some storages can't keep the date of a file and report when it was uploaded.
+        let is_same = file.len() as i64 == entry.size
+            && ((time - remote_time).abs() <= TOLERANCE
+                || (time..=copy.uploaded_at + CLOCK_DIFFERENCE).contains(&remote_time));
+        is_same.then_some(copy.file)
+    }
+
+    /// The pictures and videos in a file or folder of the local storage: their path below it, and
+    /// where they are. For a file the path is empty.
+    pub fn local_media(&self, path: &str) -> Vec<(String, PathBuf)> {
+        let Some(root) = self.local_storage_root.as_ref().and_then(|r| fs::canonicalize(r).ok()) else {
+            return Vec::new();
+        };
+        let Ok(top) = fs::canonicalize(root.join(path.trim_matches('/'))) else { return Vec::new() };
+        if !top.starts_with(&root) {
+            return Vec::new();
+        }
+        let files = walkdir::WalkDir::new(&top).into_iter().flatten();
+        let files = files.filter(|f| f.file_type().is_file()).filter_map(|f| {
+            let inside = f.path().strip_prefix(&top).ok()?;
+            let parts: Option<Vec<&str>> = inside.iter().map(|part| part.to_str()).collect();
+            Some((parts?.join("/"), f.into_path()))
+        });
+        files.filter(|(_, file)| is_media_file(file)).collect()
+    }
+
+    /// Makes the copies of the pictures in a folder that were uploaded from this device. Nothing is
+    /// downloaded. Returns whether everything was done before `stop` was set.
+    pub async fn cache_uploaded(
+        &self,
+        remote: &str,
+        folder_path: &str,
+        config: &MediaCacheConfig,
+        stop: &AtomicBool,
+        on_manifest: &mut (dyn FnMut(MediaCacheManifest) + Send),
+    ) -> bool {
+        if !self.may_cache(config, remote, folder_path).await {
+            return true;
+        }
+        let Ok(entries) = self.backend.list(remote, folder_path).await else { return false };
+        let planned =
+            self.plan_folder(remote, folder_path, &entries, config, false, None, on_manifest).await;
+        let Planned::Work(mut plan) = planned else { return true };
+        plan.diff.to_process.retain(|e| is_image_entry(e) && self.local_copy(remote, e).is_some());
+        if plan.diff.to_process.is_empty() {
+            return true;
+        }
+        plan.shuffle();
+        self.run_plan(&plan, config, stop, on_manifest, &mut |_| {}, &|| {}).await.left == 0
+    }
+
+    pub(crate) fn look_every(&self) -> Duration {
+        *self.look_every.lock().unwrap()
+    }
+
+    /// For tests: how long clients wait before they look for the work of others.
+    #[doc(hidden)]
+    pub fn set_look_every(&self, time: Duration) {
+        *self.look_every.lock().unwrap() = time;
     }
 
     /// Brings `.img` of one folder up to date: plans the work and does it.
@@ -1190,7 +1377,9 @@ impl FolderMediaCacheManager {
         }
 
         let run = self.register_run(remote, &clean)?;
-        let folder = OpenFolder { remote, cache_dir: &cache_dir, run: &run, created: OnceCell::new() };
+        let (stored, shared) = Default::default();
+        let folder =
+            OpenFolder { remote, cache_dir: &cache_dir, run: &run, created: OnceCell::new(), stored, shared };
         match self.process_entry(&folder, entry, &cfg, local_source).await {
             Ok(Some(record)) => {
                 on_manifest(self.remember(&key, &entry.name, record.clone()));
@@ -1319,6 +1508,10 @@ impl FolderMediaCacheManager {
             let manifest = map.entry(key.to_string()).or_default();
             for (name, theirs) in stored.entries {
                 let ours = manifest.entries.get(&name);
+                // Two clients at the same speed make the same copies. Only the records differ then.
+                if !removed.contains(&name) && ours != Some(&theirs) {
+                    folder.shared.store(true, Ordering::Relaxed);
+                }
                 if !removed.contains(&name)
                     && ours.is_none_or(|o| o.updated_at_millis < theirs.updated_at_millis)
                 {
@@ -1367,6 +1560,7 @@ impl FolderMediaCacheManager {
         let _permit = folder.run.may_write().await.ok_or(CacheError::Gone)?;
         self.create_cache_dir(folder, entry).await?;
         let dest = join_path(folder.cache_dir, name);
+        folder.stored.lock().unwrap().insert(name.to_string());
         self.backend
             .upload_local(&copy.to_string_lossy(), folder.remote, &dest)
             .await
@@ -1418,6 +1612,8 @@ impl FolderMediaCacheManager {
             self.process_video(folder, entry, cfg, &mut record).await?;
         }
         record.updated_at_millis = now_millis();
+        let place = (folder.remote.to_string(), entry.path.trim_matches('/').to_string());
+        self.local_copies.lock().unwrap().remove(&place);
         let made = !record.cached_file_name.is_empty() || !record.poster_file_name.is_empty();
         Ok(made.then_some(record))
     }
@@ -1563,6 +1759,9 @@ impl FolderMediaCacheManager {
                     return Some(local);
                 }
             }
+        }
+        if let Some(uploaded) = self.local_copy(remote, entry) {
+            return Some(uploaded);
         }
         let open_cached = self
             .open_cache_dir

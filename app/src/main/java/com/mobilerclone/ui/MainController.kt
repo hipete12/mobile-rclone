@@ -787,7 +787,8 @@ class MainController(
             val target = dstRemote to RcloneConfigHelper.joinPath(dstDir, item.entry.name)
             if (cb.mode == ClipboardMode.CUT) listOf(item.remote to item.entry.path, target) else listOf(target)
         }
-        val jobIds = mutableListOf<String>()
+        /** Jobs, with the item they copy and where to. */
+        val jobs = mutableListOf<Triple<String, ClipboardEntry, String>>()
         suspend fun startJobs() {
             var started = 0
             var firstError: String? = null
@@ -804,7 +805,7 @@ class MainController(
                         dstRemote = dstRemote,
                         dstPath = dstPath,
                         isDir = item.entry.isDir
-                    ).also { jobIds += it.id }
+                    ).also { jobs += Triple(it.id, item, dstPath) }
                     started++
                 }.onFailure { err ->
                     if (firstError == null) firstError = err.message
@@ -828,12 +829,21 @@ class MainController(
             changingFiles(paths) {
                 startJobs()
                 // The jobs run in the engine. The media cache stays away until they are done.
-                for (id in jobIds) {
-                    while (runCatching { backend.getTransfer(id) }.getOrNull()?.isUnfinished == true) {
+                val scheduler = mediaCacheManager?.backgroundScheduler
+                for ((id, item, dstPath) in jobs) {
+                    var job = runCatching { backend.getTransfer(id) }.getOrNull()
+                    while (job?.isUnfinished == true) {
                         waited = true
                         delay(TRANSFER_POLL_MS)
+                        job = runCatching { backend.getTransfer(id) }.getOrNull()
+                    }
+                    // Files that were moved are not here any more.
+                    val isStillHere = item.remote == MediaCacheConfig.LOCAL_REMOTE && cb.mode == ClipboardMode.COPY
+                    if (isStillHere && job?.status == "completed") {
+                        runCatching { scheduler?.addUploadedFromStorage(item.entry.path, dstRemote, dstPath) }
                     }
                 }
+                scheduler?.finishUploads(dstRemote)
             }
             val cur = _state.value
             if (waited && cur.currentRemote == dstRemote && cur.currentPath == dstDir) {

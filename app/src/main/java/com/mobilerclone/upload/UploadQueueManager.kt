@@ -66,6 +66,18 @@ sealed interface UploadQueueEvent {
     data class BatchNotice(val message: String, val isError: Boolean = false) : UploadQueueEvent
 }
 
+/** Hears about files that have arrived on a remote. */
+interface UploadListener {
+    /**
+     * [isNew] is false when the same file was there already. A [temporary] file is deleted after this
+     * call, unless it was moved away.
+     */
+    fun onUploaded(remote: String, path: String, file: File, temporary: Boolean, isNew: Boolean)
+
+    /** Nothing more is uploaded to [remote] for now. */
+    fun onUploadsFinished(remote: String)
+}
+
 /**
  * Process-scoped persistent upload queue that:
  * 1. Discovers folders/files and stages SAF content into app-private storage upfront ("prepare first").
@@ -80,7 +92,8 @@ class UploadQueueManager(
     private val onNeedForegroundService: () -> Unit = {},
     private val dispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val minStagingHeadroomBytes: Long = 128L * 1024L * 1024L,
-    private val retryDelaysMs: List<Long> = listOf(1500L, 4000L)
+    private val retryDelaysMs: List<Long> = listOf(1500L, 4000L),
+    private val listener: UploadListener? = null
 ) {
     private val scope = CoroutineScope(SupervisorJob() + dispatcher)
     private val batchesDir = File(storageRootDir, "upload_batches").apply { mkdirs() }
@@ -965,6 +978,7 @@ class UploadQueueManager(
             transferFiles(run, batch)
         } finally {
             runs.remove(batchId)
+            if (!batch.isDownload) runCatching { listener?.onUploadsFinished(batch.dstRemote) }
         }
         val interruption = run.interruption
         if (interruption != null) {
@@ -1181,6 +1195,11 @@ class UploadQueueManager(
                 file.transferId = ""
                 result.onSuccess { (bytes, uploaded) ->
                     completed = true
+                    if (!batch.isDownload) {
+                        runCatching {
+                            listener?.onUploaded(batch.dstRemote, item.remotePath, local, temporary != null, uploaded)
+                        }
+                    }
                     return item.copy(
                         sizeBytes = if (item.sizeBytes > 0L) item.sizeBytes else bytes.coerceAtLeast(0L),
                         status = UploadItemStatus.COMPLETED,

@@ -250,7 +250,10 @@ class FakeRcloneBackend : RcloneBackend {
 
     override suspend fun copy(srcRemote: String, srcPath: String, dstRemote: String, dstPath: String, isDir: Boolean) {
         val data = files[srcRemote]?.get(srcPath.trim('/'))
-        files.getOrPut(dstRemote) { linkedMapOf() }[dstPath.trim('/')] = data?.copyOf()
+        val target = files.getOrPut(dstRemote) { linkedMapOf() }
+        target[dstPath.trim('/')] = data?.copyOf()
+        val inside = files[srcRemote].orEmpty().filterKeys { isDir && it.startsWith(srcPath.trim('/') + "/") }
+        for ((path, bytes) in inside) target[dstPath.trim('/') + path.removePrefix(srcPath.trim('/'))] = bytes?.copyOf()
     }
 
     override suspend fun move(srcRemote: String, srcPath: String, dstRemote: String, dstPath: String, isDir: Boolean) {
