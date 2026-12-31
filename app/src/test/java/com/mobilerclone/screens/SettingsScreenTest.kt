@@ -93,9 +93,11 @@ class SettingsScreenTest {
         number("Files to convert at once", "100")
         assertEquals(100, cache.parallelJobs)
         assertEquals(1, shown("slow down your phone"))
-        val copyFirst = cache.preferCachedWhenOpening
-        robot.tap("Open the small copy first")
-        assertEquals(!copyFirst, cache.preferCachedWhenOpening)
+        robot.tap("Open the small copy of pictures first")
+        assertTrue(cache.prefersCopy(video = false))
+        assertFalse(cache.prefersCopy(video = true))
+        robot.tap("Open the small copy of videos first")
+        assertTrue(cache.prefersCopy(video = true))
         robot.tap("Show .img folders")
         assertTrue(cache.showHiddenCacheFolders)
         // None of them undid another one.

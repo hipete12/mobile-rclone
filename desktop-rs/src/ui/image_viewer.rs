@@ -1,5 +1,5 @@
 use crate::helpers::{format_bytes, join_path, media_cache_dir_path};
-use crate::models::{FileEntry, ImageViewerState};
+use crate::models::{FileEntry, ImageViewerState, MediaKind};
 use crate::state::DesktopAppState;
 use crate::theme::{
     medium, regular, with_alpha, ThemePalette, FONT_ROW_TITLE, FONT_SMALL, GUTTER, RADIUS_CONTROL,
@@ -7,7 +7,7 @@ use crate::theme::{
 };
 use crate::ui::icons;
 use crate::ui::widgets::{
-    elided_galley, empty_state, icon_button, paint_icon, split_row, two_line_label,
+    copy_switch, elided_galley, empty_state, icon_button, paint_icon, split_row, two_line_label,
     use_media_style, Btn,
 };
 use egui::{
@@ -76,12 +76,10 @@ pub fn render_image_viewer(
         return;
     };
 
-    let force_orig = viewer.force_original_paths.contains(&current.path);
     let cached_path = state.viewer_cached_media_path_for(
         &viewer.folder_path,
         &current,
         viewer.prefer_cached,
-        force_orig,
     );
     let viewer_key = state.viewer_image_key(&viewer.remote, &current, cached_path.as_deref());
     let stage = match viewer_textures.get(&viewer_key) {
@@ -250,12 +248,11 @@ fn paint_loading(ui: &mut Ui, area: Rect, name: &str) {
 }
 
 fn open_externally(state: &mut DesktopAppState, viewer: &ImageViewerState, current: &FileEntry) {
-    let force_orig = viewer.force_original_paths.contains(&current.path);
     state.open_file(
         current.clone(),
         Some(crate::models::OpenStrategy::DownloadCache),
         false,
-        force_orig || !viewer.prefer_cached,
+        !viewer.prefer_cached,
     );
 }
 
@@ -280,18 +277,16 @@ fn render_top_bar(
     current: &FileEntry,
     is_showing_cached: bool,
 ) {
-    let force_orig = viewer.force_original_paths.contains(&current.path);
-    let has_cached = state
+    // Shown for every picture of a folder that has copies, so it stays in its place.
+    let has_copies = state
         .current_folder_cache_manifest
         .entries
-        .get(&current.name)
-        .is_some_and(|m| !m.cached_file_name.is_empty());
-    let quality = if is_showing_cached {
-        "showing the cached preview"
-    } else if viewer.prefer_cached && !has_cached {
-        "original, no cached preview yet"
-    } else {
-        "original"
+        .values()
+        .any(|m| m.media_kind == MediaKind::Image && !m.cached_file_name.is_empty());
+    let quality = match (is_showing_cached, has_copies && viewer.prefer_cached) {
+        (true, _) => "small copy",
+        (false, true) => "original, no small copy",
+        (false, false) => "original",
     };
     let info = format!(
         "{} of {}, {}, {quality}",
@@ -313,34 +308,9 @@ fn render_top_bar(
         },
         |ui| {
             let mut action = None;
-            if is_showing_cached && !force_orig {
-                if Btn::ghost("Load original")
-                    .tooltip("Show this one picture in full quality")
-                    .show(ui)
-                    .clicked()
-                {
-                    action = Some(TopAction::ToggleOriginal);
-                }
-            } else if force_orig
-                && viewer.prefer_cached
-                && has_cached
-                && Btn::ghost("Back to preview").show(ui).clicked()
-            {
-                action = Some(TopAction::ToggleOriginal);
-            }
-            let tip = if viewer.prefer_cached {
-                "Cached previews are used where they exist. Click to always show originals."
-            } else {
-                "Originals are shown. Click to use the small cached previews from .img."
-            };
-            if Btn::tonal("Previews")
-                .icon(icons::CACHE)
-                .active(viewer.prefer_cached)
-                .tooltip(tip)
-                .show(ui)
-                .clicked()
-            {
-                action = Some(TopAction::TogglePreviews);
+            let mut small = viewer.prefer_cached;
+            if has_copies && copy_switch(ui, &mut small) {
+                action = Some(TopAction::ShowCopies(small));
             }
             if Btn::tonal("Open externally").icon(icons::OPEN).show(ui).clicked() {
                 action = Some(TopAction::OpenExternally);
@@ -353,8 +323,7 @@ fn render_top_bar(
         return;
     }
     match action {
-        Some(TopAction::ToggleOriginal) => state.toggle_image_viewer_original(&current.path),
-        Some(TopAction::TogglePreviews) => state.toggle_image_viewer_prefer_cached(),
+        Some(TopAction::ShowCopies(small)) => state.switch_viewer_copies(small),
         Some(TopAction::OpenExternally) => open_externally(state, viewer, current),
         None => {}
     }
@@ -362,8 +331,7 @@ fn render_top_bar(
 
 #[derive(Clone, Copy)]
 enum TopAction {
-    ToggleOriginal,
-    TogglePreviews,
+    ShowCopies(bool),
     OpenExternally,
 }
 

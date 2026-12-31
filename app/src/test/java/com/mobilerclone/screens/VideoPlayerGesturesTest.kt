@@ -123,10 +123,23 @@ class VideoPlayerGesturesTest {
     fun `the original goes on where the small copy was`() {
         val copy = player
         val at = copy.positionMs
-        robot.tap("More options")
         robot.tap("Original")
         assertTrue(copy.released)
         assertFalse(robot.controller.state.value.videoPlayer!!.showCopy)
         assertEquals(at, robot.controller.state.value.videoPlayer!!.startMs)
+        robot.tap("Small copy")
+        assertTrue(robot.controller.state.value.videoPlayer!!.showCopy)
+    }
+
+    @Test
+    fun `there is no switch without a small copy`() {
+        robot.tap("Original")
+        robot.controller.closeVideoPlayer()
+        robot.settle()
+        // The listed folder has no copy of it.
+        val state = robot.controller.state.value
+        robot.controller.openVideoPlayer(state.entries.first(com.mobilerclone.rclone.RcloneConfigHelper::isVideoEntry))
+        robot.settle()
+        assertEquals(0, rule.onAllNodes(androidx.compose.ui.test.hasText("Small copy")).fetchSemanticsNodes().size)
     }
 }

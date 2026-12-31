@@ -840,6 +840,7 @@ impl DesktopAppState {
                         self.shown_folder = (remote.clone(), path.clone());
                         self.set_entries(entries.clone());
                         self.current_folder_cache_manifest = fast_manifest;
+                        self.update_video_copy();
                         self.active_grid_thumb_keys.clear();
                         self.is_loading_files = false;
                         self.trigger_folder_cache_sync(&remote, &path, &entries, false);
@@ -1012,6 +1013,7 @@ impl DesktopAppState {
                 } => {
                     if remote == self.current_remote && path == self.current_path {
                         self.current_folder_cache_manifest = manifest;
+                        self.update_video_copy();
                     }
                 }
                 AppMessage::FolderCacheStatusUpdated {
@@ -2907,9 +2909,7 @@ impl DesktopAppState {
     pub fn open_video_player(&mut self, entry: FileEntry, force_original: bool) {
         self.stop_active_stream_silent();
         let copy = self.cached_copy(&entry).filter(is_video_entry);
-        let prefer = self.media_cache_config.enabled
-            && self.media_cache_config.prefer_cached_when_opening
-            && !force_original;
+        let prefer = self.media_cache_config.prefers_copy(true) && !force_original;
         self.video = Some(OpenVideo {
             remote: self.current_remote.clone(),
             show_copy: prefer && copy.is_some(),
@@ -2925,6 +2925,31 @@ impl DesktopAppState {
             request: 0,
         });
         self.load_video();
+    }
+
+    /// Goes on with the small copy or the original, and opens the next videos in the same way.
+    pub fn switch_video_copy(&mut self, small: bool) {
+        let Some(video) = self.video.as_mut().filter(|v| v.show_copy != small) else { return };
+        if small && video.copy.is_none() {
+            return;
+        }
+        video.show_copy = small;
+        self.load_video();
+        self.media_cache_config.prefer_cached_videos = Some(small);
+        self.persist_settings();
+    }
+
+    /// A copy can be found or finished while its video is already open.
+    fn update_video_copy(&mut self) {
+        let Some(video) = self.video.as_ref().filter(|v| !v.show_copy) else { return };
+        if video.remote == self.current_remote
+            && video.entry.path == join_path(&self.current_path, &video.entry.name)
+        {
+            let copy = self.cached_copy(&video.entry).filter(is_video_entry);
+            if let Some(video) = &mut self.video {
+                video.copy = copy;
+            }
+        }
     }
 
     /// Starts streaming the original or the small copy, at the position of the player before.
@@ -3038,9 +3063,8 @@ impl DesktopAppState {
         folder_path: &str,
         entry: &FileEntry,
         prefer_cached: bool,
-        force_original: bool,
     ) -> Option<String> {
-        if force_original || !prefer_cached {
+        if !prefer_cached {
             return None;
         }
         let rec = self.current_folder_cache_manifest.entries.get(&entry.name)?;
@@ -3065,11 +3089,7 @@ impl DesktopAppState {
             .iter()
             .position(|e| e.path == entry.path)
             .unwrap_or(0);
-        let mut forced = HashSet::new();
-        if force_original {
-            forced.insert(entry.path.clone());
-        }
-        let prefer_cached = !force_original && self.media_cache_config.prefer_cached_when_opening;
+        let prefer_cached = !force_original && self.media_cache_config.prefers_copy(false);
         self.viewer_focus_index.store(start_idx, Ordering::Relaxed);
         self.image_viewer = Some(ImageViewerState {
             remote: self.current_remote.clone(),
@@ -3077,7 +3097,6 @@ impl DesktopAppState {
             entries: Arc::new(images),
             current_index: start_idx,
             prefer_cached,
-            force_original_paths: forced,
             zoom: 1.0,
             pan: [0.0, 0.0],
             show_chrome: true,
@@ -3111,31 +3130,18 @@ impl DesktopAppState {
         self.viewer_focus_index.store(focus_idx, Ordering::Relaxed);
     }
 
-    pub fn toggle_image_viewer_prefer_cached(&mut self) {
-        if let Some(viewer) = &mut self.image_viewer {
-            viewer.prefer_cached = !viewer.prefer_cached;
-            if viewer.prefer_cached {
-                if let Some(cur) = viewer.entries.get(viewer.current_index) {
-                    viewer.force_original_paths.remove(&cur.path);
-                }
-            }
-            viewer.zoom = 1.0;
-            viewer.pan = [0.0, 0.0];
-        }
+    /// Shows the small copies or the originals, of this picture and the next ones, also the next
+    /// time.
+    pub fn switch_viewer_copies(&mut self, small: bool) {
+        let Some(viewer) = self.image_viewer.as_mut().filter(|v| v.prefer_cached != small) else {
+            return;
+        };
+        viewer.prefer_cached = small;
+        viewer.zoom = 1.0;
+        viewer.pan = [0.0, 0.0];
         self.request_viewer_images_around();
-    }
-
-    pub fn toggle_image_viewer_original(&mut self, entry_path: &str) {
-        if let Some(viewer) = &mut self.image_viewer {
-            if viewer.force_original_paths.contains(entry_path) {
-                viewer.force_original_paths.remove(entry_path);
-            } else {
-                viewer.force_original_paths.insert(entry_path.to_string());
-            }
-            viewer.zoom = 1.0;
-            viewer.pan = [0.0, 0.0];
-        }
-        self.request_viewer_images_around();
+        self.media_cache_config.prefer_cached_when_opening = small;
+        self.persist_settings();
     }
 
     pub fn close_image_viewer(&mut self) {
@@ -3160,12 +3166,10 @@ impl DesktopAppState {
         let mut keep_keys = HashSet::new();
         for idx in keep_start..=keep_end {
             let entry = &viewer.entries[idx];
-            let force_orig = viewer.force_original_paths.contains(&entry.path);
             let cached_path = self.viewer_cached_media_path_for(
                 &viewer.folder_path,
                 entry,
                 viewer.prefer_cached,
-                force_orig,
             );
             keep_keys.insert(self.viewer_image_key(&viewer.remote, entry, cached_path.as_deref()));
         }
@@ -3183,12 +3187,10 @@ impl DesktopAppState {
 
         for idx in indices {
             let entry = viewer.entries[idx].clone();
-            let force_orig = viewer.force_original_paths.contains(&entry.path);
             let cached_path = self.viewer_cached_media_path_for(
                 &viewer.folder_path,
                 &entry,
                 viewer.prefer_cached,
-                force_orig,
             );
             let key = self.viewer_image_key(&viewer.remote, &entry, cached_path.as_deref());
             if self.viewer_images.contains_key(&key) || !self.in_flight_viewer_images.insert(key.clone()) {
@@ -3429,7 +3431,7 @@ impl DesktopAppState {
         }
         let prefer_copy = !force_original
             && self.media_cache_config.enabled
-            && self.media_cache_config.prefer_cached_when_opening;
+            && self.media_cache_config.prefers_copy(is_video_entry(&entry));
         let copy = if prefer_copy { self.cached_copy(&entry) } else { None };
         let target_entry = copy.unwrap_or(entry);
 

@@ -35,11 +35,8 @@ import androidx.compose.material.icons.filled.Replay
 import androidx.compose.material.icons.filled.Replay10
 import androidx.compose.material.icons.outlined.Fullscreen
 import androidx.compose.material.icons.outlined.FullscreenExit
-import androidx.compose.material.icons.outlined.HighQuality
-import androidx.compose.material.icons.outlined.PhotoLibrary
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -84,9 +81,10 @@ import com.mobilerclone.rclone.RcloneConfigHelper
 import com.mobilerclone.ui.MainController
 import com.mobilerclone.ui.VideoPlayerState
 import com.mobilerclone.ui.components.AppIcons
-import com.mobilerclone.ui.components.AppMenuItem
 import com.mobilerclone.ui.components.AppTopBar
 import com.mobilerclone.ui.components.BackButton
+import com.mobilerclone.ui.components.BarAction
+import com.mobilerclone.ui.components.CopySwitch
 import com.mobilerclone.ui.components.EmptyState
 import com.mobilerclone.ui.theme.Dimens
 import com.mobilerclone.ui.theme.MobileRcloneTheme
@@ -241,7 +239,8 @@ private fun PlayerContent(video: VideoPlayerState, playback: VideoPlayback?, con
         }
 
         AnimatedVisibility(controlsVisible, Modifier.align(Alignment.TopCenter), enter = fadeIn(), exit = fadeOut()) {
-            PlayerBar(video, onSwitchCopy = { controller.switchVideoCopy(position()) }, onOpenWith = {
+            val prefersCopy = controller.state.value.mediaCacheConfig.prefersCopy(video = true)
+            PlayerBar(video, prefersCopy, onSwitchCopy = { small -> controller.switchVideoCopy(small, position()) }, onOpenWith = {
                 controller.closeVideoPlayer()
                 controller.openFile(
                     video.entry,
@@ -287,39 +286,28 @@ private fun PlayerError(message: String, onRetry: () -> Unit) = EmptyState(
 )
 
 @Composable
-private fun PlayerBar(video: VideoPlayerState, onSwitchCopy: () -> Unit, onOpenWith: () -> Unit, onClose: () -> Unit) {
+private fun PlayerBar(
+    video: VideoPlayerState,
+    /** The user wants small copies, where there are some. */
+    prefersCopy: Boolean,
+    onSwitchCopy: (Boolean) -> Unit,
+    onOpenWith: () -> Unit,
+    onClose: () -> Unit
+) {
     val scrim = MaterialTheme.colorScheme.scrim
     val shade = Brush.verticalGradient(0f to scrim.copy(alpha = 0.8f), 0.75f to scrim.copy(alpha = 0.7f), 1f to Color.Transparent)
-    Box(Modifier.background(shade).padding(bottom = 24.dp)) {
+    Column(Modifier.background(shade).padding(bottom = 24.dp)) {
         AppTopBar(
             title = video.entry.name,
             subtitle = listOfNotNull(
-                if (video.showCopy) "Small copy" else "Original",
+                if (video.showCopy) "Small copy" else if (video.copy == null && prefersCopy) "No small copy" else "Original",
                 video.source.size.takeIf { it > 0 }?.let(RcloneConfigHelper::formatBytes)
             ).joinToString(", "),
             containerColor = Color.Transparent,
             navigationIcon = { BackButton(onClose, contentDescription = "Close player") },
-            menuContent = { close ->
-                if (video.copy != null) {
-                    AppMenuItem(
-                        "Small copy",
-                        { close(); if (!video.showCopy) onSwitchCopy() },
-                        icon = Icons.Outlined.PhotoLibrary,
-                        supporting = "Cached, loads less data",
-                        selected = video.showCopy
-                    )
-                    AppMenuItem(
-                        "Original",
-                        { close(); if (video.showCopy) onSwitchCopy() },
-                        icon = Icons.Outlined.HighQuality,
-                        supporting = "Full quality",
-                        selected = !video.showCopy
-                    )
-                    HorizontalDivider(Modifier.padding(vertical = 4.dp))
-                }
-                AppMenuItem("Open with…", { close(); onOpenWith() }, icon = Icons.AutoMirrored.Outlined.OpenInNew)
-            }
+            actions = listOf(BarAction(Icons.AutoMirrored.Outlined.OpenInNew, "Open with…", onOpenWith))
         )
+        if (video.copy != null) CopySwitch(video.showCopy, onSwitchCopy)
     }
 }
 

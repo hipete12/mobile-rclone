@@ -955,6 +955,12 @@ pub fn segmented_fill<T: PartialEq + Clone, S: AsRef<str>>(
     segmented_impl(ui, value, options, true)
 }
 
+/// The switch of the picture viewer and the video player between the small copy in the media cache
+/// (`true`) and the original.
+pub fn copy_switch(ui: &mut Ui, small: &mut bool) -> bool {
+    segmented(ui, small, &[(true, "Small copy"), (false, "Original")])
+}
+
 fn segmented_impl<T: PartialEq + Clone, S: AsRef<str>>(
     ui: &mut Ui,
     value: &mut T,

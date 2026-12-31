@@ -109,8 +109,8 @@ data class ImageViewerState(
     val folderPath: String,
     val entries: List<FileEntry>,
     val currentIndex: Int,
-    val preferCached: Boolean = true,
-    val forceOriginalPaths: Set<String> = emptySet()
+    /** Shows the small copies, where there are some. */
+    val preferCached: Boolean = true
 ) {
     val currentEntry: FileEntry? get() = entries.getOrNull(currentIndex)
 }
@@ -201,6 +201,19 @@ data class MainUiState(
             modTimeMillis = if (record.updatedAtMillis > 0) record.updatedAtMillis else entry.modTimeMillis
         )
     }
+
+    /** With what is known of the media cache in the open folder. A copy can be found or finished while its video plays. */
+    fun withManifest(manifest: MediaCacheManifest): MainUiState {
+        val next = copy(currentFolderCacheManifest = manifest)
+        val video = videoPlayer?.takeIf {
+            !it.showCopy && it.remote == currentRemote &&
+                it.entry.path.trim('/') == RcloneConfigHelper.joinPath(currentPath, it.entry.name).trim('/')
+        } ?: return next
+        return next.copy(videoPlayer = video.copy(copy = next.playableCopy(video.entry)))
+    }
+
+    /** The small copy of a video, if there is one that can be played. */
+    fun playableCopy(video: FileEntry): FileEntry? = cachedCopy(video)?.takeIf(RcloneConfigHelper::isVideoEntry)
 
     /** The remotes whose previews can be cached. */
     val onlineRemotes: List<String>
@@ -310,7 +323,7 @@ class MainController(
                 scheduler.manifestUpdates.collect { (remote, path, manifest) ->
                     _state.update { cur ->
                         if (cur.currentRemote == remote && cur.currentPath == path) {
-                            cur.copy(currentFolderCacheManifest = manifest)
+                            cur.withManifest(manifest)
                         } else {
                             cur
                         }
@@ -698,9 +711,8 @@ class MainController(
                     _state.update {
                         it.copy(
                             entries = items,
-                            currentFolderCacheManifest = fastManifest,
                             isLoadingFiles = false
-                        )
+                        ).withManifest(fastManifest)
                     }
                     if (!skipAutoCacheSync) {
                         triggerFolderCacheSync(remote, path, items)
@@ -1158,15 +1170,23 @@ class MainController(
     /** Plays a video in the app. The small copy is used where the settings prefer it. */
     fun openVideoPlayer(entry: FileEntry, forceOriginal: Boolean = false) {
         val snap = _state.value
-        val copy = snap.cachedCopy(entry)?.takeIf(RcloneConfigHelper::isVideoEntry)
-        val preferCopy = !forceOriginal && snap.mediaCacheConfig.enabled && snap.mediaCacheConfig.preferCachedWhenOpening
+        val copy = snap.playableCopy(entry)
+        val preferCopy = !forceOriginal && snap.mediaCacheConfig.prefersCopy(video = true)
         loadVideo(VideoPlayerState(snap.currentRemote, entry, copy, showCopy = preferCopy && copy != null))
     }
 
-    /** Goes on with the original instead of the small copy, or the other way round. */
-    fun switchVideoCopy(positionMs: Long) {
+    /** Goes on with the [small] copy or the original, and opens the next videos in the same way. */
+    fun switchVideoCopy(small: Boolean, positionMs: Long) {
         val video = _state.value.videoPlayer ?: return
-        loadVideo(video.copy(showCopy = !video.showCopy, startMs = positionMs))
+        if (video.showCopy == small || small && video.copy == null) return
+        loadVideo(video.copy(showCopy = small, startMs = positionMs))
+        remember { it.copy(preferCachedVideos = small) }
+    }
+
+    /** Keeps what was chosen in the viewer or the player. The media cache itself works on as before. */
+    private fun remember(choice: (MediaCacheConfig) -> MediaCacheConfig) {
+        _state.update { it.copy(mediaCacheConfig = choice(it.mediaCacheConfig).normalized()) }
+        onMediaCacheConfigChanged(_state.value.mediaCacheConfig)
     }
 
     /** Where to go on should Android build the screen anew. */
@@ -1224,7 +1244,6 @@ class MainController(
         val images = snap.visibleEntries.filter { !it.isDir && RcloneConfigHelper.isImageEntry(it) }
             .ifEmpty { listOf(entry) }
         val idx = images.indexOfFirst { it.path == entry.path }.let { if (it >= 0) it else 0 }
-        val forced = if (forceOriginal) setOf(entry.path) else emptySet()
         _state.update {
             it.copy(
                 imageViewer = ImageViewerState(
@@ -1232,8 +1251,7 @@ class MainController(
                     folderPath = snap.currentPath,
                     entries = images,
                     currentIndex = idx,
-                    preferCached = !forceOriginal && snap.mediaCacheConfig.preferCachedWhenOpening,
-                    forceOriginalPaths = forced
+                    preferCached = !forceOriginal && snap.mediaCacheConfig.prefersCopy(video = false)
                 )
             )
         }
@@ -1247,37 +1265,12 @@ class MainController(
         }
     }
 
-    fun toggleImageViewerPreferCached() {
-        _state.update { s ->
-            val v = s.imageViewer ?: return@update s
-            val next = !v.preferCached
-            val entryPath = v.currentEntry?.path
-            val nextForced = if (entryPath == null) {
-                emptySet()
-            } else if (next) {
-                v.forceOriginalPaths - entryPath
-            } else {
-                v.forceOriginalPaths
-            }
-            s.copy(
-                imageViewer = v.copy(
-                    preferCached = next,
-                    forceOriginalPaths = nextForced
-                )
-            )
-        }
-    }
-
-    fun toggleImageViewerOriginal(entryPath: String) {
-        _state.update { s ->
-            val v = s.imageViewer ?: return@update s
-            val next = if (entryPath in v.forceOriginalPaths) {
-                v.forceOriginalPaths - entryPath
-            } else {
-                v.forceOriginalPaths + entryPath
-            }
-            s.copy(imageViewer = v.copy(forceOriginalPaths = next))
-        }
+    /** Shows the [small] copies or the originals, of this picture and the next ones, also the next time. */
+    fun switchViewerCopies(small: Boolean) {
+        val viewer = _state.value.imageViewer ?: return
+        if (viewer.preferCached == small) return
+        _state.update { s -> s.copy(imageViewer = s.imageViewer?.copy(preferCached = small)) }
+        remember { it.copy(preferCachedWhenOpening = small) }
     }
 
     fun closeImageViewer() {
@@ -1302,7 +1295,7 @@ class MainController(
         ) { updatedManifest ->
             _state.update { cur ->
                 if (cur.currentRemote == remote && cur.currentPath == folderPath) {
-                    cur.copy(currentFolderCacheManifest = updatedManifest)
+                    cur.withManifest(updatedManifest)
                 } else {
                     cur
                 }
@@ -1342,7 +1335,7 @@ class MainController(
 
         val remote = stateSnap.currentRemote
         val preferCopy = !forceOriginal && stateSnap.mediaCacheConfig.enabled &&
-            stateSnap.mediaCacheConfig.preferCachedWhenOpening
+            stateSnap.mediaCacheConfig.prefersCopy(RcloneConfigHelper.isVideoEntry(entry))
         val targetEntry = (if (preferCopy) stateSnap.cachedCopy(entry) else null) ?: entry
 
         val strategy = forcedStrategy ?: RcloneConfigHelper.chooseOpenStrategy(targetEntry)

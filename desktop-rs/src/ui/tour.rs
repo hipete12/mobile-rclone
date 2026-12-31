@@ -318,6 +318,7 @@ const STATE_STEPS: &[Step] = &[
         app.state.video.as_mut().is_some_and(|video| {
             // Never becomes ready, and there is a small copy to switch to.
             video.copy = Some(video.entry.clone());
+            video.show_copy = true;
             opened
         })
     })
@@ -603,6 +604,12 @@ const STATE_STEPS: &[Step] = &[
         }
         app.state.set_image_viewer_index(20);
         true
+    })
+    .frames(30)
+    .ready(viewer_ready),
+    Step::new("76b_viewer_copies.png", |app| {
+        inject_cached_folder(app);
+        open_viewer(app, "dunes")
     })
     .frames(30)
     .ready(viewer_ready),

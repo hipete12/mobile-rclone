@@ -149,10 +149,15 @@ private fun MediaCache(state: MainUiState, controller: MainController, onOpenFor
     TonalButton("Formats and quality…", onOpenFormats, Modifier.fillMaxWidth(), icon = Icons.Outlined.Tune)
     Column {
         SwitchRow(
-            "Open the small copy first",
-            config.preferCachedWhenOpening,
-            { on -> change { it.copy(preferCachedWhenOpening = on) } },
-            supporting = "The original stays available in the menu of each file."
+            "Open the small copy of pictures first",
+            config.prefersCopy(video = false),
+            { on -> change { it.copy(preferCachedWhenOpening = on) } }
+        )
+        SwitchRow(
+            "Open the small copy of videos first",
+            config.prefersCopy(video = true),
+            { on -> change { it.copy(preferCachedVideos = on) } },
+            supporting = COPIES_FIRST_HELP
         )
         SwitchRow(
             "Show .img folders",
@@ -255,5 +260,8 @@ private fun SavedNumberRow(
 private const val SAVE_AFTER_MS = 400L
 
 internal const val MANY_CONVERSIONS = "This many need a lot of free space and can slow down your phone."
+internal const val COPIES_FIRST_HELP = "Where there is no copy, the original opens. The picture viewer and the video player " +
+    "have a switch for this too, and remember what you chose last."
+
 internal const val CONVERSIONS_HELP = "More is faster, but uses more battery and data. The phone works on at most " +
     "${AndroidMediaCompressor.MAX_CONVERTERS} at the same moment; the others load or save meanwhile."
