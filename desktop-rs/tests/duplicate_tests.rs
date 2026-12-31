@@ -4,7 +4,7 @@ mod common;
 
 use common::{encoded, FakeBackend};
 use mobile_rclone_desktop::backend::RcloneBackend;
-use mobile_rclone_desktop::duplicates::{CompareError, DuplicateFinder, DuplicateView, Which};
+use mobile_rclone_desktop::duplicates::{CheckStep, CompareError, DuplicateFinder, DuplicateView, Which};
 use mobile_rclone_desktop::fingerprint::PrintFile;
 use mobile_rclone_desktop::media_cache::{
     FolderMediaCacheManager, PriorityMediaCacheScheduler, RustMediaCompressor,
@@ -423,6 +423,16 @@ async fn waits_and_stops_when_told_to() {
     assert!(view.last_checked.is_none());
     finder.set_waiting(false, false);
     assert_eq!(check(&finder).await.groups.len(), 1);
+    // A lower limit while a check is running is not forgotten.
+    finder.set_waiting(true, false);
+    finder.check_now();
+    while finder.view().running != Some(CheckStep::Waiting) {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    finder.set_config(DuplicateConfig { min_percent: 50, ..config() });
+    finder.set_waiting(false, false);
+    assert!(done(&finder).await.outdated);
+    assert!(!check(&finder).await.outdated);
     // Files on this device never take part.
     finder.set_cache_config(MediaCacheConfig { enabled: false, ..cache_config() });
 }

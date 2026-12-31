@@ -871,6 +871,12 @@ impl Shared {
             for remote in places.keys() {
                 pairs.extend(self.find(remote, None, &stop).await);
             }
+            // The settings can change in the meantime.
+            let is_outdated = |st: &State| {
+                st.config.min_images < config.min_images
+                    || st.config.min_percent < config.min_percent
+                    || config.excluded.iter().any(|l| !st.config.excludes(&l.remote, &l.path))
+            };
             self.update(|st| {
                 let changed = std::mem::take(&mut st.touched);
                 let gone = std::mem::take(&mut st.gone);
@@ -881,13 +887,16 @@ impl Shared {
                 pairs.extend(st.found.pairs.iter().filter(|p| again(p)).cloned());
                 st.found.pairs = pairs;
                 st.found.last_checked = Some(now_millis());
-                st.found.outdated = st.config.min_images < config.min_images
-                    || config.excluded.iter().any(|l| !st.config.excludes(&l.remote, &l.path));
+                st.found.outdated = is_outdated(st);
                 st.found.not_cached = not_cached;
                 st.found.checked = st.index.values().map(BTreeMap::len).sum();
+            });
+            // Done means that it is there after a restart too.
+            self.save_found().await;
+            self.update(|st| {
+                st.found.outdated |= is_outdated(st);
                 st.running = None;
             });
-            self.save_found().await;
         } else {
             self.update(|st| {
                 st.running = None;
