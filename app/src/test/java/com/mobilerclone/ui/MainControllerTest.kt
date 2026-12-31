@@ -1,6 +1,9 @@
 package com.mobilerclone.ui
 
+import com.mobilerclone.cache.CachedMediaEntry
 import com.mobilerclone.cache.MediaCacheConfig
+import com.mobilerclone.cache.MediaCacheManifest
+import com.mobilerclone.cache.MediaKind
 import com.mobilerclone.rclone.BackendTemplate
 import com.mobilerclone.rclone.ClipboardMode
 import com.mobilerclone.rclone.CryptSetupRequest
@@ -23,6 +26,8 @@ import com.mobilerclone.rclone.TransferJob
 import com.mobilerclone.rclone.TransferLimits
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.test.StandardTestDispatcher
@@ -889,7 +894,7 @@ class MainControllerTest {
         var saved: Boolean? = null
         val controller = MainController(
             fake, dispatcher = dispatcher, onUseBuiltinVideoPlayerChanged = { saved = it },
-            initialMediaCacheConfig = MediaCacheConfig(enabled = true, preferCachedWhenOpening = true)
+            initialMediaCacheConfig = MediaCacheConfig(enabled = true, preferCachedVideos = true)
         )
         controller.start()
         advanceUntilIdle()
@@ -913,13 +918,11 @@ class MainControllerTest {
         advanceTimeBy(1_100)
         assertEquals(listOf(0f..0.5f), controller.state.value.videoPlayer!!.loaded)
 
-        // There is no copy yet, so this only starts over at the same place.
-        controller.switchVideoCopy(positionMs = 42_000)
+        // There is no copy yet, so there is nothing to switch to.
+        controller.switchVideoCopy(small = true, positionMs = 42_000)
         runCurrent()
-        val next = controller.state.value.videoPlayer!!
-        assertEquals(42_000, next.startMs)
-        assertEquals(video, next.source)
-        assertEquals(listOf(next.stream!!.token), fake.activeStreams.toList())
+        assertEquals(stream, controller.state.value.videoPlayer!!.stream)
+        assertEquals(video, controller.state.value.videoPlayer!!.source)
 
         controller.closeVideoPlayer()
         advanceUntilIdle()
@@ -1054,9 +1057,6 @@ class MainControllerTest {
         controller.setImageViewerIndex(0)
         assertEquals("a_first.jpg", controller.state.value.imageViewer?.currentEntry?.name)
 
-        controller.toggleImageViewerOriginal(first.path)
-        assertTrue(first.path in controller.state.value.imageViewer!!.forceOriginalPaths)
-
         controller.closeImageViewer()
         assertEquals(null, controller.state.value.imageViewer)
 
@@ -1101,30 +1101,104 @@ class MainControllerTest {
     }
 
     @Test
-    fun `imageViewer preferCached toggle flips session preference`() = runTest {
+    fun `the choice in the picture viewer counts for the next pictures`() = runTest {
         val backend = FakeRcloneBackend()
         backend.files["local"]!!["img1.jpg"] = ByteArray(100)
-        backend.files["local"]!!["img2.jpg"] = ByteArray(100)
-
+        val saved = mutableListOf<MediaCacheConfig>()
         val controller = MainController(
-            backend = backend,
-            dispatcher = StandardTestDispatcher(testScheduler)
+            backend, dispatcher = StandardTestDispatcher(testScheduler), onMediaCacheConfigChanged = { saved += it }
         )
         controller.start()
         advanceUntilIdle()
+        val picture = controller.state.value.visibleEntries.first { it.name == "img1.jpg" }
+        fun small() = controller.state.value.imageViewer!!.preferCached
 
-        val img1 = controller.state.value.visibleEntries.first { it.name == "img1.jpg" }
-        controller.openFile(img1)
-        advanceUntilIdle()
+        controller.openFile(picture)
+        assertFalse(small())
+        controller.switchViewerCopies(small = true)
+        assertTrue(small())
+        controller.closeImageViewer()
+        controller.openFile(picture)
+        assertTrue(small())
+        assertTrue(saved.single().prefersCopy(video = false))
+        assertFalse(saved.single().prefersCopy(video = true))
 
-        val viewer = controller.state.value.imageViewer!!
-        val initialPreferCached = viewer.preferCached
-        controller.toggleImageViewerPreferCached()
-        assertEquals(!initialPreferCached, controller.state.value.imageViewer?.preferCached)
-        controller.toggleImageViewerPreferCached()
-        assertEquals(initialPreferCached, controller.state.value.imageViewer?.preferCached)
-
+        // One original from the menu leaves the choice alone.
+        controller.openImageViewer(picture, forceOriginal = true)
+        assertFalse(small())
+        controller.openImageViewer(picture)
+        assertTrue(small())
+        controller.switchViewerCopies(small = false)
+        assertFalse(saved.last().prefersCopy(video = false))
+        assertEquals(2, saved.size)
         controller.dispose()
+    }
+
+    @Test
+    fun `the choice in the video player counts for the next videos`() = runTest {
+        val fake = FakeRcloneBackend()
+        fake.files["local"]!!["Movies/.img/demo.mp4.mp4"] = ByteArray(7)
+        val saved = mutableListOf<MediaCacheConfig>()
+        val controller = MainController(
+            fake, dispatcher = StandardTestDispatcher(testScheduler), onMediaCacheConfigChanged = { saved += it }
+        )
+        controller.start()
+        advanceUntilIdle()
+        controller.navigateToPath("Movies")
+        advanceUntilIdle()
+        val video = controller.state.value.entries.first { it.name == "demo.mp4" }
+        @Suppress("UNCHECKED_CAST")
+        val state = MainController::class.java.getDeclaredField("_state").apply { isAccessible = true }
+            .get(controller) as MutableStateFlow<MainUiState>
+        fun player() = controller.state.value.videoPlayer!!
+        val copies = MediaCacheManifest(
+            entries = mapOf(
+                video.name to CachedMediaEntry(
+                    video.name, video.size, 0, MediaKind.VIDEO,
+                    cachedFileName = "demo.mp4.mp4", cachedMimeType = "video/mp4", cachedSize = 7
+                )
+            )
+        )
+
+        // The copy is finished while the original already plays.
+        controller.openFile(video)
+        runCurrent()
+        val stream = player().stream
+        assertNull(player().copy)
+        state.update { it.withManifest(copies) }
+        assertEquals("Movies/.img/demo.mp4.mp4", player().copy!!.path)
+        assertFalse(player().showCopy)
+        assertEquals("it plays on", stream, player().stream)
+
+        controller.switchVideoCopy(small = true, positionMs = 42_000)
+        runCurrent()
+        assertEquals(42_000, player().startMs)
+        assertEquals("Movies/.img/demo.mp4.mp4", player().source.path)
+        assertEquals(listOf(player().stream!!.token), fake.activeStreams.toList())
+        controller.closeVideoPlayer()
+        controller.openFile(video)
+        assertTrue(player().showCopy)
+        assertTrue(saved.single().prefersCopy(video = true))
+        assertFalse(saved.single().prefersCopy(video = false))
+
+        controller.switchVideoCopy(small = false, positionMs = 0)
+        controller.closeVideoPlayer()
+        controller.openFile(video)
+        assertEquals(video, player().source)
+        assertFalse(saved.last().prefersCopy(video = true))
+        controller.closeVideoPlayer()
+        advanceUntilIdle()
+        controller.dispose()
+    }
+
+    @Test
+    fun `settings of older versions open videos like pictures`() {
+        val json = kotlinx.serialization.json.Json { ignoreUnknownKeys = true; encodeDefaults = true }
+        val old = json.decodeFromString<MediaCacheConfig>("""{"enabled":true,"preferCachedWhenOpening":true}""").normalized()
+        assertTrue(old.prefersCopy(video = true))
+        val next = json.decodeFromString<MediaCacheConfig>(json.encodeToString(MediaCacheConfig.serializer(), old.copy(preferCachedWhenOpening = false)))
+        assertTrue(next.prefersCopy(video = true))
+        assertFalse(next.prefersCopy(video = false))
     }
 
     @Test

@@ -7,7 +7,7 @@ use crate::state::{DesktopAppState, OpenVideo};
 use crate::theme::{medium, regular, with_alpha, ThemePalette, FONT_ROW_TITLE, FONT_SMALL, GUTTER, SPACE_MD, SPACE_SM};
 use crate::ui::icons;
 use crate::ui::widgets::{
-    empty_state, icon_button, paint_icon, split_row, two_line_label, use_media_style, Btn,
+    copy_switch, empty_state, icon_button, paint_icon, split_row, two_line_label, use_media_style, Btn,
 };
 use crate::video_player::VideoPlayer;
 use egui::{
@@ -55,7 +55,7 @@ impl VideoScreen {
 enum Action {
     Close,
     OpenExternally,
-    SwitchCopy,
+    ShowCopy(bool),
     FullScreen,
     Retry,
 }
@@ -65,6 +65,7 @@ pub fn render_video_player(
     state: &mut DesktopAppState,
     screen: &mut VideoScreen,
 ) {
+    let prefers_copy = state.media_cache_config.prefers_copy(true);
     let Some(video) = &mut state.video else {
         *screen = VideoScreen::default();
         return;
@@ -86,17 +87,12 @@ pub fn render_video_player(
         .frame(egui::Frame::new().fill(ThemePalette::DARK.media_bg).inner_margin(0.0))
         .show(ctx, |ui| {
             use_media_style(ui);
-            action = render(ui, video, screen);
+            action = render(ui, video, screen, prefers_copy);
         });
 
     match action {
         Some(Action::Close) => state.close_video_player(),
-        Some(Action::SwitchCopy) => {
-            if let Some(video) = &mut state.video {
-                video.show_copy = !video.show_copy;
-            }
-            state.load_video();
-        }
+        Some(Action::ShowCopy(small)) => state.switch_video_copy(small),
         Some(Action::FullScreen) => {
             if let Some(video) = &mut state.video {
                 video.full_screen = !video.full_screen;
@@ -118,7 +114,12 @@ pub fn render_video_player(
     }
 }
 
-fn render(ui: &mut Ui, video: &mut OpenVideo, screen: &mut VideoScreen) -> Option<Action> {
+fn render(
+    ui: &mut Ui,
+    video: &mut OpenVideo,
+    screen: &mut VideoScreen,
+    prefers_copy: bool,
+) -> Option<Action> {
     let ctx = ui.ctx().clone();
     let full = ui.max_rect();
     let mut action = handle_keys(&ctx, video, screen);
@@ -220,7 +221,7 @@ fn render(ui: &mut Ui, video: &mut OpenVideo, screen: &mut VideoScreen) -> Optio
     if opacity > 0.0 {
         ui.scope(|ui| {
             ui.multiply_opacity(opacity);
-            action = top_bar(ui, top, video).or(action.take());
+            action = top_bar(ui, top, video, prefers_copy).or(action.take());
             if error.is_none() {
                 action = bottom_bar(ui, bottom, video, screen).or(action.take());
             }
@@ -345,9 +346,15 @@ fn bar(ui: &mut Ui, rect: Rect, id: &str) -> Ui {
     )
 }
 
-fn top_bar(ui: &mut Ui, rect: Rect, video: &OpenVideo) -> Option<Action> {
+fn top_bar(ui: &mut Ui, rect: Rect, video: &OpenVideo, prefers_copy: bool) -> Option<Action> {
     let source = video.source();
-    let kind = if video.show_copy { "Small copy" } else { "Original" };
+    let kind = if video.show_copy {
+        "Small copy"
+    } else if prefers_copy && video.copy.is_none() {
+        "Original, no small copy"
+    } else {
+        "Original"
+    };
     let mut info = kind.to_string();
     if source.size > 0 {
         info = format!("{info}, {}", format_bytes(source.size));
@@ -369,15 +376,9 @@ fn top_bar(ui: &mut Ui, rect: Rect, video: &OpenVideo) -> Option<Action> {
         },
         |ui| {
             let mut action = None;
-            if video.copy.is_some() {
-                let (label, tip) = if video.show_copy {
-                    ("Play original", "Full quality, loads more data")
-                } else {
-                    ("Play small copy", "The copy from the media cache, loads less data")
-                };
-                if Btn::tonal(label).icon(icons::CACHE).tooltip(tip).show(ui).clicked() {
-                    action = Some(Action::SwitchCopy);
-                }
+            let mut small = video.show_copy;
+            if video.copy.is_some() && copy_switch(ui, &mut small) {
+                action = Some(Action::ShowCopy(small));
             }
             if Btn::tonal("Open in another app").icon(icons::OPEN).show(ui).clicked() {
                 action = Some(Action::OpenExternally);

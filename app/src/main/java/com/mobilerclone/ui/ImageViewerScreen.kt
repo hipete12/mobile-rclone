@@ -16,6 +16,7 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -34,11 +35,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.OpenInNew
 import androidx.compose.material.icons.outlined.BrokenImage
-import androidx.compose.material.icons.outlined.HighQuality
-import androidx.compose.material.icons.outlined.PhotoLibrary
 import androidx.compose.material.icons.outlined.ZoomOutMap
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
@@ -66,13 +64,14 @@ import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
+import com.mobilerclone.cache.MediaKind
 import com.mobilerclone.rclone.FileEntry
 import com.mobilerclone.rclone.RcloneConfigHelper
 import com.mobilerclone.ui.components.AppIcons
-import com.mobilerclone.ui.components.AppMenuItem
 import com.mobilerclone.ui.components.AppTopBar
 import com.mobilerclone.ui.components.BackButton
 import com.mobilerclone.ui.components.BarAction
+import com.mobilerclone.ui.components.CopySwitch
 import com.mobilerclone.ui.components.EmptyState
 import com.mobilerclone.ui.theme.Dimens
 import com.mobilerclone.ui.theme.MobileRcloneTheme
@@ -209,7 +208,6 @@ private fun ViewerContent(
     // Load active full-res image (+ gentle prefetch of +/- 1 adjacent images) and evict distant pages.
     val currentCachedRec = state.currentFolderCacheManifest.entries[currentEntry.name]
     val useCurrentCached = viewer.preferCached &&
-        currentEntry.path !in viewer.forceOriginalPaths &&
         currentCachedRec != null &&
         currentCachedRec.cachedFileName.isNotBlank()
     val currentCachedMediaPath = if (useCurrentCached) {
@@ -241,7 +239,7 @@ private fun ViewerContent(
             .distinct()
         for (idx in candidateIndices) {
             val item = entries[idx]
-            val forceOrig = !viewer.preferCached || item.path in viewer.forceOriginalPaths
+            val forceOrig = !viewer.preferCached
             val rec = controller.state.value.currentFolderCacheManifest.entries[item.name]
             val cachedPath = if (!forceOrig &&
                 rec != null &&
@@ -294,7 +292,7 @@ private fun ViewerContent(
             modifier = Modifier.fillMaxSize()
         ) { pageIdx ->
             val pageEntry = entries[pageIdx]
-            val pageForceOrig = !viewer.preferCached || pageEntry.path in viewer.forceOriginalPaths
+            val pageForceOrig = !viewer.preferCached
             val pageRec = state.currentFolderCacheManifest.entries[pageEntry.name]
             val pageCachedPath = if (!pageForceOrig &&
                 pageRec != null &&
@@ -331,20 +329,25 @@ private fun ViewerContent(
             exit = fadeOut(),
             modifier = Modifier.align(Alignment.TopCenter)
         ) {
-            val hasCachedCopy = currentCachedRec != null && currentCachedRec.cachedFileName.isNotBlank()
+            // Shown for every picture of a folder that has copies, so it stays in its place.
+            val hasCopies = remember(state.currentFolderCacheManifest) {
+                state.currentFolderCacheManifest.entries.values.any {
+                    it.mediaKind == MediaKind.IMAGE && it.cachedFileName.isNotBlank()
+                }
+            }
             ViewerBar(
                 name = currentEntry.name,
                 details = listOfNotNull(
                     "${currentIdx + 1} of ${entries.size}",
                     RcloneConfigHelper.formatBytes(currentEntry.size),
-                    if (currentCachedMediaPath != null) "small copy" else if (hasCachedCopy) "original" else null
+                    if (currentCachedMediaPath != null) "small copy" else if (!hasCopies) null else if (viewer.preferCached) "no small copy" else "original"
                 ).joinToString(", "),
                 zoomed = isCurrentZoomed,
-                preferCached = viewer.preferCached,
+                small = viewer.preferCached.takeIf { hasCopies },
                 onResetZoom = {
                     resetZoomTriggers[currentEntry.path] = (resetZoomTriggers[currentEntry.path] ?: 0) + 1
                 },
-                onTogglePreferCached = { controller.toggleImageViewerPreferCached() },
+                onSwitchCopies = controller::switchViewerCopies,
                 onOpenWith = { controller.openFile(currentEntry, alwaysChoose = true, forceOriginal = true) },
                 onClose = onClose
             )
@@ -372,40 +375,27 @@ private fun ViewerBar(
     name: String,
     details: String,
     zoomed: Boolean,
-    preferCached: Boolean,
+    /** Whether small copies are shown. Null where there are none. */
+    small: Boolean?,
     onResetZoom: () -> Unit,
-    onTogglePreferCached: () -> Unit,
+    onSwitchCopies: (Boolean) -> Unit,
     onOpenWith: () -> Unit,
     onClose: () -> Unit
 ) {
     val scrim = MaterialTheme.colorScheme.scrim
     val shade = Brush.verticalGradient(0f to scrim.copy(alpha = 0.8f), 0.75f to scrim.copy(alpha = 0.7f), 1f to Color.Transparent)
-    Box(Modifier.background(shade).padding(bottom = 24.dp)) {
+    Column(Modifier.background(shade).padding(bottom = 24.dp)) {
         AppTopBar(
             title = name,
             subtitle = details,
             containerColor = Color.Transparent,
             navigationIcon = { BackButton(onClose, contentDescription = "Close viewer") },
-            actions = if (zoomed) listOf(BarAction(Icons.Outlined.ZoomOutMap, "Reset zoom", onResetZoom)) else emptyList(),
-            menuContent = { close ->
-                AppMenuItem(
-                    "Small copy",
-                    { close(); if (!preferCached) onTogglePreferCached() },
-                    icon = Icons.Outlined.PhotoLibrary,
-                    supporting = "Cached, loads faster",
-                    selected = preferCached
-                )
-                AppMenuItem(
-                    "Original",
-                    { close(); if (preferCached) onTogglePreferCached() },
-                    icon = Icons.Outlined.HighQuality,
-                    supporting = "Full quality",
-                    selected = !preferCached
-                )
-                HorizontalDivider(Modifier.padding(vertical = 4.dp))
-                AppMenuItem("Open with…", { close(); onOpenWith() }, icon = Icons.AutoMirrored.Outlined.OpenInNew)
-            }
+            actions = listOfNotNull(
+                if (zoomed) BarAction(Icons.Outlined.ZoomOutMap, "Reset zoom", onResetZoom) else null,
+                BarAction(Icons.AutoMirrored.Outlined.OpenInNew, "Open with…", onOpenWith)
+            )
         )
+        if (small != null) CopySwitch(small, onSwitchCopies)
     }
 }
 

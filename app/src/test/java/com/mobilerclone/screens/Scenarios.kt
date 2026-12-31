@@ -4,7 +4,10 @@ import com.mobilerclone.cache.BackgroundCacheStatus
 import com.mobilerclone.cache.CachePause
 import com.mobilerclone.cache.FolderCacheStatus
 import com.mobilerclone.cache.CacheLocation
+import com.mobilerclone.cache.CachedMediaEntry
 import com.mobilerclone.cache.MediaCacheConfig
+import com.mobilerclone.cache.MediaCacheManifest
+import com.mobilerclone.cache.MediaKind
 import com.mobilerclone.rclone.ClipboardEntry
 import com.mobilerclone.rclone.ClipboardMode
 import com.mobilerclone.rclone.ClipboardState
@@ -74,6 +77,14 @@ object Scenarios {
             )
         )
     }
+
+    private fun withCopies(s: MainUiState) = s.copy(
+        currentFolderCacheManifest = MediaCacheManifest(
+            entries = images.associate {
+                it.name to CachedMediaEntry(it.name, it.size, it.modTimeMillis, MediaKind.IMAGE, cachedFileName = "${it.name}.webp")
+            }
+        )
+    )
 
     private fun editor(isNew: Boolean = false, dirty: Boolean = false, name: String = "会议记录 notes.md"): (MainUiState) -> MainUiState = {
         val text = if (isNew) "" else DemoData.editorText
@@ -288,7 +299,8 @@ object Scenarios {
         Scenario("80_viewer", state = viewer(0), act = { waitForImages() }),
         Scenario("81_viewer_portrait", state = viewer(1), act = { waitForImages() }),
         Scenario("82_viewer_error", state = viewer(images.lastIndex), act = { waitForImages() }),
-        Scenario("83_viewer_menu", state = viewer(4), act = { waitForImages(); tap("More options") }),
+        Scenario("83_viewer_copies", state = { withCopies(viewer(4)(it)) }, act = { waitForImages() }),
+        Scenario("83b_viewer_originals", state = { withCopies(viewer(4)(it)) }, act = { tap("Original"); waitForImages() }),
 
         // Video player
         Scenario("85_video", state = video()),
@@ -299,7 +311,7 @@ object Scenarios {
             playback!!.run { positionMs = durationMs; playing = false; ended = true }
             settle()
         }),
-        Scenario("87_video_menu", state = video(copy = true), act = { tap("More options") }),
+        Scenario("87_video_original", state = video(copy = true), act = { tap("Original"); playback!!.pause(); settle() }),
         Scenario("88_video_error", state = video(), act = {
             playback!!.error = "The file may be damaged, or in a format that this phone can't play."
             settle()

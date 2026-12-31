@@ -146,10 +146,15 @@ fun MediaCacheSettingsDialog(
         HorizontalDivider()
         Column {
             SwitchRow(
-                "Open the small copy first",
-                config.preferCachedWhenOpening,
-                { config = config.copy(preferCachedWhenOpening = it) },
-                supporting = "The original stays available in the menu of each file."
+                "Open the small copy of pictures first",
+                config.prefersCopy(video = false),
+                { config = config.copy(preferCachedWhenOpening = it) }
+            )
+            SwitchRow(
+                "Open the small copy of videos first",
+                config.prefersCopy(video = true),
+                { config = config.copy(preferCachedVideos = it) },
+                supporting = COPIES_FIRST_HELP
             )
             SwitchRow(
                 "Show .img folders",

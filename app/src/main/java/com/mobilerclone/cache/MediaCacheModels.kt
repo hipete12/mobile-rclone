@@ -63,7 +63,10 @@ data class MediaCacheConfig(
     val videoQualityPercent: Int = DEFAULT_VIDEO_QUALITY,
     val videoMaxWidthPx: Int = DEFAULT_VIDEO_MAX_WIDTH,
     val maxVideoSourceSizeMb: Int = DEFAULT_MAX_VIDEO_SOURCE_MB,
+    /** Pictures open as their small copy. The viewer changes this too. */
     val preferCachedWhenOpening: Boolean = false,
+    /** The same for videos and the player. Null in settings of older versions, where the one for pictures counted for both. */
+    val preferCachedVideos: Boolean? = null,
     val showHiddenCacheFolders: Boolean = false,
     val backgroundCrawlEnabled: Boolean = true,
     /** Cache on every online remote. Otherwise only in [locations]. */
@@ -78,7 +81,12 @@ data class MediaCacheConfig(
     fun covers(remote: String, path: String): Boolean =
         remote != LOCAL_REMOTE && (allRemotes || locations.any { it.contains(remote, path) })
 
+    /** Whether pictures, or videos, open as their small copy where there is one. */
+    fun prefersCopy(video: Boolean): Boolean =
+        preferCachedVideos.takeIf { video } ?: preferCachedWhenOpening
+
     fun normalized(): MediaCacheConfig = copy(
+        preferCachedVideos = prefersCopy(video = true),
         imageQualityPercent = imageQualityPercent.coerceIn(MIN_QUALITY_PERCENT, MAX_QUALITY_PERCENT),
         imageMaxDimensionPx = imageMaxDimensionPx.coerceIn(0, 4320),
         videoQualityPercent = videoQualityPercent.coerceIn(MIN_QUALITY_PERCENT, MAX_QUALITY_PERCENT),

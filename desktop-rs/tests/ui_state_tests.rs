@@ -438,9 +438,41 @@ fn theme_mode_progress_detail_prefer_cached_and_grid_auto_exit() {
         is_dir: false,
     }];
     app.open_image_viewer(app.entries[0].clone(), false);
-    let initial_pref = app.image_viewer.as_ref().unwrap().prefer_cached;
-    app.toggle_image_viewer_prefer_cached();
-    assert_eq!(app.image_viewer.as_ref().unwrap().prefer_cached, !initial_pref);
+    assert!(!app.image_viewer.as_ref().unwrap().prefer_cached);
+    app.switch_viewer_copies(true);
+    assert!(app.image_viewer.as_ref().unwrap().prefer_cached);
+
+    // Remembered for the next picture, also after a restart, and only for pictures.
+    app.close_image_viewer();
+    app.open_image_viewer(app.entries[0].clone(), false);
+    assert!(app.image_viewer.as_ref().unwrap().prefer_cached);
+    let saved = app.paths.load_settings().media_cache_config;
+    assert!(saved.prefers_copy(false) && !saved.prefers_copy(true));
+
+    // One original from the file menu leaves the choice alone.
+    app.open_image_viewer(app.entries[0].clone(), true);
+    assert!(!app.image_viewer.as_ref().unwrap().prefer_cached);
+    app.close_image_viewer();
+    app.open_image_viewer(app.entries[0].clone(), false);
+    assert!(app.image_viewer.as_ref().unwrap().prefer_cached);
+    app.switch_viewer_copies(false);
+    assert!(!app.paths.load_settings().media_cache_config.prefers_copy(false));
+}
+
+#[test]
+fn settings_of_older_versions_open_videos_like_pictures() {
+    use mobile_rclone_desktop::models::MediaCacheConfig;
+    let mut old = serde_json::to_value(MediaCacheConfig {
+        prefer_cached_when_opening: true,
+        ..Default::default()
+    })
+    .unwrap();
+    old.as_object_mut().unwrap().remove("prefer_cached_videos");
+    let config = serde_json::from_value::<MediaCacheConfig>(old).unwrap().normalized();
+    assert!(config.prefers_copy(true) && config.prefers_copy(false));
+    // From then on, the two are separate.
+    let config = MediaCacheConfig { prefer_cached_when_opening: false, ..config }.normalized();
+    assert!(config.prefers_copy(true) && !config.prefers_copy(false));
 }
 
 #[test]
@@ -763,8 +795,7 @@ fn built_in_video_player_uses_the_cached_copy_and_ends_its_stream() {
     let trip = app.entries.iter().find(|e| e.name == "trip.mp4").unwrap().clone();
 
     // Without a copy the original plays, whatever the settings prefer.
-    app.media_cache_config.enabled = true;
-    app.media_cache_config.prefer_cached_when_opening = true;
+    app.media_cache_config.prefer_cached_videos = Some(true);
     app.open_video_player(trip.clone(), false);
     let video = app.video.as_ref().unwrap();
     assert!(video.copy.is_none() && video.source().name == "trip.mp4");
@@ -794,14 +825,49 @@ fn built_in_video_player_uses_the_cached_copy_and_ends_its_stream() {
     wait(&mut app, "the copy is streamed", &|a| a.active_stream.is_some());
     let copy = app.active_stream.clone().unwrap();
     assert_eq!(copy.size, 700);
-    app.video.as_mut().unwrap().show_copy = false;
-    app.load_video();
+    app.switch_video_copy(false);
     wait(&mut app, "the original is streamed", &|a| {
         a.active_stream.as_ref().is_some_and(|s| s.size == 5000)
     });
     wait(&mut app, "the other stream has ended", &|_| {
         !rt.block_on(backend.stream_status(&copy.token)).unwrap().known
     });
+
+    // The next video opens as the last one was left, also after a restart.
+    app.close_video_player();
+    app.open_video_player(trip.clone(), false);
+    assert!(!app.video.as_ref().unwrap().show_copy);
+    assert!(!app.paths.load_settings().media_cache_config.prefers_copy(true));
+    app.switch_video_copy(true);
+    app.close_video_player();
+    app.open_video_player(trip.clone(), false);
+    assert!(app.video.as_ref().unwrap().show_copy);
+    let saved = app.paths.load_settings().media_cache_config;
+    assert!(saved.prefers_copy(true) && !saved.prefers_copy(false));
+    app.close_video_player();
+
+    // A copy that is finished while the video is open can be chosen then.
+    let manifest = std::mem::take(&mut app.current_folder_cache_manifest);
+    app.open_video_player(trip.clone(), false);
+    assert!(app.video.as_ref().unwrap().copy.is_none());
+    app.switch_video_copy(true);
+    assert!(!app.video.as_ref().unwrap().show_copy, "there is nothing to switch to");
+    let update = |path: &str| mobile_rclone_desktop::state::AppMessage::FolderCacheManifestUpdated {
+        remote: app.current_remote.clone(),
+        path: path.into(),
+        manifest: manifest.clone(),
+    };
+    let (elsewhere, here) = (update("Other"), update(""));
+    app.tx.send(elsewhere).unwrap();
+    app.poll_messages();
+    assert!(app.video.as_ref().unwrap().copy.is_none());
+    app.tx.send(here).unwrap();
+    app.poll_messages();
+    let video = app.video.as_ref().unwrap();
+    assert!(video.copy.is_some() && !video.show_copy);
+    app.switch_video_copy(true);
+    assert_eq!(app.video.as_ref().unwrap().source().name, "trip_small.mp4");
+    app.close_video_player();
 
     // Closed before the stream is ready: nothing may stay behind.
     app.open_video_player(trip.clone(), true);

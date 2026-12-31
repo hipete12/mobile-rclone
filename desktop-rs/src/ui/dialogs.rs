@@ -380,9 +380,17 @@ fn media_cache_form(
     switch_row(
         ui,
         &mut draft.prefer_cached_when_opening,
-        "Open the small copy first",
-        Some("The original in full quality stays available in the file menu."),
+        "Open the small copy of pictures first",
+        None,
     );
+    let mut videos = draft.prefers_copy(true);
+    switch_row(
+        ui,
+        &mut videos,
+        "Open the small copy of videos first",
+        Some("Where there is no copy, the original opens. The picture viewer and the video player have a switch for this too, and remember what you chose last."),
+    );
+    draft.prefer_cached_videos = Some(videos);
     switch_row(ui, &mut draft.show_hidden_cache_folders, "Show .img folders", None);
 
     group(ui, "This folder");

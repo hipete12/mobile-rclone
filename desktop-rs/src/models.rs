@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -581,7 +581,12 @@ pub struct MediaCacheConfig {
     pub video_quality_percent: u8,
     pub video_max_width_px: u32,
     pub max_video_source_size_mb: u32,
+    /// Pictures open as their small copy. The viewer changes this too.
     pub prefer_cached_when_opening: bool,
+    /// The same for videos and the player. Not set in settings of older versions, where the one
+    /// for pictures counted for both.
+    #[serde(default)]
+    pub prefer_cached_videos: Option<bool>,
     pub show_hidden_cache_folders: bool,
     #[serde(default = "default_true")]
     pub background_crawl_enabled: bool,
@@ -611,6 +616,7 @@ impl Default for MediaCacheConfig {
             video_max_width_px: Self::DEFAULT_VIDEO_MAX_WIDTH,
             max_video_source_size_mb: Self::DEFAULT_MAX_VIDEO_SOURCE_MB,
             prefer_cached_when_opening: false,
+            prefer_cached_videos: Some(false),
             show_hidden_cache_folders: false,
             background_crawl_enabled: true,
             all_remotes: true,
@@ -633,6 +639,14 @@ impl MediaCacheConfig {
     pub const SLIDER_PARALLEL_JOBS: usize = 32;
     pub const MAX_PARALLEL_JOBS: usize = 256;
 
+    /// Whether pictures, or videos, open as their small copy where there is one.
+    pub fn prefers_copy(&self, video: bool) -> bool {
+        match self.prefer_cached_videos {
+            Some(prefers) if video => prefers,
+            _ => self.prefer_cached_when_opening,
+        }
+    }
+
     pub fn normalized(&self) -> Self {
         Self {
             enabled: self.enabled,
@@ -648,6 +662,7 @@ impl MediaCacheConfig {
             video_max_width_px: self.video_max_width_px.clamp(240, 2160),
             max_video_source_size_mb: self.max_video_source_size_mb.min(2048),
             prefer_cached_when_opening: self.prefer_cached_when_opening,
+            prefer_cached_videos: Some(self.prefers_copy(true)),
             show_hidden_cache_folders: self.show_hidden_cache_folders,
             background_crawl_enabled: self.background_crawl_enabled,
             all_remotes: self.all_remotes,
@@ -1070,8 +1085,8 @@ pub struct ImageViewerState {
     pub folder_path: String,
     pub entries: Arc<Vec<FileEntry>>,
     pub current_index: usize,
+    /// Shows the small copies, where there are some.
     pub prefer_cached: bool,
-    pub force_original_paths: HashSet<String>,
     pub zoom: f32,
     pub pan: [f32; 2],
     pub show_chrome: bool,
