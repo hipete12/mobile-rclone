@@ -386,7 +386,7 @@ fn render_comparison(
                 Next::Delete(which, data.can_delete_folder(which) && data.rest(which).is_empty())
             };
             part(ui, 0, Layout::left_to_right(Align::Center), "Delete left…", ask(Which::Left));
-            part(ui, 1, Layout::centered_and_justified(egui::Direction::LeftToRight).with_main_justify(false), "Keep both", Next::Keep);
+            part(ui, 1, Layout::top_down(Align::Center), "Keep both", Next::Keep);
             part(ui, 2, Layout::right_to_left(Align::Center), "Delete right…", ask(Which::Right));
         });
 

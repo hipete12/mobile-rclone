@@ -9,6 +9,9 @@
 
 use super::tour_gallery::{self, Gallery};
 use super::{icons, DesktopApp};
+use crate::duplicates::{
+    CheckStep, Comparison, DuplicateGroup, DuplicatePair, DuplicateView, Side, SidePicture, Which,
+};
 use crate::models::{
     AppTab, BackgroundCacheStatus, CacheLocation, CachePause, CachedMediaEntry, ClipboardEntry, ClipboardMode, ClipboardState, DesktopBatchItem, DesktopTransferBatch,
     ExplorerViewMode, FileEntry, FolderCacheStatus, GridViewConfig, MediaCacheConfig, ProgressDetailTarget,
@@ -404,6 +407,10 @@ const STATE_STEPS: &[Step] = &[
             ],
             ..Default::default()
         };
+        app.state.duplicate_config.excluded = vec![
+            CacheLocation::new("minio-homelab", ""),
+            CacheLocation::new("gdrive-personal", "Pictures/Series and time lapses"),
+        ];
         app.state.persist_settings();
         true
     }),
@@ -645,6 +652,49 @@ const STATE_STEPS: &[Step] = &[
     })
     .frames(30)
     .ready(viewer_ready),
+    // Duplicates
+    Step::new("65_duplicates.png", |app| show_duplicates(app, None)),
+    Step::new("66_duplicates_running.png", |app| {
+        show_duplicates(app, Some(CheckStep::Reading { done: 214, known: 390 }))
+    }),
+    Step::new("67_duplicates_none.png", |app| {
+        app.state.remotes = many_remotes();
+        app.state.media_cache_config.enabled = true;
+        app.state.active_tab = AppTab::Duplicates;
+        app.state.duplicates.show(Default::default());
+        true
+    }),
+    Step::new("67b_duplicates_no_copies.png", |app| {
+        app.state.active_tab = AppTab::Duplicates;
+        app.state.media_cache_config.enabled = false;
+        app.state.duplicates.show(Default::default());
+        true
+    }),
+    Step::new("68_compare.png", compare_demo),
+    Step::new("68b_compare_only_one.png", |app| {
+        let shown = compare_demo(app);
+        if let Some(data) = app.state.comparison.as_mut().and_then(|open| open.data.as_mut()) {
+            let data = Arc::make_mut(data);
+            data.pairs.truncate(1);
+        }
+        app.state.comparison.as_mut().unwrap().changed = true;
+        shown
+    }),
+    Step::new("69_compare_large.png", |app| {
+        let shown = compare_demo(app);
+        app.state.comparison.as_mut().unwrap().large = Some(1);
+        shown
+    }),
+    Step::new("69b_compare_delete.png", |app| {
+        let shown = compare_demo(app);
+        app.state.comparison.as_mut().unwrap().confirm = Some((Which::Right, true));
+        shown
+    }),
+    Step::new("69c_compare_delete_pictures.png", |app| {
+        let shown = compare_demo(app);
+        app.state.comparison.as_mut().unwrap().confirm = Some((Which::Left, false));
+        shown
+    }),
     // The component kit itself
     Step::new("90_kit_controls.png", |_| true).gallery(Gallery::Controls),
     Step::new("91_kit_dialog.png", |_| true).gallery(Gallery::Dialog),
@@ -653,6 +703,88 @@ const STATE_STEPS: &[Step] = &[
 // ---------------------------------------------------------------------------------------------
 // Demo data
 // ---------------------------------------------------------------------------------------------
+
+fn duplicate_pair(left: &str, right: &str, matched: usize, images: (usize, usize)) -> DuplicatePair {
+    DuplicatePair {
+        remote: "gdrive-personal".into(),
+        left: left.into(),
+        right: right.into(),
+        matched,
+        left_images: images.0,
+        right_images: images.1,
+    }
+}
+
+fn show_duplicates(app: &mut DesktopApp, running: Option<CheckStep>) -> bool {
+    let long = "Backups/Old laptop 2019/Users/me/Documents/My pictures/Holidays and trips/Norway/Oslo (copy)";
+    let groups = [
+        vec![
+            duplicate_pair("Pictures/2019/Oslo", long, 184, (186, 190)),
+            duplicate_pair("Pictures/2019/Oslo", "Shared/照片/奥斯陆", 171, (186, 175)),
+        ],
+        vec![duplicate_pair("Pictures/Garden", "Phone/Garden small", 24, (120, 26))],
+    ];
+    let groups = groups.map(|pairs| {
+        let mut folders: Vec<String> =
+            pairs.iter().flat_map(|p| [p.left.clone(), p.right.clone()]).collect();
+        folders.sort();
+        folders.dedup();
+        DuplicateGroup { remote: "gdrive-personal".into(), folders, pairs }
+    });
+    app.state.remotes = many_remotes();
+    app.state.media_cache_config.enabled = true;
+    app.state.active_tab = AppTab::Duplicates;
+    app.state.duplicates.show(DuplicateView {
+        groups: groups.into(),
+        running,
+        last_checked: Some(1_798_700_000_000),
+        checked: 214,
+        not_cached: 12,
+        ..Default::default()
+    });
+    true
+}
+
+/// The pictures of the open folder, next to made up smaller copies.
+fn compare_demo(app: &mut DesktopApp) -> bool {
+    show_duplicates(app, None);
+    let entries: Vec<FileEntry> =
+        app.state.entries.iter().filter(|e| crate::helpers::is_image_entry(e)).cloned().collect();
+    if entries.len() < 5 {
+        return false;
+    }
+    let side = |path: &str, scale: u32, skip: usize| {
+        let pictures: Vec<SidePicture> = entries
+            .iter()
+            .skip(skip)
+            .map(|entry| SidePicture {
+                entry: FileEntry { size: entry.size / i64::from(scale), ..entry.clone() },
+                copy: None,
+                width: 4032 / scale,
+                height: 3024 / scale,
+            })
+            .collect();
+        let mut entries: Vec<FileEntry> = pictures.iter().map(|p| p.entry.clone()).collect();
+        let file = |name: &str| FileEntry { name: name.into(), size: 1, ..Default::default() };
+        entries.extend(["clip.mp4", "notes.txt", "list.pdf"].map(file));
+        if scale == 1 {
+            entries.push(FileEntry { is_dir: true, ..file("Edited") });
+        }
+        Side { path: path.into(), pictures, unchecked: scale as usize - 1, entries }
+    };
+    let left = side("Pictures/2019/Oslo", 1, 0);
+    let right = side("Backups/Old laptop 2019/Users/me/Documents/My pictures/Oslo (copy)", 3, 1);
+    let count = left.pictures.len();
+    app.state.show_two_folders(Comparison {
+        remote: app.state.current_remote.clone(),
+        pairs: (1..count - 1).map(|i| (i, i - 1)).collect(),
+        left_only: vec![0, count - 1],
+        right_only: vec![count - 2],
+        left,
+        right,
+    });
+    true
+}
 
 fn select_some(app: &mut DesktopApp, n: usize) {
     for entry in app.state.visible_entries().iter().skip(4).take(n) {
@@ -956,6 +1088,8 @@ fn reset(app: &mut DesktopApp, baseline: &Baseline) {
     s.dragging_entries = None;
     s.entries = baseline.entries.clone();
     s.remotes = baseline.remotes.clone();
+    s.comparison = None;
+    s.duplicates.show(Default::default());
     s.is_loading_files = false;
     s.search_query.clear();
     s.selected_paths.clear();

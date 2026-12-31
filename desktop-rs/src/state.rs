@@ -2090,6 +2090,18 @@ impl DesktopAppState {
         self.read_comparison();
     }
 
+    /// Shows two folders without reading them. For the screenshots.
+    pub(crate) fn show_two_folders(&mut self, data: Comparison) {
+        self.compare_folders("", "", "");
+        self.comparison_requests += 1;
+        if let Some(open) = &mut self.comparison {
+            open.request = self.comparison_requests;
+            open.remote = data.remote.clone();
+            (open.left, open.right) = (data.left.path.clone(), data.right.path.clone());
+            open.data = Some(Arc::new(data));
+        }
+    }
+
     /// Reads the open pair again. What is shown stays until that is done.
     pub fn read_comparison(&mut self) {
         let Some(open) = &mut self.comparison else { return };

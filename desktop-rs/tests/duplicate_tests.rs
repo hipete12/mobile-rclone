@@ -2,51 +2,22 @@
 
 mod common;
 
-use common::FakeBackend;
-use image::{Rgb, RgbImage};
+use common::{encoded, FakeBackend};
 use mobile_rclone_desktop::backend::RcloneBackend;
 use mobile_rclone_desktop::duplicates::{CompareError, DuplicateFinder, DuplicateView, Which};
 use mobile_rclone_desktop::fingerprint::PrintFile;
 use mobile_rclone_desktop::media_cache::{
     FolderMediaCacheManager, PriorityMediaCacheScheduler, RustMediaCompressor,
 };
-use mobile_rclone_desktop::models::{CacheLocation, DuplicateConfig, MediaCacheConfig};
+use mobile_rclone_desktop::models::{CacheLocation, DuplicateConfig, FileEntry, MediaCacheConfig, RemoteInfo};
+use mobile_rclone_desktop::state::DesktopAppState;
+use mobile_rclone_desktop::thumbnail_cache::ThumbnailCache;
+use mobile_rclone_desktop::vault_seed::DesktopPaths;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tempfile::TempDir;
 use tokio::runtime::Handle;
-
-/// A picture of its own for every number.
-fn picture(n: u32, w: u32) -> RgbImage {
-    let mut seed = u64::from(n).wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
-    let mut next = |below: i64| {
-        seed ^= seed << 13;
-        seed ^= seed >> 7;
-        seed ^= seed << 17;
-        ((seed >> 20) % below as u64) as i64
-    };
-    let spots: Vec<[i64; 6]> = (0..14)
-        .map(|_| [next(400), next(300), 20 + next(70), next(256), next(256), next(256)])
-        .collect();
-    RgbImage::from_fn(w, w * 3 / 4, |x, y| {
-        let (x, y) = (i64::from(x * 400 / w), i64::from(y * 400 / w));
-        let mut color = Rgb([(90 + x / 5) as u8, 120, (200 - y / 3) as u8]);
-        for [cx, cy, r, red, green, blue] in &spots {
-            if (x - cx).pow(2) + (y - cy).pow(2) < r * r {
-                color = Rgb([*red as u8, *green as u8, *blue as u8]);
-            }
-        }
-        color
-    })
-}
-
-fn encoded(n: u32, w: u32, name: &str) -> Vec<u8> {
-    let mut out = std::io::Cursor::new(Vec::new());
-    let format = image::ImageFormat::from_path(name).unwrap();
-    image::DynamicImage::ImageRgb8(picture(n, w)).write_to(&mut out, format).unwrap();
-    out.into_inner()
-}
 
 struct Fixture {
     backend: Arc<FakeBackend>,
@@ -494,4 +465,105 @@ async fn files_on_this_device_never_take_part() {
     finder.set_remotes(vec!["local".into(), "cloud".into()]);
     let view = check(&finder).await;
     assert_eq!((view.groups.len(), view.checked, view.not_cached), (0, 0, 0));
+}
+
+// ---------------------------------------------------------------------------------------------
+// The page
+// ---------------------------------------------------------------------------------------------
+
+fn app(f: &Fixture) -> DesktopAppState {
+    let paths = DesktopPaths::resolve(Some(f.tmp.path()), Some(f.tmp.path()));
+    let backend: Arc<dyn RcloneBackend> = f.backend.clone();
+    let thumbs = ThumbnailCache::new(backend.clone(), &paths.cache_dir, None, 2, 1 << 20, 1 << 20);
+    let mut app =
+        DesktopAppState::new(backend, paths, Handle::current(), Arc::new(thumbs), f.manager.clone());
+    app.is_initializing = false;
+    app.remotes = vec![RemoteInfo { name: "cloud".into(), r#type: "s3".into(), ..Default::default() }];
+    app.current_remote = "cloud".into();
+    app.duplicates.set_remotes(vec!["cloud".into()]);
+    app.update_media_cache_config(cache_config());
+    app.set_duplicate_config(config());
+    app
+}
+
+async fn until(app: &mut DesktopAppState, what: &str, done: impl Fn(&DesktopAppState) -> bool) {
+    for _ in 0..3_000 {
+        app.poll_messages();
+        if done(app) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("never happened: {what}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_page_compares_and_deletes_but_only_what_it_shows() {
+    let f = Fixture::new();
+    two_copies(&f).await;
+    let mut app = app(&f);
+    assert_eq!(check(&app.duplicates).await.groups.len(), 1);
+
+    app.compare_folders("cloud", "Trips/Oslo", SMALL);
+    until(&mut app, "compared", |a| a.comparison.as_ref().unwrap().data.is_some()).await;
+    // Something new arrives while the user looks at the page.
+    f.put(&format!("{SMALL}/new.txt"), b"x".to_vec());
+    app.delete_duplicates(Which::Right, true);
+    until(&mut app, "read again", |a| {
+        let open = a.comparison.as_ref().unwrap();
+        open.changed && open.data.as_ref().unwrap().rest(Which::Right).others == 1
+    })
+    .await;
+    assert_eq!(f.files_in(SMALL), 7, "nothing was deleted");
+    assert!(!app.comparison.as_ref().unwrap().is_deleting);
+
+    app.delete_duplicates(Which::Right, false);
+    until(&mut app, "deleted", |a| a.comparison.is_none()).await;
+    assert_eq!(app.status_message.as_deref(), Some("Deleted 6 files from Oslo small"));
+    assert_eq!((f.files_in(SMALL), f.files_in("Trips/Oslo")), (1, 6));
+    assert!(app.duplicates.view().groups.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn deleting_or_renaming_in_the_explorer_removes_flags() {
+    let f = Fixture::new();
+    two_copies(&f).await;
+    f.put_pictures("Third", 0..6, 260, "webp");
+    f.cache("Third").await;
+    let mut app = app(&f);
+    assert_eq!(check(&app.duplicates).await.groups[0].folders.len(), 3);
+    let folder = |path: &str| FileEntry {
+        name: path.rsplit('/').next().unwrap().into(),
+        path: path.into(),
+        is_dir: true,
+        ..Default::default()
+    };
+    // The parent of a flagged folder.
+    app.delete_entries(vec![folder("Backup")]);
+    until(&mut app, "two left", |a| {
+        a.duplicates.view().groups.first().is_some_and(|g| g.folders.len() == 2)
+    })
+    .await;
+    app.rename_entry(folder("Third"), "Fourth");
+    until(&mut app, "none left", |a| a.duplicates.view().groups.is_empty()).await;
+    assert_eq!(f.files_in("Fourth"), 6);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_settings_are_saved_and_folders_can_be_left_out() {
+    let f = Fixture::new();
+    let mut first = app(&f);
+    first.leave_out_of_duplicates("cloud", "Private/", true);
+    first.leave_out_of_duplicates("cloud", "Private", true);
+    first.leave_out_of_duplicates("cloud", "Other", true);
+    first.leave_out_of_duplicates("cloud", "Other", false);
+    drop(first);
+    let paths = DesktopPaths::resolve(Some(f.tmp.path()), Some(f.tmp.path()));
+    let saved = paths.load_settings().duplicates;
+    assert_eq!(saved.excluded, vec![CacheLocation::new("cloud", "Private")]);
+    assert_eq!((saved.min_images, saved.min_percent), (4, 80));
+    assert!(saved.excludes("cloud", "Private/2020") && !saved.excludes("cloud", "Private2"));
+    let defaults = DuplicateConfig::default();
+    assert!(defaults.background);
+    assert_eq!((defaults.min_images, defaults.min_percent), (15, 80));
 }

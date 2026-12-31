@@ -437,7 +437,7 @@ pub struct Side {
     pub pictures: Vec<SidePicture>,
     pub unchecked: usize,
     /// Everything in the folder but the media cache.
-    entries: Vec<FileEntry>,
+    pub(crate) entries: Vec<FileEntry>,
 }
 
 /// What is in a folder besides the matching pictures.
@@ -1028,6 +1028,11 @@ impl DuplicateFinder {
 
     pub fn view(&self) -> Arc<DuplicateView> {
         Arc::clone(&self.shared.state.lock().unwrap().view)
+    }
+
+    /// Shows this until something changes. For the screenshots.
+    pub(crate) fn show(&self, view: DuplicateView) {
+        self.shared.state.lock().unwrap().view = Arc::new(view);
     }
 
     /// Starts a check once a day, after the media cache is done with its work.

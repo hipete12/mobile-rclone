@@ -2,6 +2,7 @@
 #![allow(dead_code)]
 
 use async_trait::async_trait;
+use image::{Rgb, RgbImage};
 use mobile_rclone_desktop::backend::{BackendError, BackendResult, RcloneBackend};
 use mobile_rclone_desktop::models::{
     BackendSchema, BackendTemplate, CryptSetupRequest, EntropyEstimate, FileEntry, GeneratedSecret,
@@ -373,4 +374,35 @@ impl RcloneBackend for FakeBackend {
     async fn oauth_close(&self) -> BackendResult<()> {
         Ok(())
     }
+}
+
+/// A picture of its own for every number.
+pub fn picture(n: u32, w: u32) -> RgbImage {
+    let mut seed = u64::from(n).wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+    let mut next = |below: i64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        ((seed >> 20) % below as u64) as i64
+    };
+    let spots: Vec<[i64; 6]> = (0..14)
+        .map(|_| [next(400), next(300), 20 + next(70), next(256), next(256), next(256)])
+        .collect();
+    RgbImage::from_fn(w, w * 3 / 4, |x, y| {
+        let (x, y) = (i64::from(x * 400 / w), i64::from(y * 400 / w));
+        let mut color = Rgb([(90 + x / 5) as u8, 120, (200 - y / 3) as u8]);
+        for [cx, cy, r, red, green, blue] in &spots {
+            if (x - cx).pow(2) + (y - cy).pow(2) < r * r {
+                color = Rgb([*red as u8, *green as u8, *blue as u8]);
+            }
+        }
+        color
+    })
+}
+
+pub fn encoded(n: u32, w: u32, name: &str) -> Vec<u8> {
+    let mut out = std::io::Cursor::new(Vec::new());
+    let format = image::ImageFormat::from_path(name).unwrap();
+    image::DynamicImage::ImageRgb8(picture(n, w)).write_to(&mut out, format).unwrap();
+    out.into_inner()
 }
