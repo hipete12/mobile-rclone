@@ -13,6 +13,7 @@ import com.mobilerclone.security.KeystoreSeedStore
 import com.mobilerclone.service.TransferAndStreamService
 import com.mobilerclone.ui.ImageThumbnailCache
 import com.mobilerclone.upload.AndroidUploadSourceBridge
+import com.mobilerclone.upload.UploadListener
 import com.mobilerclone.upload.UploadQueueManager
 import java.io.File
 import kotlin.concurrent.thread
@@ -50,6 +51,14 @@ class MobileRcloneApp : Application() {
             storageRootDir = filesDir,
             onNeedForegroundService = {
                 runCatching { TransferAndStreamService.notifyTransfersActive(this) }
+            },
+            listener = object : UploadListener {
+                private val scheduler get() = mediaCacheManager.backgroundScheduler
+
+                override fun onUploaded(remote: String, path: String, file: File, temporary: Boolean, isNew: Boolean) =
+                    scheduler.addUploaded(remote, path, file, temporary, isNew)
+
+                override fun onUploadsFinished(remote: String) = scheduler.finishUploads(remote)
             }
         ).also { it.setTransferLimits(transferLimits) }
     }

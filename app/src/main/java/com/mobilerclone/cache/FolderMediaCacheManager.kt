@@ -10,6 +10,7 @@ import java.security.MessageDigest
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.abs
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
@@ -47,9 +48,16 @@ class FolderPlan internal constructor(
     internal val firstMedia: FileEntry,
     internal val existingFiles: Set<String>,
     /** Records known when the plan was made. */
-    internal val known: Map<String, CachedMediaEntry>
+    internal val known: Map<String, CachedMediaEntry>,
+    internal val madeAt: Long = System.nanoTime()
 ) {
     val files: Int get() = diff.toProcess.size
+
+    /** For folders that nobody looks at, so that several clients rarely take the same files. */
+    internal fun mixed() = with(FolderMediaCacheManager.mixed(diff.toProcess))
+
+    internal fun with(files: List<FileEntry>) =
+        FolderPlan(remote, path, diff.copy(toProcess = files), refreshBefore, firstMedia, existingFiles, known, madeAt)
 }
 
 data class RunOutcome(
@@ -152,11 +160,24 @@ private class FailedFiles(private val file: File) {
     }
 }
 
+/** The file on this device that was uploaded. A [temporary] one is deleted once it is not needed. */
+private class LocalCopy(val file: File, val temporary: Boolean) {
+    val uploadedAt = System.currentTimeMillis()
+    val size = file.length()
+}
+
 /** A folder while its files are being converted. */
 private class OpenFolder(val run: ActiveRun) {
     val cacheDir = RcloneConfigHelper.mediaCacheDirPath(run.path)
     val creating = Mutex()
     var created = false
+
+    /** Names of the copies that this client uploaded. */
+    val stored: MutableSet<String> = ConcurrentHashMap.newKeySet()
+
+    /** Another client makes copies in this folder too. */
+    @Volatile
+    var shared = false
 
     /** Fingerprints of new copies, until they are saved together with the manifest. */
     val newPrints = ConcurrentHashMap<String, PrintRecord>()
@@ -206,6 +227,13 @@ class FolderMediaCacheManager(
 
     private val failed = FailedFiles(File(workRootDir, "media_cache_failed.json"))
     private val jobs = JobLimiter(MediaCacheConfig.DEFAULT_PARALLEL_JOBS)
+
+    /** Files that were uploaded from this device, by their folder and name. */
+    private val localCopies = ConcurrentHashMap<Pair<String, String>, LocalCopy>()
+
+    /** How often to look for copies that other clients made. Tests make it shorter. */
+    @Volatile
+    internal var lookEveryMillis = LOOK_EVERY_MILLIS
 
     private val access = Any()
     private val runs = mutableListOf<ActiveRun>()
@@ -484,9 +512,24 @@ class FolderMediaCacheManager(
                 onProgress(status(syncing = true))
 
                 val results = Mutex()
+                val lookEvery = lookEveryMillis * 1_000_000
+                var savedAt = System.nanoTime()
+                // The plan may have waited for a long time.
+                var lookedAt = plan.madeAt
+                var inOrder = true
+                var waiting = ArrayDeque(plan.diff.toProcess)
                 fun mustStop() = stop.get() || run.revoked || plan.remote in readOnlyRemotes
                 coroutineScope {
-                    for (entry in plan.diff.toProcess) {
+                    while (waiting.isNotEmpty()) {
+                        if (!mustStop() && System.nanoTime() - lookedAt >= lookEvery) {
+                            takeOver(folder, plan, cfg, onManifestUpdated)
+                            lookedAt = System.nanoTime()
+                        }
+                        if (inOrder && folder.shared) {
+                            inOrder = false
+                            waiting = ArrayDeque(mixed(waiting))
+                        }
+                        val entry = waiting.removeFirst()
                         jobs.acquire()
                         if (mustStop()) {
                             jobs.release()
@@ -524,9 +567,10 @@ class FolderMediaCacheManager(
                                 processed++
                                 onFile()
                                 onProgress(status(syncing = true))
-                                if (unsaved >= SAVE_EVERY) {
+                                if (unsaved >= SAVE_EVERY || unsaved > 0 && System.nanoTime() - savedAt >= lookEvery) {
                                     saveManifest(folder, removed, witness)
                                     unsaved = 0
+                                    savedAt = System.nanoTime()
                                 }
                             }
                         }
@@ -542,6 +586,126 @@ class FolderMediaCacheManager(
                 unregisterRun(run)
             }
         }
+    }
+
+    /**
+     * Takes over the copies that other clients made in this folder since it was planned, so that they
+     * are not made again. This is one request as long as nobody else works here.
+     */
+    private suspend fun takeOver(
+        folder: OpenFolder,
+        plan: FolderPlan,
+        cfg: MediaCacheConfig,
+        onManifestUpdated: (MediaCacheManifest) -> Unit
+    ) {
+        // A copy of the other client and an old one that has to be made again look the same.
+        if (plan.refreshBefore != null) return
+        val files = ignoringErrors { backend.list(plan.remote, folder.cacheDir) }.orEmpty().filter {
+            !it.isDir && it.name != RcloneConfigHelper.MEDIA_CACHE_MANIFEST_NAME && it.name !in folder.stored
+        }.associateBy { it.name }
+        val new = files - plan.existingFiles
+        if (new.isEmpty()) return
+        folder.shared = true
+        val theirs = ignoringErrors { readManifest(plan.remote, folder.cacheDir) }?.entries.orEmpty()
+        var found = false
+        val manifest = manifestsByFolder.compute(folderKey(plan.remote, plan.path)) { _, old ->
+            val ours = old?.entries.orEmpty()
+            val records = HashMap<String, CachedMediaEntry>()
+            for (entry in plan.diff.toProcess) {
+                if (ours[entry.name] != plan.known[entry.name]) continue
+                val record = theirs[entry.name]?.takeIf { it.describes(entry) && copiesExist(it, files) }
+                    // A video has two copies, and maybe only the first one is there.
+                    ?: if (RcloneConfigHelper.isImageEntry(entry)) adoptCopies(entry, new, cfg) else null
+                if (record != null) records[entry.name] = record
+            }
+            found = records.isNotEmpty()
+            if (found) MediaCacheManifest(updatedAtMillis = nowMillis(), entries = ours + records) else old
+        }
+        if (found && manifest != null) onManifestUpdated(manifest)
+    }
+
+    /**
+     * Remembers that a file on a remote was uploaded from this device. Its copies are made from [file]
+     * then, without downloading it again. A [temporary] file is moved away and kept until its folder is
+     * done, unless there is little space.
+     */
+    fun addLocalCopy(remote: String, path: String, file: File, temporary: Boolean) {
+        val clean = path.trim('/')
+        val key = folderKey(remote, RcloneConfigHelper.parentPath(clean)) to clean.substringAfterLast('/')
+        val copy = if (temporary) {
+            val kept = localCopies.values.sumOf { if (it.temporary) it.size else 0L }
+            workDir.mkdirs()
+            if (kept + file.length() > MAX_KEPT_BYTES || workDir.usableSpace in 1 until MIN_FREE_BYTES) return
+            val extension = clean.substringAfterLast('.', "bin").take(8).replace(Regex("[^A-Za-z0-9]"), "")
+            val own = File(workDir, "uploaded_${UUID.randomUUID()}.$extension")
+            if (!file.renameTo(own)) return
+            LocalCopy(own, temporary = true)
+        } else {
+            LocalCopy(file, temporary = false)
+        }
+        localCopies.put(key, copy)?.takeIf { it.temporary }?.file?.delete()
+    }
+
+    /** The file on this device that this one was uploaded from, unless one of them changed. */
+    private fun localCopy(remote: String, entry: FileEntry): File? {
+        val folder = folderKey(remote, RcloneConfigHelper.parentPath(entry.path.trim('/')))
+        val copy = localCopies[folder to entry.name] ?: return null
+        val file = copy.file.takeIf { it.isFile && it.length() > 0L } ?: return null
+        val time = file.lastModified()
+        // Some storages can't keep the date of a file and report when it was uploaded.
+        val isSame = file.length() == entry.size && time > 0L &&
+            (abs(time - entry.modTimeMillis) <= MediaCacheManifest.MOD_TIME_TOLERANCE_MS ||
+                entry.modTimeMillis in time..copy.uploadedAt + CLOCK_DIFFERENCE_MILLIS)
+        return file.takeIf { isSame }
+    }
+
+    /** Deletes the temporary files that were kept for these folders. */
+    suspend fun forgetUploads(which: (remote: String, path: String) -> Boolean) = withContext(ioDispatcher) {
+        for ((place, copy) in localCopies.toMap()) {
+            val folder = place.first
+            if (!copy.temporary || !which(folder.substringBefore("::"), folder.substringAfter("::"))) continue
+            // Not while a copy is made from it.
+            folderMutexes.computeIfAbsent(folder) { Mutex() }.withLock {
+                localCopies.remove(place, copy)
+                copy.file.delete()
+            }
+        }
+    }
+
+    /**
+     * The pictures and videos in a file or folder of the local storage, by their path below it. For a
+     * file that path is empty.
+     */
+    suspend fun localMedia(path: String): Map<String, File> = withContext(ioDispatcher) {
+        val root = localStorageRoot?.canonicalFile ?: return@withContext emptyMap()
+        val top = File(root, path.trim('/')).canonicalFile
+        if (!top.startsWith(root)) return@withContext emptyMap()
+        top.walkTopDown()
+            .filter { it.isFile && RcloneConfigHelper.isCacheableMediaEntry(mediaEntry(it.name)) }
+            .associateBy { it.relativeTo(top).invariantSeparatorsPath }
+    }
+
+    /**
+     * Makes the copies of the pictures in a folder that were uploaded from this device. Nothing is
+     * downloaded. Returns false when [stop] ended it early.
+     */
+    suspend fun cacheUploaded(
+        remote: String,
+        folderPath: String,
+        config: MediaCacheConfig,
+        stop: AtomicBoolean,
+        onManifestUpdated: (MediaCacheManifest) -> Unit
+    ): Boolean {
+        val path = folderPath.trim('/')
+        if (!mayCache(remote, path, config)) return true
+        val entries = ignoringErrors { backend.list(remote, path) } ?: return true
+        val planned = planFolder(remote, path, entries, config, onManifestUpdated = onManifestUpdated)
+        val plan = (planned as? Planned.Work)?.plan ?: return true
+        val here = plan.diff.toProcess.filter {
+            RcloneConfigHelper.isImageEntry(it) && localCopy(remote, it) != null
+        }
+        if (here.isEmpty()) return true
+        return runPlan(plan.with(mixed(here)), config, stop, onManifestUpdated).left == 0
     }
 
     /** Brings `.img` of one folder up to date: plans the work and does it. */
@@ -754,6 +918,8 @@ class FolderMediaCacheManager(
             ignoringErrors { backend.stat(remote, witness.path) } ?: return@writing null
             val merged = manifestsByFolder.compute(key) { _, old ->
                 val ours = old?.entries.orEmpty()
+                // Two clients at the same speed make the same copies. Only the records differ then.
+                if (stored.entries.any { (name, record) -> name !in removed && ours[name] != record }) folder.shared = true
                 val theirs = stored.entries.filter { (name, record) ->
                     name !in removed && ours[name].let { it == null || it.updatedAtMillis < record.updatedAtMillis }
                 }
@@ -792,6 +958,7 @@ class FolderMediaCacheManager(
         val remote = folder.run.remote
         writing(folder.run) {
             createCacheDir(folder, entry)
+            folder.stored += name
             backend.uploadLocal(copy.absolutePath, remote, RcloneConfigHelper.joinPath(folder.cacheDir, name))
         } ?: throw SourceGoneException()
     }
@@ -838,11 +1005,14 @@ class FolderMediaCacheManager(
         ) {
             return null
         }
-        return if (RcloneConfigHelper.isImageEntry(entry)) {
+        val record = if (RcloneConfigHelper.isImageEntry(entry)) {
             processImageEntry(folder, entry, cfg)
         } else {
             processVideoEntry(folder, entry, cfg)
         }
+        localCopies.remove(folderKey(plan.remote, plan.path) to entry.name)
+            ?.takeIf { it.temporary }?.file?.delete()
+        return record
     }
 
     /** Failures of the converter are about the file, not about the storage. */
@@ -1014,6 +1184,7 @@ class FolderMediaCacheManager(
                 return localFile
             }
         }
+        localCopy(remote, entry)?.let { return it }
         val openCached = File(openCacheDir, RcloneConfigHelper.cacheKeyFileName(remote, entry))
         if (openCached.exists() && openCached.length() > 0 && (entry.size <= 0 || openCached.length() == entry.size)) {
             return openCached
@@ -1035,6 +1206,19 @@ class FolderMediaCacheManager(
     companion object {
         /** The manifest is saved after this many new copies, and at the end. */
         private const val SAVE_EVERY = 8
+
+        /**
+         * How often to look for copies that other clients made in the same folder. New copies are also
+         * saved after this time, so that the others know about them.
+         */
+        private const val LOOK_EVERY_MILLIS = 20_000L
+
+        /** Uploaded pictures that wait for their copy may take this much space. */
+        private const val MAX_KEPT_BYTES = 512L * 1024 * 1024
+        private const val MIN_FREE_BYTES = 256L * 1024 * 1024
+
+        /** The clock of the storage may be a bit ahead. */
+        private const val CLOCK_DIFFERENCE_MILLIS = 60_000L
 
         /** Room for the records of more than 100,000 files. */
         private const val MAX_MANIFEST_BYTES = 64L * 1024 * 1024
@@ -1092,6 +1276,20 @@ class FolderMediaCacheManager(
                 removedSourceNames = existingManifest.entries.keys.filter { it !in names }
             )
         }
+
+        /**
+         * Mixes the files, pictures stay in front of videos. Another client that works on the same
+         * folder then rarely takes the same ones.
+         */
+        internal fun mixed(files: List<FileEntry>): List<FileEntry> {
+            val (pictures, videos) = files.partition { RcloneConfigHelper.isImageEntry(it) }
+            return pictures.shuffled() + videos.shuffled()
+        }
+
+        /** To tell from its name what kind of file it is. */
+        internal fun mediaEntry(name: String) = FileEntry(
+            name = name, path = name, size = 1L, mimeType = "", modTimeMillis = 0L, isDir = false
+        )
 
         /** The copies a record names are really there. */
         private fun copiesExist(record: CachedMediaEntry, files: Map<String, FileEntry>): Boolean {

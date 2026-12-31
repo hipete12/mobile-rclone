@@ -6,17 +6,28 @@ import com.mobilerclone.rclone.RcloneConfigHelper
 import com.mobilerclone.rclone.RcloneException
 import com.mobilerclone.rclone.RemoteInfo
 import com.mobilerclone.rclone.StreamRegistration
+import com.mobilerclone.rclone.ClipboardMode
 import com.mobilerclone.ui.FakeRcloneBackend
+import com.mobilerclone.ui.MainController
 import com.mobilerclone.ui.ThumbnailCacheCore
+import com.mobilerclone.upload.UploadListener
+import com.mobilerclone.upload.UploadQueueManager
+import com.mobilerclone.upload.UploadSourceBridge
 import java.io.File
 import java.nio.file.Files
+import java.util.Collections
 import java.util.concurrent.atomic.AtomicInteger
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -32,8 +43,8 @@ class FolderMediaCacheManagerTest {
     ) : RcloneBackend by delegate {
         val files get() = delegate.files
         val modTimes = linkedMapOf<String, Long>()
-        val downloadCalls = mutableListOf<String>()
-        val uploadCalls = mutableListOf<String>()
+        val downloadCalls: MutableList<String> = Collections.synchronizedList(mutableListOf())
+        val uploadCalls: MutableList<String> = Collections.synchronizedList(mutableListOf())
         val streamRegistered = mutableListOf<String>()
         val streamRevoked = mutableListOf<String>()
 
@@ -101,6 +112,10 @@ class FolderMediaCacheManagerTest {
         override suspend fun delete(remote: String, path: String, isDir: Boolean) =
             gate.withLock { delegate.delete(remote, path, isDir) }
 
+        override suspend fun startTransfer(
+            operation: String, srcRemote: String, srcPath: String, dstRemote: String, dstPath: String, isDir: Boolean
+        ) = gate.withLock { delegate.startTransfer(operation, srcRemote, srcPath, dstRemote, dstPath, isDir) }
+
         fun paths(remote: String): List<String> = runBlocking {
             gate.withLock { delegate.files[remote].orEmpty().keys.sorted() }
         }
@@ -126,9 +141,18 @@ class FolderMediaCacheManagerTest {
         override suspend fun uploadLocal(localPath: String, remote: String, path: String) {
             if (remote == readOnlyRemote) throw RcloneException("403 Permission denied: read-only remote")
             uploadCalls += "$remote:$path"
-            val bytes = File(localPath).readBytes()
-            gate.withLock { putFile(remote, path, bytes) }
+            val file = File(localPath)
+            val bytes = file.readBytes()
+            gate.withLock { putFile(remote, path, bytes, file.lastModified()) }
         }
+
+        override suspend fun uploadLocalTrackedWithId(
+            localPath: String,
+            remote: String,
+            path: String,
+            transferId: String,
+            hiddenFromList: Boolean
+        ) = uploadLocal(localPath, remote, path)
 
         override suspend fun registerStream(remote: String, path: String): StreamRegistration {
             streamRegistered += "$remote:$path"
@@ -697,8 +721,21 @@ class FolderMediaCacheManagerTest {
         }
     }
 
+    /** Lets two clients work at the same speed. */
+    private class Meeting {
+        private var first: CompletableDeferred<Unit>? = null
+
+        suspend fun await() {
+            val mine = synchronized(this) {
+                first?.also { it.complete(Unit); first = null } ?: CompletableDeferred<Unit>().also { first = it }
+            }
+            withTimeoutOrNull(500) { mine.await() }
+            synchronized(this) { if (first === mine) first = null }
+        }
+    }
+
     /** Takes a while for every picture and counts how many run at once. */
-    private class SlowEngine(private val millis: Long) : MediaCompressionEngine {
+    private class SlowEngine(private val millis: Long, private val meeting: Meeting? = null) : MediaCompressionEngine {
         val running = AtomicInteger(0)
         val most = AtomicInteger(0)
         val calls = AtomicInteger(0)
@@ -714,6 +751,7 @@ class FolderMediaCacheManagerTest {
             val now = running.incrementAndGet()
             most.updateAndGet { maxOf(it, now) }
             delay(millis)
+            meeting?.await()
             running.decrementAndGet()
             destFile.writeText("copy")
             return CompressedOutput(destFile, 4, algorithm.mimeType)
@@ -738,11 +776,16 @@ class FolderMediaCacheManagerTest {
     }
 
     /** A scheduler over a fake remote with [files], pictures all of them. */
-    private class CacheRig(files: List<String>, millis: Long, config: MediaCacheConfig) {
-        val backend = MockMediaBackend()
+    private class CacheRig(
+        files: List<String>,
+        millis: Long,
+        config: MediaCacheConfig,
+        val backend: MockMediaBackend = MockMediaBackend()
+    ) {
         val engine = SlowEngine(millis)
-        private val workRoot = Files.createTempDirectory("cache_rig").toFile()
-        val manager = FolderMediaCacheManager(backend, engine, workRoot, ioDispatcher = Dispatchers.IO)
+        val workRoot = Files.createTempDirectory("cache_rig").toFile()
+        val storage = File(workRoot, "storage")
+        val manager = FolderMediaCacheManager(backend, engine, workRoot, storage, Dispatchers.IO)
         val scheduler = manager.backgroundScheduler
 
         init {
@@ -768,6 +811,18 @@ class FolderMediaCacheManagerTest {
             return engine.calls.get() - before
         }
 
+        fun copies(folder: String) = paths.count { it.startsWith("$folder/.img/") && it.endsWith(".webp") }
+
+        /** Uploads a file from this device, the way the app does it. */
+        suspend fun upload(name: String, path: String, size: Int = 900, temporary: Boolean = false): File {
+            val file = File(workRoot, name).apply { writeBytes(ByteArray(size)) }
+            backend.uploadLocal(file.absolutePath, "cloud", path)
+            scheduler.addUploaded("cloud", path, file, temporary, isNew = true)
+            return file
+        }
+
+        val keptFiles get() = File(workRoot, "media_cache_work").list().orEmpty().toList()
+
         fun setDates(millis: Long) {
             for (path in paths.filter { ".img" !in it }) backend.modTimes["cloud::$path"] = millis
         }
@@ -777,7 +832,7 @@ class FolderMediaCacheManagerTest {
         suspend fun waitFor(what: String, done: () -> Boolean) {
             val deadline = System.currentTimeMillis() + 5000L
             while (!done()) {
-                assertTrue("Waited too long: $what, ${scheduler.backgroundStatus.value}", System.currentTimeMillis() < deadline)
+                assertTrue("Waited too long: $what, ${scheduler.backgroundStatus.value}, $paths", System.currentTimeMillis() < deadline)
                 delay(10)
             }
         }
@@ -966,5 +1021,197 @@ class FolderMediaCacheManagerTest {
         // Asking for it tries again.
         conversionsAfterRestart("a", retry = true)
         assertEquals(3, backend.downloadCalls.size)
+    }
+
+    @Test
+    fun twoClientsShareTheWorkInAFolder() = runBlocking {
+        for ((folderIsOpen, bothLook) in listOf(true to true, false to true, true to false)) {
+            val what = "open $folderIsOpen, both look $bothLook"
+            val count = 60
+            val config = MediaCacheConfig(enabled = true, parallelJobs = 2)
+            val a = CacheRig(numbered("top/trip", count), 40, config)
+            val b = CacheRig(emptyList(), 40, config, a.backend)
+            try {
+                a.manager.lookEveryMillis = 100
+                if (bothLook) b.manager.lookEveryMillis = 100
+                for (rig in listOf(a, b)) rig.open(if (folderIsOpen) "top/trip" else "top")
+                a.waitUntilIdle()
+                b.waitUntilIdle()
+
+                // Alone each of them would make all of them.
+                val made = listOf(a, b).map { it.engine.calls.get() }
+                val limit = if (bothLook) count * 3 / 2 else count * 7 / 4
+                assertTrue("$what: $made", made.sum() <= limit && made.all { it >= count / 5 })
+                assertEquals(what, count, a.copies("top/trip"))
+                for (rig in listOf(a, b)) {
+                    assertEquals(what, count, rig.manager.peekFolderStats("cloud", "top/trip").cachedItemCount)
+                }
+                assertEquals(what, 0, a.conversionsAfterRestart("top/trip"))
+            } finally {
+                a.close()
+                b.close()
+            }
+        }
+    }
+
+    @Test
+    fun twoClientsAtTheSameSpeedNoticeEachOther() = withRig(numbered("trip", 60), 1) {
+        val config = MediaCacheConfig(enabled = true, parallelJobs = 1)
+        val entries = backend.list("cloud", "trip")
+        val meeting = Meeting()
+        val engines = List(2) { SlowEngine(15, meeting) }
+        val shown = engines.mapIndexed { i, engine ->
+            val client = FolderMediaCacheManager(backend, engine, File(workRoot, "client$i"), ioDispatcher = Dispatchers.IO)
+            client.lookEveryMillis = 20
+            client.setParallelJobs(1)
+            CoroutineScope(Dispatchers.IO).async { client.syncFolder("cloud", "trip", entries, config).cachedItemCount }
+        }.awaitAll()
+        val made = engines.map { it.calls.get() }
+        assertTrue("$made", made.sum() <= 100)
+        assertEquals(listOf(60, 60), shown)
+    }
+
+    @Test
+    fun copiesOfUploadsComeFromTheFileOnThisDevice() = withRig(emptyList(), 1) {
+        manager.lookEveryMillis = 30
+        backend.putDir("cloud", "trip")
+        // Transfers don't hold these copies back, videos do.
+        scheduler.setPaused(CachePause.TRANSFER, true)
+        scheduler.setPaused(CachePause.PLAYBACK, true)
+        val originals = List(3) { upload("$it.jpg", "trip/$it.jpg") }
+        val staged = List(3) { upload("staged$it", "trip/staged$it.jpg", temporary = true) }
+        val video = upload("clip.mp4", "trip/clip.mp4", temporary = true)
+        val text = upload("notes.txt", "trip/notes.txt", temporary = true)
+        delay(200)
+        assertEquals(0, copies("trip"))
+        assertEquals("pictures are kept, the caller deletes the rest", 3, keptFiles.size)
+        assertTrue(staged.none { it.exists() } && video.exists() && text.exists())
+
+        scheduler.setPaused(CachePause.PLAYBACK, false)
+        waitFor("copies") { copies("trip") == 6 }
+        waitFor("temporary files to go") { keptFiles.isEmpty() }
+        assertTrue("files of the user stay", originals.all { it.length() == 900L })
+        assertEquals(emptyList<String>(), backend.downloadCalls)
+
+        // Files that changed on either side are not the same picture any more.
+        scheduler.setPaused(CachePause.PLAYBACK, true)
+        upload("here.jpg", "trip/here.jpg").writeBytes(ByteArray(950))
+        upload("there.jpg", "trip/there.jpg", temporary = true)
+        backend.putFile("cloud", "trip/there.jpg", ByteArray(900), System.currentTimeMillis() + 3_600_000)
+        upload("gone.jpg", "trip/gone.jpg").delete()
+        scheduler.setPaused(CachePause.PLAYBACK, false)
+        waitFor("temporary files to go") { keptFiles.isEmpty() }
+        delay(100)
+        assertEquals(6 to 0, copies("trip") to backend.downloadCalls.size)
+        // They get their copies the normal way.
+        backend.delete("cloud", "trip/clip.mp4", isDir = false)
+        scheduler.setPaused(CachePause.TRANSFER, false)
+        open("trip")
+        waitFor("the others") { copies("trip") == 9 }
+        assertEquals(3, backend.downloadCalls.size)
+        waitUntilIdle()
+        assertEquals(0, conversionsAfterRestart("trip"))
+    }
+
+    @Test
+    fun uploadsElsewhereGetNoCopies() {
+        val chosen = MediaCacheConfig(enabled = true, allRemotes = false, locations = listOf(CacheLocation("cloud", "yes")))
+        withRig(emptyList(), 1, chosen) {
+            manager.lookEveryMillis = 20
+            for (folder in listOf("yes", "no")) backend.putDir("cloud", folder)
+            assertTrue("left to the caller", upload("a.jpg", "no/a.jpg", temporary = true).exists())
+            val file = upload("b.jpg", "yes/b.jpg")
+            backend.uploadLocal(file.absolutePath, "local", "yes/c.jpg")
+            scheduler.addUploaded("local", "yes/c.jpg", file, temporary = false, isNew = true)
+            waitFor("the chosen folder") { copies("yes") == 1 }
+
+            // Switched off: what was kept is deleted, and nothing is made any more.
+            manager.lookEveryMillis = 60_000
+            upload("d.jpg", "yes/d.jpg", temporary = true)
+            assertEquals(1, keptFiles.size)
+            scheduler.updateConfig(MediaCacheConfig())
+            waitFor("temporary files to go") { keptFiles.isEmpty() }
+            manager.lookEveryMillis = 20
+            assertTrue(upload("e.jpg", "yes/e.jpg", temporary = true).exists())
+            delay(100)
+            assertEquals(1, copies("yes"))
+            assertTrue(backend.paths("local").none { ".img" in it })
+        }
+    }
+
+    @Test
+    fun theUploadQueueHandsOverPickedFilesBeforeTheyAreDeleted() = withRig(emptyList(), 5) {
+        manager.lookEveryMillis = 50
+        val names = List(20) { "$it.jpg" } + listOf("sub/deep.jpg", "notes.txt")
+        val files = names.map { UploadSourceBridge.DiscoveredFile(it, it, 700, "content://$it", lastModifiedMillis = 1_600_000_000_000L) }
+        val bridge = object : UploadSourceBridge {
+            override fun discoverSafTree(treeUriString: String) =
+                UploadSourceBridge.DiscoveredTree("Trip", listOf("sub"), files)
+            override fun discoverSafFiles(uriStrings: List<String>) = files
+            override fun copyUriToFile(uriString: String, destFile: File): Long {
+                destFile.parentFile?.mkdirs()
+                destFile.writeBytes(ByteArray(700))
+                return 700
+            }
+            override fun localStorageFile(relPath: String): File? = null
+        }
+        val queue = UploadQueueManager(
+            backend, bridge, File(workRoot, "queue"), minStagingHeadroomBytes = 0L,
+            listener = object : UploadListener {
+                override fun onUploaded(remote: String, path: String, file: File, temporary: Boolean, isNew: Boolean) =
+                    scheduler.addUploaded(remote, path, file, temporary, isNew)
+                override fun onUploadsFinished(remote: String) = scheduler.finishUploads(remote)
+            }
+        )
+        try {
+            backend.putDir("cloud", "Trip")
+            queue.onEngineReady()
+            queue.enqueueSafFolder("content://tree", "cloud", "")
+            waitFor("copies") { copies("Trip") == 20 && copies("Trip/sub") == 1 }
+            waitFor("temporary files to go") { keptFiles.isEmpty() }
+            waitFor("the end of the upload") { queue.batches.value.none { it.isActive } }
+            assertEquals(22, queue.batches.value.single().completedFiles)
+            assertEquals(emptyList<String>(), backend.downloadCalls)
+            assertEquals(21, engine.calls.get())
+            val left = File(workRoot, "queue/upload_staging").walk().filter { it.isFile }.toList()
+            assertEquals(emptyList<File>(), left)
+        } finally {
+            queue.shutdown()
+        }
+    }
+
+    @Test
+    fun pastingFromThisDeviceUsesTheFilesThatAreHere() = withRig(emptyList(), 1) {
+        for (path in listOf("Trip/1.jpg", "Trip/day 1/2.jpg", "single.jpg")) {
+            val file = File(storage, path).apply { parentFile!!.mkdirs(); writeBytes(ByteArray(800)) }
+            file.setLastModified(1_700_000_000_000L)
+            for (folder in path.split('/').dropLast(1).runningReduce { all, name -> "$all/$name" }) {
+                backend.putDir("local", folder)
+            }
+            backend.putFile("local", path, ByteArray(800))
+        }
+        backend.putDir("cloud", "in")
+        val controller = MainController(
+            backend, dispatcher = Dispatchers.Default, mediaCacheManager = manager,
+            initialMediaCacheConfig = MediaCacheConfig(enabled = true, backgroundCrawlEnabled = false)
+        )
+        try {
+            controller.start()
+            waitFor("start") { !controller.state.value.isInitializing }
+            waitFor("local files") { controller.state.value.entries.any { it.name == "single.jpg" } }
+            controller.selectAllVisible()
+            controller.copySelectionToClipboard(ClipboardMode.COPY)
+            controller.openRemote("cloud")
+            waitFor("remote") { controller.state.value.entries.any { it.name == "in" } }
+            controller.openFile(controller.state.value.entries.first { it.name == "in" })
+            waitFor("folder") { controller.state.value.currentPath == "in" }
+            controller.pasteClipboardHere()
+            waitFor("copies") { copies("in") == 1 && copies("in/Trip") == 1 && copies("in/Trip/day 1") == 1 }
+            assertEquals(emptyList<String>(), backend.downloadCalls)
+            assertTrue(storage.walk().none { it.name == ".img" })
+            assertTrue(backend.paths("local").none { ".img" in it })
+        } finally {
+            controller.dispose()
+        }
     }
 }

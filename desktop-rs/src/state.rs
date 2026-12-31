@@ -147,6 +147,17 @@ pub enum AppMessage {
     PushUndo(UndoAction),
 }
 
+/// Waits for a transfer in the engine. Returns whether it was completed.
+async fn wait_for_job(backend: &dyn RcloneBackend, id: &str) -> bool {
+    while let Ok(job) = backend.get_transfer(id).await {
+        if !matches!(job.status.as_str(), "running" | "pending") {
+            return job.status == "completed";
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+    false
+}
+
 /// The names in a folder in lower case, `None` when it can't be read.
 async fn names_in(backend: &dyn RcloneBackend, remote: &str, folder: &str) -> Option<HashSet<String>> {
     let entries = backend.list(remote, folder).await.ok()?;
@@ -1853,7 +1864,7 @@ impl DesktopAppState {
             let _waiting = scheduler.begin_file_operation(paths).await;
             let folders = cb.items.iter().filter(|item| is_cut && item.entry.is_dir);
             let folders = folders.map(|item| (item.remote.clone(), item.entry.path.clone())).collect();
-            let mut job_ids = Vec::new();
+            let mut jobs = Vec::new();
             let mut started = 0usize;
             let mut first_err = None;
             let mut moved_undo: Vec<(String, String, String, String, bool)> = Vec::new();
@@ -1889,7 +1900,8 @@ impl DesktopAppState {
                 {
                     Ok(job) => {
                         started += 1;
-                        job_ids.push(job.id);
+                        let from = (item.remote == "local").then(|| item.entry.path.clone());
+                        jobs.push((job.id, from, dst_path.clone()));
                         if !is_new {
                             continue;
                         }
@@ -1934,20 +1946,20 @@ impl DesktopAppState {
                     AppMessage::Status(format!("Started {} background {} job(s)", started, op)),
                 );
             }
-            if let Ok(jobs) = backend.list_transfers().await {
-                Self::emit_from(&tx, &notify, AppMessage::TransfersLoaded(jobs));
+            if let Ok(transfers) = backend.list_transfers().await {
+                Self::emit_from(&tx, &notify, AppMessage::TransfersLoaded(transfers));
             }
             Self::emit_from(&tx, &notify, AppMessage::RefreshDirectory);
 
             // The jobs run in the engine. The media cache stays away until they are done.
-            for id in job_ids {
-                while let Ok(job) = backend.get_transfer(&id).await {
-                    if !matches!(job.status.as_str(), "running" | "pending") {
-                        break;
-                    }
-                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            for (id, from, to) in jobs {
+                let is_done = wait_for_job(&*backend, &id).await;
+                // Files that were moved are not here any more.
+                if let Some(from) = from.filter(|_| is_done && !is_cut) {
+                    scheduler.add_uploaded_from_storage(&from, &dst_remote, &to).await;
                 }
             }
+            scheduler.finish_uploads(&dst_remote);
             if started > 0 {
                 Self::emit_from(&tx, &notify, AppMessage::RefreshDirectory);
             }
@@ -2398,6 +2410,7 @@ impl DesktopAppState {
         );
 
         let backend = Arc::clone(&self.backend);
+        let cache = Arc::clone(&self.media_cache_scheduler);
         let tx = self.tx.clone();
         let notify = self.on_notify.clone();
         let limit = match snapshot.direction {
@@ -2405,8 +2418,10 @@ impl DesktopAppState {
             TransferBatchDirection::Download => Arc::clone(&self.parallel_downloads),
         };
         self.rt.spawn(async move {
-            Self::execute_desktop_batch(backend, tx, notify, snapshot, pause_flag, cancel_flag, limit)
-                .await;
+            Self::execute_desktop_batch(
+                backend, cache, tx, notify, snapshot, pause_flag, cancel_flag, limit,
+            )
+            .await;
         });
     }
 
@@ -2458,6 +2473,7 @@ impl DesktopAppState {
     /// Transfers the files of a batch, up to `limit` at once.
     async fn execute_desktop_batch(
         backend: Arc<dyn RcloneBackend>,
+        media_cache: Arc<PriorityMediaCacheScheduler>,
         tx: mpsc::UnboundedSender<AppMessage>,
         notify: Option<Arc<dyn Fn() + Send + Sync>>,
         mut batch: DesktopTransferBatch,
@@ -2480,6 +2496,11 @@ impl DesktopAppState {
         // than the transfer, so there are fewer updates then.
         let pause = std::time::Duration::from_millis((100 + batch.items.len() as u64 / 20).min(2000));
         let mut shown: Option<std::time::Instant> = None;
+        let dst_remote = batch.dst_remote.clone();
+        let add_to_cache = |item: &DesktopBatchItem, is_new: bool| {
+            let file = PathBuf::from(&item.source_local_path);
+            media_cache.add_uploaded(&dst_remote, &item.remote_path, file, is_new);
+        };
         let stopping =
             || cancel_flag.load(Ordering::Relaxed) || pause_flag.load(Ordering::Relaxed);
 
@@ -2493,6 +2514,9 @@ impl DesktopAppState {
                 let idx = next;
                 next += 1;
                 if batch.items[idx].status == TransferBatchItemStatus::Completed {
+                    if batch.only_changed {
+                        add_to_cache(&batch.items[idx], false);
+                    }
                     continue;
                 }
                 let item = &mut Arc::make_mut(&mut batch.items)[idx];
@@ -2562,6 +2586,9 @@ impl DesktopAppState {
                     let item = &mut Arc::make_mut(&mut batch.items)[idx];
                     match res {
                         Ok(moved) => {
+                            if !is_download {
+                                add_to_cache(item, moved.is_some());
+                            }
                             item.status = TransferBatchItemStatus::Completed;
                             batch.completed_files += 1;
                             batch.completed_bytes += if item.size_bytes > 0 {
@@ -2602,6 +2629,9 @@ impl DesktopAppState {
                 Self::show_active_files(&mut batch, &in_flight, pres_verb);
                 Self::emit_from(&tx, &notify, AppMessage::BatchUpdated(batch.clone()));
             }
+        }
+        if !is_download {
+            media_cache.finish_uploads(&dst_remote);
         }
         // Only left over when a transfer task crashed.
         for idx in in_flight.into_keys() {
@@ -2766,6 +2796,7 @@ impl DesktopAppState {
         let limit = Arc::clone(&self.parallel_uploads);
 
         let backend = Arc::clone(&self.backend);
+        let cache = Arc::clone(&self.media_cache_scheduler);
         let tx = self.tx.clone();
         let notify = self.on_notify.clone();
 
@@ -2859,8 +2890,10 @@ impl DesktopAppState {
             prepared.status_detail = format!("Uploading 0/{} file(s)…", prepared.total_files);
             Self::emit_from(&tx, &notify, AppMessage::BatchUpdated(prepared.clone()));
 
-            Self::execute_desktop_batch(backend, tx, notify, prepared, pause_flag, cancel_flag, limit)
-                .await;
+            Self::execute_desktop_batch(
+                backend, cache, tx, notify, prepared, pause_flag, cancel_flag, limit,
+            )
+            .await;
         });
     }
 
@@ -2893,12 +2926,14 @@ impl DesktopAppState {
         let dst_remote = self.current_remote.clone();
         let dst_dir = self.current_path.clone();
         let backend = Arc::clone(&self.backend);
+        let cache = Arc::clone(&self.media_cache_scheduler);
         let tx = self.tx.clone();
         let notify = self.on_notify.clone();
         let op = if dst_remote != "local" { "upload" } else { "copy" };
 
         self.rt.spawn(async move {
             let mut started = 0usize;
+            let mut jobs = Vec::new();
             let mut first_err = None;
             for entry in entries {
                 let dst_path = join_path(&dst_dir, &entry.name);
@@ -2916,7 +2951,10 @@ impl DesktopAppState {
                     )
                     .await
                 {
-                    Ok(_) => started += 1,
+                    Ok(job) => {
+                        started += 1;
+                        jobs.push((job.id, entry.path, dst_path));
+                    }
                     Err(err) => {
                         if first_err.is_none() {
                             first_err = Some(err.to_string());
@@ -2936,10 +2974,17 @@ impl DesktopAppState {
                     )),
                 );
             }
-            if let Ok(jobs) = backend.list_transfers().await {
-                Self::emit_from(&tx, &notify, AppMessage::TransfersLoaded(jobs));
+            if let Ok(transfers) = backend.list_transfers().await {
+                Self::emit_from(&tx, &notify, AppMessage::TransfersLoaded(transfers));
             }
             Self::emit_from(&tx, &notify, AppMessage::RefreshDirectory);
+
+            for (id, from, to) in jobs {
+                if wait_for_job(&*backend, &id).await {
+                    cache.add_uploaded_from_storage(&from, &dst_remote, &to).await;
+                }
+            }
+            cache.finish_uploads(&dst_remote);
         });
     }
 
@@ -3022,6 +3067,7 @@ impl DesktopAppState {
         let limit = Arc::clone(&self.parallel_downloads);
 
         let backend = Arc::clone(&self.backend);
+        let cache = Arc::clone(&self.media_cache_scheduler);
         let tx = self.tx.clone();
         let notify = self.on_notify.clone();
 
@@ -3123,6 +3169,7 @@ impl DesktopAppState {
 
             Self::execute_desktop_batch(
                 backend,
+                cache,
                 tx,
                 notify,
                 prepared,

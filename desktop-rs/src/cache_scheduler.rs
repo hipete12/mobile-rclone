@@ -2,18 +2,26 @@
 //!
 //! One loop looks through folders and counts what has to be converted, a second one converts. The
 //! open folder always goes first. File operations, transfers and videos pause both.
+//!
+//! A third loop makes the copies of pictures that are being uploaded from this device, from the files
+//! that are here. It doesn't wait for transfers.
 
-use crate::helpers::{is_inside_media_cache_path, should_background_crawl_dir};
+use crate::helpers::{
+    is_image_entry, is_inside_media_cache_path, join_path, parent_path, should_background_crawl_dir,
+};
 use crate::media_cache::{
-    is_same_or_below, now_millis, FileOperationGuard, FolderMediaCacheManager, FolderPlan, Planned,
+    is_media_file, is_same_or_below, now_millis, FileOperationGuard, FolderMediaCacheManager, FolderPlan,
+    Planned,
 };
 use crate::models::{
     BackgroundCacheStatus, CachePause, FileEntry, FolderCacheStatus, MediaCacheConfig,
     MediaCacheManifest,
 };
-use std::collections::{BTreeSet, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 use tokio::runtime::Handle;
 use tokio::sync::Notify;
 
@@ -54,6 +62,13 @@ struct Running {
     stop: Arc<AtomicBool>,
 }
 
+/// A folder with pictures that were uploaded from this device.
+struct Uploaded {
+    since: Instant,
+    /// No more files are coming.
+    complete: bool,
+}
+
 #[derive(Default)]
 struct State {
     config: MediaCacheConfig,
@@ -70,6 +85,10 @@ struct State {
     scanning: Option<Task>,
     ready: VecDeque<(Task, FolderPlan)>,
     running: Option<Running>,
+    /// By remote and path.
+    uploaded: BTreeMap<(String, String), Uploaded>,
+    /// Ends the work on a folder with uploaded pictures.
+    stop_uploaded: Option<Arc<AtomicBool>>,
     /// Folders found in this session, so that none is looked through twice.
     seen: HashSet<String>,
     processed: usize,
@@ -130,6 +149,17 @@ impl State {
         if let Some(running) = self.running.as_ref().filter(|r| which(&r.task)) {
             running.stop.store(true, Ordering::SeqCst);
         }
+    }
+
+    fn stop_uploaded(&self) {
+        if let Some(stop) = &self.stop_uploaded {
+            stop.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// Copies of uploaded pictures are made while files are transferred, that is what they are for.
+    fn uploaded_paused(&self) -> bool {
+        self.file_operations > 0 || self.pauses.iter().any(|p| *p != CachePause::Transfer)
     }
 
     /// Takes waiting folders out. Returns how many of their files were counted.
@@ -279,7 +309,10 @@ impl Shared {
                 if let Some(entries) = &entries {
                     st.enqueue_children(&task, entries);
                 }
-                if let Planned::Work(plan) = planned {
+                if let Planned::Work(mut plan) = planned {
+                    if !current.opened && task.refresh_before.is_none() {
+                        plan.shuffle();
+                    }
                     st.total += plan.files();
                     let task =
                         Task { counted: plan.files(), entries: None, opened: current.opened, ..task };
@@ -325,6 +358,60 @@ impl Shared {
             (self.on_folder_status)(task.remote.clone(), task.path.clone(), status.clone());
         }
         Some((listed, planned))
+    }
+
+    /// Makes copies of the pictures that are uploaded, a while after the first one of a folder has
+    /// arrived and again when all of them have.
+    async fn upload_loop(&self) {
+        loop {
+            let changed = self.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            let every = self.manager.look_every();
+            // `None` when only a change can bring new work.
+            let mut wait = None;
+            let next = {
+                let mut st = self.state.lock().unwrap();
+                if st.shutdown {
+                    return;
+                }
+                let ready = |u: &Uploaded| u.complete || u.since.elapsed() >= every;
+                let found = st.uploaded.iter().find(|(_, u)| ready(u)).map(|(k, _)| k.clone());
+                match found.filter(|_| st.active() && !st.uploaded_paused()) {
+                    Some(key) => {
+                        let complete = st.uploaded.remove(&key).is_some_and(|u| u.complete);
+                        let stop = Arc::new(AtomicBool::new(false));
+                        st.stop_uploaded = Some(Arc::clone(&stop));
+                        Some((key, complete, stop, st.config.clone()))
+                    }
+                    None => {
+                        let left = st.uploaded.values().map(|u| every.saturating_sub(u.since.elapsed()));
+                        wait = left.filter(|t| !t.is_zero()).min();
+                        None
+                    }
+                }
+            };
+            let Some((key, complete, stop, config)) = next else {
+                match wait {
+                    Some(time) => drop(tokio::time::timeout(time, changed).await),
+                    None => changed.await,
+                }
+                continue;
+            };
+            let (remote, path) = &key;
+            let mut on_manifest = |manifest| {
+                (self.on_manifest)(remote.clone(), path.clone(), manifest);
+            };
+            let done =
+                self.manager.cache_uploaded(remote, path, &config, &stop, &mut on_manifest).await;
+            let mut st = self.state.lock().unwrap();
+            st.stop_uploaded = None;
+            // Interrupted, for example by a video.
+            if !done && stop.load(Ordering::SeqCst) && st.active() && st.config.covers(remote, path) {
+                let again = Uploaded { since: Instant::now(), complete };
+                st.uploaded.entry(key).or_insert(again).complete |= complete;
+            }
+        }
     }
 
     async fn convert_loop(&self) {
@@ -407,7 +494,9 @@ impl PriorityMediaCacheScheduler {
         let first = self.shared.update(|st| !std::mem::replace(&mut st.started, true));
         if first {
             let shared = Arc::clone(&self.shared);
-            self.rt.spawn(async move { tokio::join!(shared.scan_loop(), shared.convert_loop()) });
+            self.rt.spawn(async move {
+                tokio::join!(shared.scan_loop(), shared.convert_loop(), shared.upload_loop())
+            });
         }
     }
 
@@ -433,7 +522,9 @@ impl PriorityMediaCacheScheduler {
             // The folder in work continues with the new settings.
             if (MediaCacheConfig { parallel_jobs: cfg.parallel_jobs, ..old }) != cfg {
                 st.stop_running(|_| true);
+                st.stop_uploaded();
             }
+            st.uploaded.retain(|(remote, path), _| cfg.covers(remote, path));
         });
         if cfg.enabled {
             self.start();
@@ -527,6 +618,57 @@ impl PriorityMediaCacheScheduler {
         self.start();
     }
 
+    /// Call this when a file from this device has arrived on a remote. If it is a picture, its copy is
+    /// made soon, without downloading it. `is_new` is false for files that were there already.
+    pub fn add_uploaded(&self, remote: &str, path: &str, local_file: PathBuf, is_new: bool) {
+        let path = path.trim_matches('/');
+        let folder = parent_path(path).trim_matches('/').to_string();
+        if is_inside_media_cache_path(path) {
+            return;
+        }
+        {
+            let st = self.shared.state.lock().unwrap();
+            if !st.config.enabled || !st.config.covers(remote, &folder) {
+                return;
+            }
+        }
+        if !is_media_file(&local_file) {
+            return;
+        }
+        let is_picture = is_image_entry(&FileEntry {
+            name: path.rsplit('/').next().unwrap_or_default().to_string(),
+            size: 1,
+            ..Default::default()
+        });
+        self.shared.manager.add_local_copy(remote, path, local_file);
+        if is_new && is_picture {
+            self.shared.update(|st| {
+                let new = Uploaded { since: Instant::now(), complete: false };
+                st.uploaded.entry((remote.to_string(), folder)).or_insert(new);
+            });
+            self.start();
+        }
+    }
+
+    /// The same for a file or folder of the local storage that was copied to `path`.
+    pub async fn add_uploaded_from_storage(&self, storage_path: &str, remote: &str, path: &str) {
+        let (manager, from) = (Arc::clone(&self.shared.manager), storage_path.to_string());
+        let files = tokio::task::spawn_blocking(move || manager.local_media(&from)).await;
+        for (inside, file) in files.unwrap_or_default() {
+            let to = if inside.is_empty() { path.to_string() } else { join_path(path, &inside) };
+            self.add_uploaded(remote, &to, file, true);
+        }
+    }
+
+    /// Nothing more is uploaded to this remote for now.
+    pub fn finish_uploads(&self, remote: &str) {
+        self.shared.update(|st| {
+            for ((to, _), folder) in &mut st.uploaded {
+                folder.complete |= to == remote;
+            }
+        });
+    }
+
     /// Waits or goes on, for example while files are uploaded.
     pub fn set_paused(&self, reason: CachePause, paused: bool) {
         let known = self.shared.state.lock().unwrap().pauses.contains(&reason);
@@ -537,6 +679,9 @@ impl PriorityMediaCacheScheduler {
             if paused {
                 st.pauses.insert(reason);
                 st.stop_running(|_| true);
+                if st.uploaded_paused() {
+                    st.stop_uploaded();
+                }
             } else {
                 st.pauses.remove(&reason);
             }
@@ -550,6 +695,7 @@ impl PriorityMediaCacheScheduler {
         self.shared.update(|st| {
             st.file_operations += 1;
             st.stop_running(|_| true);
+            st.stop_uploaded();
             let affected = |remote: &str, path: &str| {
                 paths.iter().any(|(r, p)| r == remote && is_same_or_below(path, p))
             };
@@ -572,6 +718,8 @@ impl PriorityMediaCacheScheduler {
         st.scanning = None;
         st.seen.clear();
         st.stop_running(|_| true);
+        st.uploaded.clear();
+        st.stop_uploaded();
         st.processed = 0;
         st.total = 0;
     }
@@ -599,6 +747,7 @@ impl Drop for PriorityMediaCacheScheduler {
         if let Ok(mut st) = self.shared.state.lock() {
             st.shutdown = true;
             st.stop_running(|_| true);
+            st.stop_uploaded();
         }
         self.shared.changed.notify_waiters();
     }
