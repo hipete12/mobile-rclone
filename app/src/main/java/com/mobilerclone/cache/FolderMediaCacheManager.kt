@@ -10,6 +10,7 @@ import java.security.MessageDigest
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.abs
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -49,15 +50,25 @@ class FolderPlan internal constructor(
     internal val existingFiles: Set<String>,
     /** Records known when the plan was made. */
     internal val known: Map<String, CachedMediaEntry>,
-    internal val madeAt: Long = System.nanoTime()
+    internal val madeAt: Long = System.nanoTime(),
+    /** Doesn't begin at the top. */
+    internal val anywhere: Boolean = false
 ) {
     val files: Int get() = diff.toProcess.size
 
-    /** For folders that nobody looks at, so that several clients rarely take the same files. */
-    internal fun mixed() = with(FolderMediaCacheManager.mixed(diff.toProcess))
+    /**
+     * For folders that nobody looks at. It doesn't begin at the top then, so that another client that
+     * works on the same folder rarely takes the same files.
+     */
+    internal fun beginAnywhere(files: List<FileEntry> = diff.toProcess) = FolderPlan(
+        remote, path, diff.copy(toProcess = files), refreshBefore, firstMedia, existingFiles, known, madeAt,
+        anywhere = true
+    )
 
-    internal fun with(files: List<FileEntry>) =
-        FolderPlan(remote, path, diff.copy(toProcess = files), refreshBefore, firstMedia, existingFiles, known, madeAt)
+    /** Whether a file got its copy after the plan was made, here or from another client. */
+    internal fun isNews(entry: FileEntry, record: CachedMediaEntry) =
+        record.describes(entry) && record != known[entry.name] &&
+            (refreshBefore == null || record.updatedAtMillis >= refreshBefore)
 }
 
 data class RunOutcome(
@@ -516,22 +527,45 @@ class FolderMediaCacheManager(
                 var savedAt = System.nanoTime()
                 // The plan may have waited for a long time.
                 var lookedAt = plan.madeAt
-                var inOrder = true
-                var waiting = ArrayDeque(plan.diff.toProcess)
+                // Also after saving the manifest: every time if somebody else is here, and less and
+                // less often if not. Of two manifests that are saved at the same time only one
+                // remains, so the manifest alone doesn't tell what the others did.
+                val saves = AtomicInteger()
+                val hasSaved = AtomicBoolean()
+                val waiting = WorkQueue(plan.diff.toProcess, plan.anywhere)
                 fun mustStop() = stop.get() || run.revoked || plan.remote in readOnlyRemotes
                 coroutineScope {
-                    while (waiting.isNotEmpty()) {
-                        if (!mustStop() && System.nanoTime() - lookedAt >= lookEvery) {
-                            takeOver(folder, plan, cfg, onManifestUpdated)
-                            lookedAt = System.nanoTime()
-                        }
-                        if (inOrder && folder.shared) {
-                            inOrder = false
-                            waiting = ArrayDeque(mixed(waiting))
-                        }
-                        val entry = waiting.removeFirst()
+                    while (waiting.size > 0) {
                         jobs.acquire()
-                        if (mustStop()) {
+                        val entry = try {
+                            if (mustStop()) null else {
+                                // What other clients did may be known now.
+                                var hasNews = hasSaved.getAndSet(false)
+                                val lookNow = hasNews && (folder.shared || saves.get().countOneBits() == 1)
+                                if (lookNow || System.nanoTime() - lookedAt >= lookEvery) {
+                                    takeOver(folder, plan, cfg, onManifestUpdated)
+                                    lookedAt = System.nanoTime()
+                                    hasNews = true
+                                }
+                                if (hasNews && (folder.shared || plan.anywhere)) {
+                                    waiting.spread()
+                                    val records = manifestsByFolder[key]?.entries.orEmpty()
+                                    val done = waiting.dropDone { file ->
+                                        records[file.name]?.let { plan.isNews(file, it) } == true
+                                    }
+                                    if (done > 0) results.withLock {
+                                        processed += done
+                                        repeat(done) { onFile() }
+                                        onProgress(status(syncing = true))
+                                    }
+                                }
+                                waiting.take()
+                            }
+                        } catch (e: Throwable) {
+                            jobs.release()
+                            throw e
+                        }
+                        if (entry == null) {
                             jobs.release()
                             break
                         }
@@ -567,10 +601,13 @@ class FolderMediaCacheManager(
                                 processed++
                                 onFile()
                                 onProgress(status(syncing = true))
-                                if (unsaved >= SAVE_EVERY || unsaved > 0 && System.nanoTime() - savedAt >= lookEvery) {
+                                val saveAfter = saveAfter(saves.get(), folder.shared, waiting.size)
+                                if (unsaved >= saveAfter || unsaved > 0 && System.nanoTime() - savedAt >= lookEvery) {
                                     saveManifest(folder, removed, witness)
                                     unsaved = 0
                                     savedAt = System.nanoTime()
+                                    saves.incrementAndGet()
+                                    hasSaved.set(true)
                                 }
                             }
                         }
@@ -705,7 +742,7 @@ class FolderMediaCacheManager(
             RcloneConfigHelper.isImageEntry(it) && localCopy(remote, it) != null
         }
         if (here.isEmpty()) return true
-        return runPlan(plan.with(mixed(here)), config, stop, onManifestUpdated).left == 0
+        return runPlan(plan.beginAnywhere(here), config, stop, onManifestUpdated).left == 0
     }
 
     /** Brings `.img` of one folder up to date: plans the work and does it. */
@@ -1000,11 +1037,7 @@ class FolderMediaCacheManager(
         cfg: MediaCacheConfig
     ): CachedMediaEntry? {
         val current = getCachedEntry(plan.remote, plan.path, entry.name)
-        if (current != null && current.describes(entry) && current != plan.known[entry.name] &&
-            (plan.refreshBefore == null || current.updatedAtMillis >= plan.refreshBefore)
-        ) {
-            return null
-        }
+        if (current != null && plan.isNews(entry, current)) return null
         val record = if (RcloneConfigHelper.isImageEntry(entry)) {
             processImageEntry(folder, entry, cfg)
         } else {
@@ -1277,13 +1310,13 @@ class FolderMediaCacheManager(
             )
         }
 
-        /**
-         * Mixes the files, pictures stay in front of videos. Another client that works on the same
-         * folder then rarely takes the same ones.
-         */
-        internal fun mixed(files: List<FileEntry>): List<FileEntry> {
-            val (pictures, videos) = files.partition { RcloneConfigHelper.isImageEntry(it) }
-            return pictures.shuffled() + videos.shuffled()
+        /** After how many new copies the manifest is saved. */
+        private fun saveAfter(saves: Int, isShared: Boolean, waiting: Int) = when {
+            // The fewer are left, the easier it is that two clients take the same one.
+            isShared -> (waiting / 8).coerceIn(1, SAVE_EVERY)
+            // Soon, to find out whether somebody else is here. The last one of these is any file.
+            saves == 0 -> WorkQueue.PICK_ANY_EVERY
+            else -> SAVE_EVERY
         }
 
         /** To tell from its name what kind of file it is. */

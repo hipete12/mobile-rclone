@@ -927,6 +927,8 @@ class FolderMediaCacheManagerTest {
             assertEquals("nothing is deleted or added", first, paths)
 
             // Refreshing makes everything again, in all levels, and removes the old format.
+            // Copies from the same millisecond would count as new.
+            delay(5)
             scheduler.updateConfig(jpeg)
             scheduler.refreshFolder("cloud", "a")
             waitFor("refresh") { paths.count { it.endsWith(".jpg.jpg") } == 5 }
@@ -1069,6 +1071,34 @@ class FolderMediaCacheManagerTest {
         val made = engines.map { it.calls.get() }
         assertTrue("$made", made.sum() <= 100)
         assertEquals(listOf(60, 60), shown)
+    }
+
+    @Test
+    fun twoClientsThatStartTogetherHardlyMakeCopiesTwice() = runBlocking {
+        val config = MediaCacheConfig(enabled = true, parallelJobs = 1)
+        // Every picture takes equally long, and it is over before they look because of the time.
+        val made = List(8) { n ->
+            CoroutineScope(Dispatchers.IO).async {
+                val rig = CacheRig(numbered("trip", 120), 1, config)
+                try {
+                    val entries = rig.backend.list("cloud", "trip")
+                    val meeting = Meeting()
+                    val engines = List(2) { SlowEngine(3, meeting) }
+                    val shown = engines.mapIndexed { i, engine ->
+                        val root = File(rig.workRoot, "pair$n-$i")
+                        val client = FolderMediaCacheManager(rig.backend, engine, root, ioDispatcher = Dispatchers.IO)
+                        client.setParallelJobs(1)
+                        async { client.syncFolder("cloud", "trip", entries, config).cachedItemCount }
+                    }.awaitAll()
+                    assertEquals(listOf(120, 120), shown)
+                    engines.sumOf { it.calls.get() }
+                } finally {
+                    rig.close()
+                }
+            }
+        }.awaitAll()
+        // 120 is the least. It was much more when they only took the files in a mixed order.
+        assertTrue("$made", made.average() <= 138)
     }
 
     @Test
