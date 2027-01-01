@@ -17,7 +17,8 @@ use crate::models::{
     BackgroundCacheStatus, CachePause, FileEntry, FolderCacheStatus, MediaCacheConfig,
     MediaCacheManifest,
 };
-use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -45,12 +46,35 @@ struct Task {
     entries: Option<Vec<FileEntry>>,
     /// Files of this folder that are part of the total already.
     counted: usize,
+    /// Part of a look through everything in a chosen place. Also done when the setting for the
+    /// folders around the open one is off.
+    thorough: bool,
 }
 
+/// Shortcuts on some storages can lead back to a folder further up.
+const MAX_DEPTH: usize = 40;
+
 impl Task {
+    /// Only done because a folder near it was opened.
+    fn is_extra(&self) -> bool {
+        !self.opened && !self.thorough && self.refresh_before.is_none()
+    }
+
     fn key(&self) -> String {
         folder_key(&self.remote, &self.path)
     }
+}
+
+/// Changes when files or folders in a folder do.
+fn look_of(entries: &[FileEntry]) -> u64 {
+    // In any order.
+    entries.iter().fold(entries.len() as u64, |all, e| {
+        let mut hasher = DefaultHasher::new();
+        // Small copies and shared results change the date of their folder.
+        let time = if e.is_dir { 0 } else { e.mod_time_millis };
+        (&e.name, e.size.max(0), time, e.is_dir).hash(&mut hasher);
+        all.wrapping_add(hasher.finish())
+    })
 }
 
 fn folder_key(remote: &str, path: &str) -> String {
@@ -91,6 +115,11 @@ struct State {
     stop_uploaded: Option<Arc<AtomicBool>>,
     /// Folders found in this session, so that none is looked through twice.
     seen: HashSet<String>,
+    /// Folders where everything was done, and how they looked then. As long as they look the same,
+    /// the next thorough look needs nothing but the list of their files.
+    complete: HashMap<String, u64>,
+    /// What went wrong since the last time somebody asked.
+    problems: VecDeque<String>,
     processed: usize,
     total: usize,
     last_status: BackgroundCacheStatus,
@@ -144,6 +173,11 @@ impl State {
         self.total = self.total.saturating_sub(files).max(self.processed);
     }
 
+    fn add_problem(&mut self, problem: String) {
+        self.problems.truncate(99);
+        self.problems.push_front(problem);
+    }
+
     /// Ends the conversion that is running after its current files.
     fn stop_running(&self, which: impl Fn(&Task) -> bool) {
         if let Some(running) = self.running.as_ref().filter(|r| which(&r.task)) {
@@ -187,13 +221,14 @@ impl State {
     }
 
     fn enqueue_children(&mut self, parent: &Task, entries: &[FileEntry]) {
-        // A refresh covers all levels. Other folders are only followed to a certain depth.
+        // A refresh and a thorough look cover all levels. Other folders are only followed to a certain depth.
         let refresh = parent.refresh_before;
-        if refresh.is_none() && !self.config.background_crawl_enabled {
+        let all_levels = refresh.is_some() || parent.thorough;
+        if !all_levels && !self.config.background_crawl_enabled || parent.depth >= MAX_DEPTH {
             return;
         }
         let depth = parent.depth + 1;
-        let checked_depth = if refresh.is_some() { 1 } else { depth };
+        let checked_depth = if all_levels { 1 } else { depth };
         let mut dirs: Vec<&FileEntry> =
             entries.iter().filter(|e| should_background_crawl_dir(e, checked_depth)).collect();
         dirs.sort_by_key(|e| e.name.to_ascii_lowercase());
@@ -223,6 +258,7 @@ impl State {
                 refresh_before: refresh,
                 entries: None,
                 counted,
+                thorough: parent.thorough,
             });
         }
         if refresh.is_some() {
@@ -300,14 +336,27 @@ impl Shared {
             Some((task, st.config.clone()))
         };
         while let Some((task, config)) = self.next(take).await {
-            let found = self.scan(&task, &config).await;
+            let known = self.state.lock().unwrap().complete.get(&task.key()).copied();
+            let found = self.scan(&task, &config, known).await;
+            if task.thorough && !matches!(found, Ok((_, Planned::Work(_)))) {
+                // Nobody is looking at it, and there can be a lot of folders.
+                self.manager.forget_manifest(&task.remote, &task.path);
+            }
             self.update(|st| {
                 // The task was taken back while it was being looked at.
                 let Some(current) = st.scanning.take() else { return };
                 st.uncount(task.counted);
-                let Some((entries, planned)) = found else { return };
+                let (entries, planned) = match found {
+                    Ok(found) => found,
+                    Err(problem) => return st.add_problem(problem),
+                };
                 if let Some(entries) = &entries {
                     st.enqueue_children(&task, entries);
+                    if task.thorough {
+                        if let Planned::Done(FolderCacheStatus { last_error: None, read_only_skipped: false, .. }) = &planned {
+                            st.complete.insert(task.key(), look_of(entries));
+                        }
+                    }
                 }
                 if let Planned::Work(mut plan) = planned {
                     if !current.opened && task.refresh_before.is_none() {
@@ -330,15 +379,22 @@ impl Shared {
         &self,
         task: &Task,
         config: &MediaCacheConfig,
-    ) -> Option<(Option<Vec<FileEntry>>, Planned)> {
+        known: Option<u64>,
+    ) -> Result<(Option<Vec<FileEntry>>, Planned), String> {
         if self.manager.is_local_storage(&task.remote).await {
-            return None;
+            return Err(format!("{}: files on this device are never cached", task.remote));
         }
         let listed = match task.entries {
             Some(_) => None,
-            None => Some(self.manager.backend().list(&task.remote, &task.path).await.ok()?),
+            None => {
+                let listed = self.manager.backend().list(&task.remote, &task.path).await;
+                Some(listed.map_err(|e| format!("{}:{}: {e}", task.remote, task.path))?)
+            }
         };
-        let entries = listed.as_ref().or(task.entries.as_ref())?;
+        let entries = listed.as_ref().or(task.entries.as_ref()).map_or(&[][..], Vec::as_slice);
+        if task.thorough && task.refresh_before.is_none() && known == Some(look_of(entries)) {
+            return Ok((listed, Planned::Done(FolderCacheStatus::default())));
+        }
         let mut on_manifest = |manifest| {
             (self.on_manifest)(task.remote.clone(), task.path.clone(), manifest);
         };
@@ -357,7 +413,7 @@ impl Shared {
         if let Planned::Done(status) = &planned {
             (self.on_folder_status)(task.remote.clone(), task.path.clone(), status.clone());
         }
-        Some((listed, planned))
+        Ok((listed, planned))
     }
 
     /// Makes copies of the pictures that are uploaded, a while after the first one of a folder has
@@ -443,8 +499,16 @@ impl Shared {
                 .manager
                 .run_plan(&plan, &config, &stop, &mut on_manifest, &mut on_progress, &on_file)
                 .await;
+            let is_thorough =
+                self.state.lock().unwrap().running.as_ref().is_some_and(|r| r.task.thorough);
+            if is_thorough {
+                self.manager.forget_manifest(&plan.remote, &plan.path);
+            }
             self.update(|st| {
                 let Some(Running { task, stop }) = st.running.take() else { return };
+                if let Some(error) = outcome.status.last_error {
+                    st.add_problem(format!("{}:{}: {error}", task.remote, task.path));
+                }
                 let key = task.key();
                 let waits = st.queue.iter().chain(&st.open).any(|t| t.key() == key);
                 let again = outcome.left > 0
@@ -453,9 +517,7 @@ impl Shared {
                     && !waits
                     && st.active()
                     && st.config.covers(&task.remote, &task.path)
-                    && (task.opened
-                        || task.refresh_before.is_some()
-                        || st.config.background_crawl_enabled);
+                    && (!task.is_extra() || st.config.background_crawl_enabled);
                 if again {
                     // Looked at again, because the folder may have changed until its next turn.
                     let task = Task { counted: outcome.left, retry: false, ..task };
@@ -516,11 +578,12 @@ impl PriorityMediaCacheScheduler {
                 st.drop_waiting(|t| !cfg.covers(&t.remote, &t.path));
             }
             if !cfg.background_crawl_enabled {
-                st.drop_waiting(|t| !t.opened && t.refresh_before.is_none());
-                st.stop_running(|t| !t.opened && t.refresh_before.is_none());
+                st.drop_waiting(Task::is_extra);
+                st.stop_running(Task::is_extra);
             }
             // The folder in work continues with the new settings.
             if (MediaCacheConfig { parallel_jobs: cfg.parallel_jobs, ..old }) != cfg {
+                st.complete.clear();
                 st.stop_running(|_| true);
                 st.stop_uploaded();
             }
@@ -550,7 +613,7 @@ impl PriorityMediaCacheScheduler {
             let counted = st.take_waiting(|t| t.key() == key);
             // The folder that was open before waits in the queue, or is dropped.
             if let Some(before) = st.open.take() {
-                if st.config.background_crawl_enabled || before.refresh_before.is_some() {
+                if st.config.background_crawl_enabled || before.thorough || before.refresh_before.is_some() {
                     st.queue.push_front(before);
                 } else {
                     st.uncount(before.counted);
@@ -566,8 +629,8 @@ impl PriorityMediaCacheScheduler {
                 scanning.opened = false;
             }
             if !st.config.background_crawl_enabled {
-                st.drop_waiting(|t| t.refresh_before.is_none());
-                st.stop_running(|t| t.refresh_before.is_none());
+                st.drop_waiting(Task::is_extra);
+                st.stop_running(Task::is_extra);
             }
             st.stop_running(|t| t.key() == key);
 
@@ -582,6 +645,7 @@ impl PriorityMediaCacheScheduler {
                 refresh_before,
                 entries: Some(entries.to_vec()),
                 counted,
+                thorough: false,
             };
             st.enqueue_children(&task, entries);
             if st.config.covers(remote, &path) {
@@ -613,9 +677,58 @@ impl PriorityMediaCacheScheduler {
                 refresh_before: Some(now_millis()),
                 entries: None,
                 counted,
+                thorough: false,
             });
         });
         self.start();
+    }
+
+    /// Looks through a folder and everything below it for files without a small copy. Unlike with
+    /// [`Self::open_folder`], there is no limit to how deep.
+    pub fn look_through(&self, remote: &str, path: &str) {
+        let path = path.trim_matches('/').to_string();
+        let key = folder_key(remote, &path);
+        self.shared.update(|st| {
+            st.stopped = false;
+            st.begin_session();
+            st.seen.retain(|seen| {
+                let (r, p) = seen.split_once("::").unwrap_or((seen, ""));
+                r != remote || !is_same_or_below(p, &path)
+            });
+            let waits = st.queue.iter().chain(&st.open).chain(&st.scanning).any(|t| t.key() == key);
+            st.seen.insert(key.clone());
+            if !waits {
+                st.queue.push_back(Task {
+                    remote: remote.to_string(),
+                    path: path.clone(),
+                    depth: 0,
+                    opened: false,
+                    retry: false,
+                    refresh_before: None,
+                    entries: None,
+                    counted: 0,
+                    thorough: true,
+                });
+            }
+        });
+        self.start();
+    }
+
+    /// Nothing is being done and nothing waits.
+    pub fn is_idle(&self) -> bool {
+        let st = self.shared.state.lock().unwrap();
+        !st.active() || !st.has_work() && st.uploaded.is_empty() && st.stop_uploaded.is_none()
+    }
+
+    /// Files that were begun before the work was stopped are still being finished.
+    pub fn is_finishing(&self) -> bool {
+        let st = self.shared.state.lock().unwrap();
+        st.running.is_some() || st.stop_uploaded.is_some()
+    }
+
+    /// What went wrong since the last call, the newest first.
+    pub fn take_problems(&self) -> Vec<String> {
+        std::mem::take(&mut self.shared.state.lock().unwrap().problems).into()
     }
 
     /// Call this when a file from this device has arrived on a remote. If it is a picture, its copy is

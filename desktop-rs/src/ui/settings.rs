@@ -94,6 +94,10 @@ fn media_cache(
         Some("They go into a hidden .img folder next to your files, so previews load faster."),
     );
     note(ui, Tone::Secure, "Files on this device are never cached.");
+    if state.service_running {
+        let text = "The mrc service runs on this computer. It looks for new files and duplicates in these places, also while this app is closed.";
+        note(ui, Tone::Info, text);
+    }
     ui.add_space(SPACE_XS);
 
     field(ui, "Where to cache", None, None, |ui| {

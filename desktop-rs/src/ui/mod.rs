@@ -553,6 +553,7 @@ impl eframe::App for DesktopApp {
             });
 
         render_progress_detail_modal(ctx, &mut self.state);
+        dialogs::render_exported_text_modal(ctx, &mut self.state);
         tour::advance(self, ctx);
     }
 }

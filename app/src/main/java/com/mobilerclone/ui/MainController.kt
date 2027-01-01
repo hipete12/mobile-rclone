@@ -227,7 +227,7 @@ data class MainUiState(
         val nonHidden = if (mediaCacheConfig.showHiddenCacheFolders) {
             entries
         } else {
-            entries.filterNot { RcloneConfigHelper.isHiddenMediaCacheFolder(it) }
+            entries.filterNot { RcloneConfigHelper.isHiddenAppFolder(it) }
         }
         val filtered = if (searchQuery.isBlank()) {
             nonHidden

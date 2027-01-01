@@ -141,7 +141,7 @@ fn desktop_settings_clamping_and_always_use_app_persistence() {
         .default_apps_by_ext
         .insert("jpg".to_string(), "/usr/bin/eog".to_string());
 
-    paths.save_settings(&settings).expect("save settings");
+    paths.save_changes(&Default::default(), &settings).expect("save settings");
     let loaded = paths.load_settings();
     assert_eq!(loaded.grid_config.columns, GridViewConfig::MAX_COLUMNS);
     assert!(!loaded.grid_config.show_labels);

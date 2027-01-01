@@ -681,6 +681,33 @@ impl MediaCacheConfig {
         }
     }
 
+    /// The chosen remotes and folders by remote, without those that are inside another one.
+    pub fn places(&self, online: &[String]) -> BTreeMap<String, Vec<String>> {
+        let mut places = BTreeMap::new();
+        if !self.enabled {
+            return places;
+        }
+        for remote in online.iter().filter(|r| *r != LOCAL_REMOTE) {
+            let mut outer: Vec<String> = Vec::new();
+            if self.all_remotes {
+                outer.push(String::new());
+            } else {
+                let mut chosen: Vec<&CacheLocation> =
+                    self.locations.iter().filter(|l| l.remote == *remote).collect();
+                chosen.sort_by_key(|l| l.path.len());
+                for l in chosen {
+                    if !outer.iter().any(|o| CacheLocation::new(remote, o).contains(remote, &l.path)) {
+                        outer.push(l.path.clone());
+                    }
+                }
+            }
+            if !outer.is_empty() {
+                places.insert(remote.clone(), outer);
+            }
+        }
+        places
+    }
+
     /// Whether the user's choice of remotes and folders covers this folder. The device's own
     /// `local` storage never is. Remotes that lead to local storage under another name are ruled
     /// out by `FolderMediaCacheManager`.
@@ -1181,6 +1208,17 @@ pub struct DesktopSettings {
     pub parallel_downloads: usize,
     #[serde(default)]
     pub duplicates: DuplicateConfig,
+    /// How often the background service of `mrc` looks for new files.
+    #[serde(default = "default_scan_minutes")]
+    pub scan_every_minutes: u32,
+}
+
+pub const DEFAULT_SCAN_MINUTES: u32 = 6 * 60;
+pub const MIN_SCAN_MINUTES: u32 = 15;
+pub const MAX_SCAN_MINUTES: u32 = 30 * 24 * 60;
+
+fn default_scan_minutes() -> u32 {
+    DEFAULT_SCAN_MINUTES
 }
 
 impl Default for DesktopSettings {
@@ -1195,6 +1233,7 @@ impl Default for DesktopSettings {
             parallel_uploads: DEFAULT_PARALLEL_FILES,
             parallel_downloads: DEFAULT_PARALLEL_FILES,
             duplicates: DuplicateConfig::default(),
+            scan_every_minutes: DEFAULT_SCAN_MINUTES,
         }
     }
 }

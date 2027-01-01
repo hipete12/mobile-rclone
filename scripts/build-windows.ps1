@@ -27,7 +27,7 @@ Push-Location $DesktopDir
 try {
     cargo test -- --test-threads=1
     if ($LASTEXITCODE -ne 0) { throw "cargo test failed" }
-    cargo build --release
+    cargo build --release --bin mobile-rclone-desktop
     if ($LASTEXITCODE -ne 0) { throw "cargo build --release failed" }
 } finally {
     Pop-Location

@@ -37,6 +37,9 @@ object RcloneConfigHelper {
     private val unsafeCharacters = Regex("[^A-Za-z0-9._-]")
 
     const val MEDIA_CACHE_DIR_NAME = ".img"
+
+    /** Folder at the top of a remote for what the devices tell each other. */
+    const val APP_DIR_NAME = ".mobile-rclone"
     const val MEDIA_CACHE_MANIFEST_NAME = ".manifest.json"
 
     fun isValidRemoteName(name: String): Boolean = validNameRegex.matches(name.trim())
@@ -129,6 +132,10 @@ object RcloneConfigHelper {
 
     fun isHiddenMediaCacheFolder(entry: FileEntry): Boolean =
         entry.isDir && entry.name == MEDIA_CACHE_DIR_NAME
+
+    /** Folders of this app that are not shown between the user's own ones. */
+    fun isHiddenAppFolder(entry: FileEntry): Boolean =
+        isHiddenMediaCacheFolder(entry) || (entry.isDir && entry.name == APP_DIR_NAME)
 
     /**
      * Returns true if any segment of [path] is `.img`, preventing infinite `.img/.img` recursion.

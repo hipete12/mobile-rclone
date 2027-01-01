@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/hipete12/mobile-rclone/go-core/pkg/pqvault"
 	"github.com/rclone/rclone/fs/config"
@@ -25,7 +26,12 @@ type PQEncryptedStorage struct {
 	saving    sync.Mutex // one save at a time: rclone saves refreshed tokens from its own goroutines
 	vaultPath string
 	keyPair   *pqvault.KeyPair
-	sections  map[string]map[string]string
+	sections  sections
+
+	// As it is on the disk, to tell changes made here from those of another program.
+	saved          sections
+	stamp          os.FileInfo
+	changedOutside atomic.Bool
 }
 
 var _ config.Storage = (*PQEncryptedStorage)(nil)
@@ -81,6 +87,14 @@ func (s *PQEncryptedStorage) HasSection(section string) bool {
 	return ok
 }
 
+// section returns a copy of all values of a remote.
+func (s *PQEncryptedStorage) section(name string) (map[string]string, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	_, m, ok := s.resolveSectionLocked(name)
+	return maps.Clone(m), ok
+}
+
 func (s *PQEncryptedStorage) DeleteSection(section string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -105,6 +119,10 @@ func (s *PQEncryptedStorage) GetKeyList(section string) []string {
 }
 
 func (s *PQEncryptedStorage) GetValue(section, key string) (string, bool) {
+	if changesWithUse(key) {
+		// The other program may have a newer one, and some services accept only the newest.
+		s.refresh()
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	_, m, ok := s.resolveSectionLocked(section)
@@ -151,11 +169,9 @@ func singleLine(value string) string {
 
 // change edits the configuration and saves it. When it can't be saved, everything stays as it was.
 func (s *PQEncryptedStorage) change(edit func() error) error {
+	s.refresh()
 	s.mu.RLock()
-	before := make(map[string]map[string]string, len(s.sections))
-	for name, section := range s.sections {
-		before[name] = maps.Clone(section)
-	}
+	before := cloneSections(s.sections)
 	s.mu.RUnlock()
 
 	err := edit()
@@ -196,51 +212,48 @@ func (s *PQEncryptedStorage) Load() error {
 	if s.vaultPath == "" {
 		return nil
 	}
-	data, err := os.ReadFile(s.vaultPath)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil
-		}
-		return fmt.Errorf("engine: read config vault: %w", err)
+	s.saving.Lock()
+	defer s.saving.Unlock()
+	found, stamp, err := s.readVault()
+	if err != nil || found == nil {
+		return err
 	}
-	if len(data) == 0 {
-		return nil
-	}
-	plain, err := pqvault.OpenHybrid(s.keyPair, data, []byte(vaultConfigAAD))
-	if err != nil {
-		return fmt.Errorf("engine: decrypt config vault: %w", err)
-	}
-	defer clear(plain)
-
-	_, err = s.ImportINI(string(plain), false)
-	return err
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.sections, s.saved, s.stamp = found, cloneSections(found), stamp
+	return nil
 }
 
 // Save encrypts the in-memory INI configuration with ML-KEM-1024 + X25519 + XChaCha20-Poly1305
-// and writes it atomically to disk with 0600 permissions.
+// and writes it atomically to disk with 0600 permissions. Changes of another program are kept.
 func (s *PQEncryptedStorage) Save() error {
 	if s.vaultPath == "" {
 		return nil
 	}
 	s.saving.Lock()
 	defer s.saving.Unlock()
-	serialized, err := s.Serialize()
+	if err := os.MkdirAll(filepath.Dir(s.vaultPath), 0o700); err != nil {
+		return fmt.Errorf("engine: create vault dir: %w", err)
+	}
+	lock, err := lockFile(s.vaultPath + ".lock")
 	if err != nil {
+		return fmt.Errorf("engine: lock vault: %w", err)
+	}
+	defer func() { _ = lock.Close() }()
+	if err := s.takeOver(); err != nil {
 		return err
 	}
-	plain := []byte(serialized)
+
+	s.mu.RLock()
+	written := cloneSections(s.sections)
+	s.mu.RUnlock()
+	plain := []byte(serializeINI(written))
 	defer clear(plain)
 
 	sealed, err := pqvault.SealHybrid(s.keyPair.Public(), plain, []byte(vaultConfigAAD))
 	if err != nil {
 		return fmt.Errorf("engine: seal config vault: %w", err)
 	}
-
-	dir := filepath.Dir(s.vaultPath)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return fmt.Errorf("engine: create vault dir: %w", err)
-	}
-
 	tmpPath := s.vaultPath + ".tmp"
 	if err := writeFileSynced(tmpPath, sealed); err != nil {
 		_ = os.Remove(tmpPath)
@@ -250,6 +263,10 @@ func (s *PQEncryptedStorage) Save() error {
 		_ = os.Remove(tmpPath)
 		return fmt.Errorf("engine: rename vault: %w", err)
 	}
+	stamp, _ := os.Stat(s.vaultPath)
+	s.mu.Lock()
+	s.saved, s.stamp = written, stamp
+	s.mu.Unlock()
 	return nil
 }
 
@@ -269,12 +286,16 @@ func writeFileSynced(path string, data []byte) error {
 
 // Serialize formats all remotes as a standard rclone.conf INI document.
 func (s *PQEncryptedStorage) Serialize() (string, error) {
+	s.refresh()
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	return serializeINI(s.sections), nil
+}
 
+func serializeINI(all sections) string {
 	var buf bytes.Buffer
-	names := make([]string, 0, len(s.sections))
-	for name := range s.sections {
+	names := make([]string, 0, len(all))
+	for name := range all {
 		names = append(names, name)
 	}
 	sort.Strings(names)
@@ -287,7 +308,7 @@ func (s *PQEncryptedStorage) Serialize() (string, error) {
 		buf.WriteString(name)
 		buf.WriteString("]\n")
 
-		kv := s.sections[name]
+		kv := all[name]
 		keys := make([]string, 0, len(kv))
 		for k := range kv {
 			keys = append(keys, k)
@@ -309,7 +330,7 @@ func (s *PQEncryptedStorage) Serialize() (string, error) {
 			buf.WriteByte('\n')
 		}
 	}
-	return buf.String(), nil
+	return buf.String()
 }
 
 // ImportINI parses a standard rclone.conf INI string into the storage.
@@ -320,19 +341,31 @@ func (s *PQEncryptedStorage) Serialize() (string, error) {
 // inline comments after [section] headers, CRLF/CR endings, quoted remote targets,
 // and JSON values containing ':' or '=' without corrupting keys or dropping sections.
 func (s *PQEncryptedStorage) ImportINI(iniText string, merge bool) (int, error) {
+	parsed, err := parseINI(iniText)
+	if err != nil {
+		return 0, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !merge {
+		s.sections = parsed
+		return len(parsed), nil
+	}
+	for sec, kv := range parsed {
+		// Replace existing section even if casing differed.
+		if existingName, _, ok := s.resolveSectionLocked(sec); ok && existingName != sec {
+			delete(s.sections, existingName)
+		}
+		s.sections[sec] = kv
+	}
+	return len(parsed), nil
+}
+
+func parseINI(iniText string) (sections, error) {
 	normalized := strings.ReplaceAll(iniText, "\r\n", "\n")
 	normalized = strings.ReplaceAll(normalized, "\r", "\n")
 
-	if strings.TrimSpace(stripInvisible(normalized)) == "" {
-		if !merge {
-			s.mu.Lock()
-			s.sections = make(map[string]map[string]string)
-			s.mu.Unlock()
-		}
-		return 0, nil
-	}
-
-	parsed := make(map[string]map[string]string)
+	parsed := make(sections)
 	var currentSection string
 
 	for lineNo, rawLine := range strings.Split(normalized, "\n") {
@@ -345,15 +378,15 @@ func (s *PQEncryptedStorage) ImportINI(iniText string, merge bool) (int, error) 
 		if strings.HasPrefix(line, "[") {
 			closeIdx := strings.IndexByte(line, ']')
 			if closeIdx <= 1 {
-				return 0, fmt.Errorf("engine: parse rclone.conf line %d: invalid section header %q", lineNo+1, line)
+				return nil, fmt.Errorf("engine: parse rclone.conf line %d: invalid section header %q", lineNo+1, line)
 			}
 			trailing := strings.TrimSpace(line[closeIdx+1:])
 			if trailing != "" && !strings.HasPrefix(trailing, "#") && !strings.HasPrefix(trailing, ";") {
-				return 0, fmt.Errorf("engine: parse rclone.conf line %d: unexpected trailing text in %q", lineNo+1, line)
+				return nil, fmt.Errorf("engine: parse rclone.conf line %d: unexpected trailing text in %q", lineNo+1, line)
 			}
 			secName := strings.TrimSpace(stripInvisible(line[1:closeIdx]))
 			if secName == "" {
-				return 0, fmt.Errorf("engine: parse rclone.conf line %d: empty section name", lineNo+1)
+				return nil, fmt.Errorf("engine: parse rclone.conf line %d: empty section name", lineNo+1)
 			}
 			currentSection = secName
 			if _, exists := parsed[currentSection]; !exists {
@@ -363,7 +396,7 @@ func (s *PQEncryptedStorage) ImportINI(iniText string, merge bool) (int, error) 
 		}
 
 		if currentSection == "" {
-			return 0, fmt.Errorf("engine: parse rclone.conf line %d: key-value outside section: %q", lineNo+1, line)
+			return nil, fmt.Errorf("engine: parse rclone.conf line %d: key-value outside section: %q", lineNo+1, line)
 		}
 
 		// Split strictly on the first '=' (falling back to ':' only if '=' is absent).
@@ -372,7 +405,7 @@ func (s *PQEncryptedStorage) ImportINI(iniText string, merge bool) (int, error) 
 			sep = strings.IndexByte(line, ':')
 		}
 		if sep <= 0 {
-			return 0, fmt.Errorf("engine: parse rclone.conf line %d: expected key = value, got %q", lineNo+1, line)
+			return nil, fmt.Errorf("engine: parse rclone.conf line %d: expected key = value, got %q", lineNo+1, line)
 		}
 
 		key := strings.TrimSpace(stripInvisible(line[:sep]))
@@ -403,21 +436,7 @@ func (s *PQEncryptedStorage) ImportINI(iniText string, merge bool) (int, error) 
 			delete(parsed, sec)
 		}
 	}
-
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if !merge {
-		s.sections = parsed
-	} else {
-		for sec, kv := range parsed {
-			// Replace existing section even if casing differed.
-			if existingName, _, ok := s.resolveSectionLocked(sec); ok && existingName != sec {
-				delete(s.sections, existingName)
-			}
-			s.sections[sec] = kv
-		}
-	}
-	return len(parsed), nil
+	return parsed, nil
 }
 
 func stripInvisible(s string) string {

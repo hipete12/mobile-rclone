@@ -12,7 +12,7 @@ use super::{icons, DesktopApp};
 use crate::duplicates::{
     CheckStep, Comparison, DuplicateGroup, DuplicatePair, DuplicateView, Side, SidePicture, Which,
 };
-use crate::models::{
+use crate::models::{DuplicateConfig, 
     AppTab, BackgroundCacheStatus, CacheLocation, CachePause, CachedMediaEntry, ClipboardEntry, ClipboardMode, ClipboardState, DesktopBatchItem, DesktopTransferBatch,
     ExplorerViewMode, FileEntry, FolderCacheStatus, GridViewConfig, MediaCacheConfig, ProgressDetailTarget,
     RemoteInfo, StreamRegistration, ThemeMode, TransferBatchDirection as Dir,
@@ -407,11 +407,13 @@ const STATE_STEPS: &[Step] = &[
             ],
             ..Default::default()
         };
-        app.state.duplicate_config.excluded = vec![
+        let excluded = vec![
             CacheLocation::new("minio-homelab", ""),
             CacheLocation::new("gdrive-personal", "Pictures/Series and time lapses"),
         ];
-        app.state.persist_settings();
+        let config = DuplicateConfig { excluded, ..app.state.duplicate_config.clone() };
+        app.state.set_duplicate_config(config);
+        app.state.service_running = true;
         true
     }),
     Step::new("82_media_cache_chosen_places.png", |app| {
@@ -572,6 +574,7 @@ const STATE_STEPS: &[Step] = &[
         true
     }),
     Step::new("56_exported_text.png", |app| {
+        app.state.active_tab = AppTab::Remotes;
         app.state.exported_text_modal = Some(crate::state::ExportedTextModal {
             title: "Encrypted backup (.pqrclone)".into(),
             content: "UFFSQ0xPTkUx7mW3s0oV9m1dD2QxYk9wZ1R1c2VyZGF0YQ".repeat(40),
@@ -738,6 +741,7 @@ fn show_duplicates(app: &mut DesktopApp, running: Option<CheckStep>) -> bool {
         groups: groups.into(),
         running,
         last_checked: Some(1_798_700_000_000),
+        checked_by: Some("homeserver".into()),
         checked: 214,
         not_cached: 12,
         ..Default::default()

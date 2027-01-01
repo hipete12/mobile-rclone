@@ -178,6 +178,52 @@ jobs:
           path: dist-desktop/mobile-rclone-x86_64.AppImage
           if-no-files-found: error
 
+  mrc:
+    needs: version
+    name: Linux Terminal (mrc)
+    runs-on: ubuntu-24.04
+    # An older system, so that mrc runs on servers with Ubuntu 22.04 and Debian 12 too.
+    container: ubuntu:22.04
+    steps:
+      - name: Install compilers
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends git curl ca-certificates gcc g++ make libc6-dev
+
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go-core/go.mod
+          cache-dependency-path: go-core/go.sum
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Build mrc
+        shell: bash
+        run: |
+          git config --global --add safe.directory "${GITHUB_WORKSPACE}"
+          ./scripts/build-mrc.sh
+
+      - name: Verify that the packed program works on its own
+        shell: bash
+        run: |
+          mkdir /tmp/mrc && tar -C /tmp/mrc -xzf dist-desktop/mrc-linux-x86_64.tar.gz
+          cd /tmp/mrc
+          ./mrc --version
+          printf '[demo]\ntype = memory\n' | ./mrc --data-dir /tmp/mrc/state import - | grep demo:
+          ./mrc --data-dir /tmp/mrc/state cache add demo:
+          ./mrc --data-dir /tmp/mrc/state start
+          ./mrc --data-dir /tmp/mrc/state status | grep demo:
+          ./mrc --data-dir /tmp/mrc/state stop
+
+      - name: Upload mrc artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: mobile-rclone-mrc
+          path: dist-desktop/mrc-linux-x86_64.tar.gz
+          if-no-files-found: error
+
   windows:
     needs: version
     name: Windows Desktop (NSIS Installer + Tests)
@@ -221,9 +267,9 @@ jobs:
           if-no-files-found: error
 
   release:
-    name: Publish GitHub Release (APK, AppImage, Windows Installer)
+    name: Publish GitHub Release (APK, AppImage, Windows Installer, mrc)
     runs-on: ubuntu-24.04
-    needs: [version, android, linux, windows]
+    needs: [version, android, linux, mrc, windows]
     if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_release)
     steps:
       - name: Download Android APK
@@ -244,7 +290,13 @@ jobs:
           name: mobile-rclone-windows-installer
           path: release-assets
 
-      - name: Publish all three artifacts to GitHub Release
+      - name: Download mrc
+        uses: actions/download-artifact@v4
+        with:
+          name: mobile-rclone-mrc
+          path: release-assets
+
+      - name: Publish all artifacts to GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ needs.version.outputs.tag }}
@@ -253,6 +305,7 @@ jobs:
           cp release-assets/*.apk upload-assets/
           cp release-assets/mobile-rclone-x86_64.AppImage "upload-assets/mobile-rclone-${TAG}-x86_64.AppImage"
           cp release-assets/mobile-rclone-desktop-setup-x64.exe "upload-assets/mobile-rclone-${TAG}-windows-x64-setup.exe"
+          cp release-assets/mrc-linux-x86_64.tar.gz "upload-assets/mrc-${TAG}-linux-x86_64.tar.gz"
           (cd upload-assets && sha256sum * > SHA256SUMS.txt)
           ls -lh upload-assets/
           if gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then

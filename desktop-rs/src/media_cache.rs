@@ -786,6 +786,13 @@ impl FolderMediaCacheManager {
         format!("{}::{}", remote, folder_path.trim_matches('/'))
     }
 
+    /// Frees the memory for the list of copies in a folder. It is read again when it is needed.
+    pub(crate) fn forget_manifest(&self, remote: &str, folder_path: &str) {
+        let key = Self::folder_key(remote, folder_path);
+        self.manifests.lock().unwrap().remove(&key);
+        self.folder_locks.lock().unwrap().retain(|_, lock| Arc::strong_count(lock) > 1);
+    }
+
     pub fn backend(&self) -> Arc<dyn RcloneBackend> {
         Arc::clone(&self.backend)
     }

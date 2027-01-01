@@ -158,10 +158,10 @@ impl RcloneBackend for InteractiveMockBackend {
         Ok(0)
     }
     async fn export_conf(&self) -> BackendResult<String> {
-        Ok(String::new())
+        Ok("[holiday]\ntype = drive\n".to_string())
     }
     async fn export_pq_vault(&self, _: &str) -> BackendResult<String> {
-        Ok(String::new())
+        Ok("c2VhbGVk".to_string())
     }
     async fn import_pq_vault(&self, _: &str, _: &str, _: bool) -> BackendResult<usize> {
         Ok(0)
@@ -941,6 +941,51 @@ fn desktop_app_startup_installs_fonts_that_render_chinese_file_names() {
                 );
             }
         }
+    }
+}
+
+/// The window with the text was only drawn on the Files page, while its buttons are on Remotes.
+#[test]
+fn exported_remotes_are_shown_on_the_page_with_the_button() {
+    use mobile_rclone_desktop::models::AppTab;
+    let harness = Harness::new();
+    let ctx = Context::default();
+    let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+    let _guard = harness.rt.enter();
+    let mut app = DesktopApp::new(&cc, harness.state, None);
+    let mut frame = eframe::Frame::_new_kittest();
+    let mut time = 0.0;
+    let mut draw = |app: &mut DesktopApp, events: Vec<Event>| {
+        time += 0.1;
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(1240.0, 820.0));
+        let input = RawInput { screen_rect: Some(screen), time: Some(time), events, ..Default::default() };
+        ctx.run(input, |ctx| eframe::App::update(app, ctx, &mut frame))
+    };
+    let shows = |out: &FullOutput, text: &str| collect_text_rects(out).iter().any(|(t, _)| t.contains(text));
+
+    app.state.active_tab = AppTab::Remotes;
+    draw(&mut app, vec![]);
+    let out = draw(&mut app, vec![]);
+    let pos = find_text_center(&out, "Export").expect("Export button painted");
+    for pressed in [true, false] {
+        let button = PointerButton::Primary;
+        let click = Event::PointerButton { pos, button, pressed, modifiers: Modifiers::NONE };
+        draw(&mut app, vec![Event::PointerMoved(pos), click]);
+    }
+    for (title, content) in [("rclone.conf", "[holiday]"), ("backup.pqrclone", "c2VhbGVk")] {
+        for _ in 0..100 {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            app.state.poll_messages();
+            if app.state.exported_text_modal.is_some() {
+                break;
+            }
+        }
+        draw(&mut app, vec![]);
+        let out = draw(&mut app, vec![]);
+        assert!(shows(&out, title) && shows(&out, content), "{title} is not shown");
+        assert_eq!(app.state.active_tab, AppTab::Remotes);
+        app.state.exported_text_modal = None;
+        app.state.export_pq_vault("secret".into());
     }
 }
 

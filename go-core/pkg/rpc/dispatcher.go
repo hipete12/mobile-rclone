@@ -337,6 +337,19 @@ func (d *Dispatcher) dispatchInner(method string, payload []byte) (any, error) {
 		defer cancel()
 		return map[string]any{"ok": true}, eng.TestRemoteConnection(testCtx, req.Name)
 
+	case "top_is_buckets":
+		var req struct {
+			Name string `json:"name"`
+		}
+		if err := unmarshalPayload(payload, &req); err != nil {
+			return nil, err
+		}
+		buckets, err := eng.TopIsBuckets(ctx, req.Name)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"buckets": buckets}, nil
+
 	case "import_conf":
 		var req struct {
 			Content string `json:"content"`

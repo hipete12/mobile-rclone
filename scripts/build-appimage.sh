@@ -20,7 +20,7 @@ if [[ ! -f "${DESKTOP_DIR}/native/librclonebridge.so" || "${REBUILD_GO}" -eq 1 ]
 fi
 
 echo "==> [2/4] Building Rust release binary (mobile-rclone-desktop)..."
-(cd "${DESKTOP_DIR}" && cargo build --release)
+(cd "${DESKTOP_DIR}" && cargo build --release --bin mobile-rclone-desktop)
 
 echo "==> [3/4] Assembling AppDir at ${APPDIR}..."
 rm -rf "${APPDIR}"

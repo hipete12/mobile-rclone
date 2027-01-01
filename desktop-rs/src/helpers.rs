@@ -184,6 +184,14 @@ pub fn is_hidden_media_cache_folder(entry: &FileEntry) -> bool {
     entry.is_dir && entry.name == MEDIA_CACHE_DIR_NAME
 }
 
+/// Folder at the top of a remote for what the devices tell each other.
+pub const APP_DIR_NAME: &str = ".mobile-rclone";
+
+/// Folders of this app that are not shown between the user's own ones.
+pub fn is_hidden_app_folder(entry: &FileEntry) -> bool {
+    is_hidden_media_cache_folder(entry) || entry.is_dir && entry.name == APP_DIR_NAME
+}
+
 pub fn is_inside_media_cache_path(path: &str) -> bool {
     let clean = path.trim_matches('/');
     if clean.is_empty() {

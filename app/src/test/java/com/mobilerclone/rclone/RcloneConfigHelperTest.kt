@@ -181,6 +181,10 @@ class RcloneConfigHelperTest {
         assertTrue(RcloneConfigHelper.isHiddenMediaCacheFolder(FileEntry(".img", "Photos/.img", 0, "inode/directory", isDir = true)))
         assertFalse(RcloneConfigHelper.isHiddenMediaCacheFolder(FileEntry(".img", "Photos/.img", 12, "text/plain", isDir = false)))
 
+        for ((name, hidden) in listOf(".img" to true, ".mobile-rclone" to true, ".config" to false, "img" to false)) {
+            assertEquals(name, hidden, RcloneConfigHelper.isHiddenAppFolder(FileEntry(name, name, 0, "inode/directory", isDir = true)))
+        }
+
         assertTrue(RcloneConfigHelper.isInsideMediaCachePath(".img"))
         assertTrue(RcloneConfigHelper.isInsideMediaCachePath("Photos/.img"))
         assertTrue(RcloneConfigHelper.isInsideMediaCachePath("Photos/.img/sub"))

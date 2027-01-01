@@ -1,6 +1,10 @@
 //! A storage in memory for the tests.
 #![allow(dead_code)]
 
+#[cfg(unix)]
+pub mod computer;
+pub mod webdav;
+
 use async_trait::async_trait;
 use image::{Rgb, RgbImage};
 use mobile_rclone_desktop::backend::{BackendError, BackendResult, RcloneBackend};

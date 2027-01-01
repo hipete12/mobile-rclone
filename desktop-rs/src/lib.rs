@@ -1,16 +1,25 @@
+#[cfg(feature = "gui")]
 pub mod audio_out;
 pub mod backend;
 pub mod cache_scheduler;
 pub mod duplicates;
+#[cfg(feature = "gui")]
 pub mod external_open;
 pub mod fingerprint;
+#[cfg(feature = "gui")]
 pub mod fonts;
 pub mod helpers;
 pub mod media_cache;
 pub mod models;
+#[cfg(unix)]
+pub mod mrc;
+#[cfg(feature = "gui")]
 pub mod state;
+#[cfg(feature = "gui")]
 pub mod theme;
 pub mod thumbnail_cache;
+#[cfg(feature = "gui")]
 pub mod ui;
 pub mod vault_seed;
+#[cfg(feature = "gui")]
 pub mod video_player;
