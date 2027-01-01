@@ -837,7 +837,6 @@ pub fn render_simple_explorer_modals(
     }
 
     render_delete_modal(ctx, state, dialogs);
-    render_exported_text_modal(ctx, state);
 }
 
 fn render_delete_modal(
@@ -913,8 +912,8 @@ fn render_delete_modal(
     }
 }
 
-/// Exported rclone.conf or encrypted backup, to copy or save.
-fn render_exported_text_modal(ctx: &egui::Context, state: &mut DesktopAppState) {
+/// Exported rclone.conf or encrypted backup, to copy or save. Shown on every page.
+pub fn render_exported_text_modal(ctx: &egui::Context, state: &mut DesktopAppState) {
     let Some(exported) = state.exported_text_modal.clone() else {
         return;
     };
