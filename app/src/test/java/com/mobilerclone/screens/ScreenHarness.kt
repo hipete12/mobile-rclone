@@ -45,6 +45,7 @@ import com.mobilerclone.ui.MainUiState
 import com.mobilerclone.ui.theme.AppThemeMode
 import com.mobilerclone.ui.theme.MobileRcloneTheme
 import com.mobilerclone.ui.video.LocalVideoPlayback
+import kotlinx.coroutines.android.asCoroutineDispatcher
 import kotlinx.coroutines.flow.MutableStateFlow
 import org.robolectric.Robolectric
 import org.robolectric.RuntimeEnvironment
@@ -216,7 +217,11 @@ class Robot(private val rule: ComposeTestRule, val device: Device) {
         backend = DemoBackend().apply(scenario.backend)
         controller = MainController(backend, initialThemeMode = theme)
         if (!scenario.initializing) controller.start()
-        thumbnails = ImageThumbnailCache(backend, File(app.cacheDir, "ui-${System.nanoTime()}"))
+        // The rule goes on after other work on the thread of that work. The app is always back on the main
+        // thread, and Compose refuses anything else, so here the pictures are loaded there as well.
+        thumbnails = ImageThumbnailCache(
+            backend, File(app.cacheDir, "ui-${System.nanoTime()}"), ioDispatcher = handler.asCoroutineDispatcher()
+        )
         activity = Robolectric.buildActivity(ComponentActivity::class.java).setup().get()
         WindowCompat.setDecorFitsSystemWindows(activity.window, false)
         activity.setContent {
