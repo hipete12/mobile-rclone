@@ -11,6 +11,7 @@ pub mod remotes;
 mod tour;
 mod tour_gallery;
 pub mod settings;
+mod tags;
 pub mod transfers;
 pub mod video_player;
 pub mod widgets;
@@ -185,8 +186,8 @@ impl DesktopApp {
     }
 
     fn handle_keyboard_shortcuts(&mut self, ctx: &egui::Context) {
-        if self.state.video.is_some() {
-            // The player has its own keys.
+        if self.state.video.is_some() || self.state.tag_dialog.is_some() || self.explorer_dialogs.tag_filter.is_some() {
+            // They have their own keys.
             return;
         }
         if ctx.input(|i| i.key_pressed(egui::Key::F11))
@@ -487,6 +488,7 @@ impl eframe::App for DesktopApp {
 
         if self.state.video.is_some() {
             render_video_player(ctx, &mut self.state, &mut self.video_screen);
+            tags::render_tag_dialog(ctx, &mut self.state);
             tour::advance(self, ctx);
             return;
         }
@@ -494,6 +496,7 @@ impl eframe::App for DesktopApp {
 
         if self.state.image_viewer.is_some() {
             render_image_viewer(ctx, &mut self.state, &self.textures, &self.viewer_textures);
+            tags::render_tag_dialog(ctx, &mut self.state);
             tour::advance(self, ctx);
             return;
         }
@@ -556,6 +559,7 @@ impl eframe::App for DesktopApp {
 
         render_progress_detail_modal(ctx, &mut self.state);
         dialogs::render_exported_text_modal(ctx, &mut self.state);
+        tags::render_tag_dialog(ctx, &mut self.state);
         tour::advance(self, ctx);
     }
 }

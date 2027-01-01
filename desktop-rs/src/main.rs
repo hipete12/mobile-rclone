@@ -9,6 +9,7 @@ use mobile_rclone_desktop::ui::{DesktopApp, ScreenshotTourConfig};
 use mobile_rclone_desktop::vault_seed::DesktopPaths;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 struct CliArgs {
     data_dir: Option<PathBuf>,
@@ -96,6 +97,9 @@ fn load_window_icon() -> Option<egui::IconData> {
     })
 }
 
+const SAVE_LIMIT: Duration = Duration::from_secs(10);
+const STOP_LIMIT: Duration = Duration::from_secs(2);
+
 fn main() -> eframe::Result<()> {
     let CliArgs {
         data_dir,
@@ -138,6 +142,8 @@ fn main() -> eframe::Result<()> {
         media_cache_manager,
     );
 
+    let tag_keeper = Arc::clone(&app_state.tag_keeper);
+
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("mobile-rclone Desktop")
         .with_inner_size(window_size.unwrap_or([1240.0, 820.0]))
@@ -151,9 +157,16 @@ fn main() -> eframe::Result<()> {
         ..Default::default()
     };
 
-    eframe::run_native(
+    let result = eframe::run_native(
         "mobile-rclone Desktop",
         options,
         Box::new(move |cc| Ok(Box::new(DesktopApp::new(cc, app_state, tour)))),
-    )
+    );
+    // Tags that were set just before closing. Without an end to waiting, a storage that doesn't
+    // answer would keep the program running without a window.
+    rt.block_on(async {
+        let _ = tokio::time::timeout(SAVE_LIMIT, tag_keeper.save_all()).await;
+    });
+    rt.shutdown_timeout(STOP_LIMIT);
+    result
 }

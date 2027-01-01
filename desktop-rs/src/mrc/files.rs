@@ -2,9 +2,10 @@
 
 use super::Place;
 use crate::backend::RcloneBackend;
-use crate::helpers::{format_bytes, is_hidden_app_folder, join_path, local_file_name};
+use crate::helpers::{format_bytes, is_hidden_app_entry, join_path, local_file_name};
 use crate::models::FileEntry;
 use futures_util::stream::{self, StreamExt};
+use crate::tags::{is_tags_file, no_callback, HostTags, TagKeeper, TAGS_FILE_NAME};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
@@ -23,7 +24,7 @@ pub async fn list(backend: &dyn RcloneBackend, place: &Place) -> Result<(), Stri
             _ => return Err(e.to_string()),
         },
     };
-    entries.retain(|e| !is_hidden_app_folder(e));
+    entries.retain(|e| !is_hidden_app_entry(e));
     entries.sort_by_key(|e| (!e.is_dir, e.name.to_lowercase()));
     let mut text = String::new();
     for e in entries {
@@ -111,9 +112,20 @@ fn report(verb: &str, outcome: Outcome) -> Result<(), String> {
     if outcome.failed.is_empty() { Ok(()) } else { Err(format!("{} failed", files(outcome.failed.len()))) }
 }
 
-/// Everything to upload, and folders that have no files.
-fn local_items(sources: &[PathBuf], to: &str) -> Result<(Vec<Item>, Vec<String>), String> {
-    let (mut items, mut empty) = (Vec::new(), Vec::new());
+/// Tags are kept in files that are put together and not replaced.
+fn keeper(backend: &Arc<dyn RcloneBackend>) -> Arc<TagKeeper> {
+    TagKeeper::new(Arc::clone(backend), tokio::runtime::Handle::current(), no_callback())
+}
+
+fn report_tags(result: Result<(), String>) {
+    if let Err(why) = result {
+        eprintln!("The tags of the files were not taken along: {why}");
+    }
+}
+
+/// Everything to upload, folders that have no files, and the tags.
+fn local_items(sources: &[PathBuf], to: &str) -> Result<(Vec<Item>, Vec<String>, HostTags), String> {
+    let (mut items, mut empty, mut tags) = (Vec::new(), Vec::new(), HostTags::default());
     for source in sources {
         // "." and "x/.." have no name of their own.
         let full = source.canonicalize().map_err(|e| format!("{}: {e}", source.display()))?;
@@ -137,13 +149,18 @@ fn local_items(sources: &[PathBuf], to: &str) -> Result<(Vec<Item>, Vec<String>)
                 if std::fs::read_dir(entry.path()).is_ok_and(|mut d| d.next().is_none()) {
                     empty.push(remote_path);
                 }
+            } else if entry.file_name() == TAGS_FILE_NAME {
+                tags.add_folder(entry.path(), &remote_path);
             } else if entry.file_type().is_file() {
+                if entry.depth() == 0 {
+                    tags.add_file(entry.path(), to);
+                }
                 let size = entry.metadata().map_err(|e| e.to_string())?.len() as i64;
                 items.push(Item { local: entry.into_path(), remote_path, size });
             }
         }
     }
-    Ok((items, empty))
+    Ok((items, empty, tags))
 }
 
 /// Uploads files and folders into a folder. Returns what has arrived there.
@@ -155,7 +172,7 @@ pub async fn upload(
     at_once: usize,
     on_sent: &(dyn Fn(&Path, &str) + Sync),
 ) -> Result<(), String> {
-    let (items, empty) = local_items(sources, &to.path)?;
+    let (items, empty, tags) = local_items(sources, &to.path)?;
     let remote = to.remote.as_str();
     for folder in &empty {
         backend.mkdir(remote, folder).await.map_err(|e| e.to_string())?;
@@ -196,6 +213,7 @@ pub async fn upload(
         (item.size, item.remote_path, result)
     })
     .await;
+    report_tags(tags.upload(&keeper(backend), remote).await.1);
     report("uploaded", outcome)
 }
 
@@ -209,6 +227,7 @@ pub async fn download(
 ) -> Result<(), String> {
     let mut items = Vec::new();
     let mut times = BTreeMap::new();
+    let mut tags: BTreeMap<&str, HostTags> = BTreeMap::new();
     for from in sources {
         let remote = from.remote.as_str();
         let name = from.path.rsplit('/').next().unwrap_or_default();
@@ -232,14 +251,23 @@ pub async fn download(
             let Some((entries, path, local)) = running.next().await else { break };
             let entries = entries.map_err(|e| format!("{remote}:{path}: {e}"))?;
             std::fs::create_dir_all(&local).map_err(|e| format!("{}: {e}", local.display()))?;
-            for entry in entries.into_iter().filter(|e| !is_hidden_app_folder(e)) {
-                let target = local.join(local_file_name(&entry.name, false));
+            let has_tags = entries.iter().any(is_tags_file);
+            let mut stored_as = HashMap::new();
+            for entry in entries.into_iter().filter(|e| !is_hidden_app_entry(e)) {
+                let name = local_file_name(&entry.name, false);
+                let target = local.join(&name);
+                if name != entry.name {
+                    stored_as.insert(entry.name.clone(), name);
+                }
                 if entry.is_dir {
                     waiting.push_back((entry.path, target));
                 } else {
                     times.insert(target.clone(), (from.remote.clone(), entry.mod_time_millis));
                     items.push(Item { local: target, remote_path: entry.path, size: entry.size });
                 }
+            }
+            if has_tags {
+                tags.entry(remote).or_default().add_download(&path, &local, stored_as);
             }
         }
     }
@@ -267,5 +295,8 @@ pub async fn download(
         (item.size, item.remote_path, result)
     })
     .await;
+    for (remote, tags) in tags {
+        report_tags(tags.download(&keeper(backend), remote).await);
+    }
     report("downloaded", outcome)
 }

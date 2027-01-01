@@ -1346,3 +1346,31 @@ fn frame_time_with_many_files() {
         println!("grid: {grid}, {best:.1} ms per frame");
     }
 }
+
+#[test]
+fn a_click_on_the_star_and_the_filter_button() {
+    let mut h = Harness::new();
+    let out = h.step(vec![], Modifiers::NONE, 0.05);
+    let row = find_text_center(&out, "notes.txt").unwrap();
+    // The star only shows under the pointer, but it is always there.
+    h.click_at(egui::pos2(1100.0 - 8.0 - 20.0 - 32.0 * 1.5, row.y), Modifiers::NONE);
+    let notes = h.state.entries.iter().find(|e| e.name == "notes.txt").unwrap().clone();
+    assert!(h.state.is_favorite(&notes));
+    assert!(h.state.selected_paths.is_empty(), "the click is not for the row");
+
+    let out = h.step(vec![], Modifiers::NONE, 0.05);
+    h.click_at(find_text_center(&out, "Tags").unwrap(), Modifiers::NONE);
+    let out = h.step(vec![], Modifiers::NONE, 0.05);
+    h.click_at(find_text_center(&out, "Favorites").unwrap(), Modifiers::NONE);
+    let out = h.step(vec![], Modifiers::NONE, 0.05);
+    assert!(find_text_center(&out, "notes.txt").is_some() && find_text_center(&out, "README.md").is_none());
+    assert!(find_text_center(&out, "Filtered by favorite: 1 of 2 files").is_some());
+    h.click_at(find_text_center(&out, "Show all files").unwrap(), Modifiers::NONE);
+    let out = h.step(vec![], Modifiers::NONE, 0.05);
+    assert!(find_text_center(&out, "README.md").is_some());
+
+    h.step(vec![], Modifiers::NONE, 1.0);
+    let keeper = Arc::clone(&h.state.tag_keeper);
+    h.rt.block_on(keeper.save_all());
+    assert!(h.backend.has_file(".tags.csv"));
+}

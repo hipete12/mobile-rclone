@@ -1,7 +1,7 @@
 use crate::backend::RcloneBackend;
 use crate::external_open::{open_target, remove_opened_media, trim_open_cache};
 use crate::helpers::{
-    cache_key_file_name, choose_open_strategy, file_extension_lower, is_hidden_app_folder,
+    cache_key_file_name, choose_open_strategy, file_extension_lower, is_hidden_app_entry,
     is_image_entry, is_inside_media_cache_path, is_valid_remote_name, is_video_entry, join_path,
     media_cache_dir_path, parent_path, validate_endpoint_url, LocalNames,
 };
@@ -18,6 +18,7 @@ use crate::models::{
     StreamRegistration, StreamStatus, ThemeMode, TransferBatchDirection, TransferBatchItemStatus,
     TransferBatchStatus, TransferJob, ValidationResult, LOCAL_REMOTE, MAX_PARALLEL_FILES,
 };
+use crate::tags::{is_tags_file, FileMove, HostTags, TagKeeper, TagTable, TAGS_FILE_NAME};
 use crate::thumbnail_cache::{decode_sampled_image, DecodedThumb, ThumbnailCache};
 use crate::vault_seed::{DesktopPaths, FileWatch};
 use crate::video_player::VideoPlayer;
@@ -29,6 +30,13 @@ use tokio::runtime::Handle;
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 
+mod subfolders;
+mod tagging;
+
+pub use subfolders::{folder_order, ListedFolder, SubfolderView, MAX_SUBFOLDER_FILES};
+pub use tagging::{ListedTags, TagDialog, TagShare};
+use tagging::{carry_tags, forget_tags, report};
+
 fn clamp_parallel(files: usize) -> usize {
     files.clamp(1, MAX_PARALLEL_FILES)
 }
@@ -36,6 +44,29 @@ fn clamp_parallel(files: usize) -> usize {
 /// Messages sent from background Tokio worker tasks back to the UI state.
 #[derive(Debug)]
 pub enum AppMessage {
+    TagsLoaded {
+        remote: String,
+        folder: String,
+        /// Size and time of the file that was read.
+        file: Option<(i64, i64)>,
+        result: Result<TagTable, String>,
+    },
+    TagsSaved {
+        remote: String,
+        folder: String,
+        result: Result<TagTable, String>,
+    },
+    SubfolderRead {
+        search: u64,
+        path: String,
+        result: Result<Box<ListedFolder>, String>,
+        /// The folders in it.
+        dirs: Vec<String>,
+    },
+    SubfoldersDone {
+        search: u64,
+        is_full: bool,
+    },
     Initialized {
         security: SecuritySummary,
         templates: Vec<BackendTemplate>,
@@ -205,6 +236,24 @@ struct VisibleKey {
     sort: SortOrder,
     view: ExplorerViewMode,
     hidden: bool,
+    tags: u64,
+    shuffle: (u64, usize),
+}
+
+/// What decides about the place of an entry, in this order.
+struct SortKey {
+    section: u8,
+    folder: Vec<String>,
+    value: f64,
+    random: (usize, u64),
+    name: String,
+}
+
+fn random_number(seed: u64, path: &str) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut hasher = DefaultHasher::new();
+    (seed, path).hash(&mut hasher);
+    hasher.finish()
 }
 
 /// Reversible file-explorer operations supported by `Ctrl+Z` Undo.
@@ -333,6 +382,15 @@ pub struct DesktopAppState {
     pub entries: Vec<FileEntry>,
     pub search_query: String,
     pub sort_order: SortOrder,
+    /// What the random order is made from, and how many entries were there then.
+    shuffle: (u64, usize),
+    pub tags: ListedTags,
+    pub tag_dialog: Option<TagDialog>,
+    pub tag_keeper: Arc<TagKeeper>,
+    /// Tags seen so far, to offer them in other folders too.
+    pub known_tags: Vec<String>,
+    /// Set while the grid also shows what is in subfolders.
+    pub subfolders: Option<SubfolderView>,
     pub view_mode: ExplorerViewMode,
     pub grid_config: GridViewConfig,
     pub is_grid_full_screen: bool,
@@ -530,6 +588,15 @@ impl DesktopAppState {
         let duplicate_config = DuplicateConfig { excluded: duplicates.left_out(), ..duplicate_config };
         let saved_settings = StdMutex::new(settings.clone());
 
+        let (tx_t, slot_t) = (tx.clone(), Arc::clone(&notify_slot));
+        let on_tags = Arc::new(move |remote, folder, result| {
+            let _ = tx_t.send(AppMessage::TagsSaved { remote, folder, result });
+            if let Some(cb) = slot_t.lock().ok().as_ref().and_then(|slot| slot.as_ref()) {
+                cb();
+            }
+        });
+        let tag_keeper = TagKeeper::new(Arc::clone(&backend), rt.clone(), on_tags);
+
         remove_opened_media(&paths.open_cache_dir());
         Self {
             backend,
@@ -549,6 +616,12 @@ impl DesktopAppState {
             entries: Vec::new(),
             search_query: String::new(),
             sort_order: SortOrder::NameAsc,
+            shuffle: (0, 0),
+            tags: ListedTags::default(),
+            tag_dialog: None,
+            tag_keeper,
+            known_tags: settings.known_tags,
+            subfolders: None,
             view_mode: ExplorerViewMode::List,
             grid_config: settings.grid_config.normalized(),
             is_grid_full_screen: false,
@@ -716,6 +789,7 @@ impl DesktopAppState {
             parallel_uploads: self.parallel_uploads(),
             parallel_downloads: self.parallel_downloads(),
             duplicates: self.duplicate_config.clone(),
+            known_tags: self.known_tags.clone(),
             ..saved.clone()
         }
     }
@@ -744,6 +818,7 @@ impl DesktopAppState {
         self.use_builtin_image_viewer = new.use_builtin_image_viewer;
         self.use_builtin_video_player = new.use_builtin_video_player;
         self.theme_mode = new.theme_mode;
+        self.known_tags = new.known_tags.clone();
         // Everything is taken over before something is saved again.
         let parallel = (new.parallel_uploads, new.parallel_downloads);
         let new_parallel = parallel != (self.parallel_uploads(), self.parallel_downloads());
@@ -818,6 +893,8 @@ impl DesktopAppState {
             sort: self.sort_order,
             view: self.view_mode,
             hidden: self.media_cache_config.show_hidden_cache_folders,
+            tags: self.tags.version,
+            shuffle: self.shuffle,
         };
         let mut last = self.last_visible.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((_, visible)) = last.as_ref().filter(|(key, _)| *key == depends_on) {
@@ -828,77 +905,84 @@ impl DesktopAppState {
         visible
     }
 
+    /// Whether an entry belongs to the user, or everything is to be shown.
+    fn is_shown(&self, entry: &FileEntry) -> bool {
+        self.media_cache_config.show_hidden_cache_folders || !is_hidden_app_entry(entry)
+    }
+
     fn sorted_entries(&self) -> Vec<FileEntry> {
         let q = self.search_query.trim().to_ascii_lowercase();
-        let filtered: Vec<FileEntry> = self
+        let filter = self.tags.filter.as_ref();
+        let has_tag = |e: &FileEntry| {
+            filter.is_none_or(|f| !e.is_dir && f.matches(self.table_of(e), &e.name))
+        };
+        let is_grid = self.view_mode == ExplorerViewMode::Grid;
+        let (seed, mixed) = self.shuffle;
+        let mut found: Vec<(SortKey, &FileEntry)> = self
             .entries
             .iter()
-            .filter(|e| {
-                self.media_cache_config.show_hidden_cache_folders
-                    || !is_hidden_app_folder(e)
+            .enumerate()
+            .filter(|(_, e)| self.is_shown(e))
+            .filter(|(_, e)| q.is_empty() || e.name.to_ascii_lowercase().contains(&q))
+            .filter(|(_, e)| has_tag(e))
+            .map(|(i, e)| {
+                let random = self.sort_order == SortOrder::Random && self.tags.sort_by.is_none();
+                let section = if self.subfolders.is_some() {
+                    0
+                } else if is_grid {
+                    match () {
+                        _ if e.is_dir => 2,
+                        _ if is_image_entry(e) => 0,
+                        _ if is_video_entry(e) => 1,
+                        _ => 3,
+                    }
+                } else {
+                    u8::from(!e.is_dir)
+                };
+                let key = SortKey {
+                    section,
+                    folder: match &self.subfolders {
+                        Some(_) if !random => folder_order(&parent_path(&e.path)),
+                        _ => Vec::new(),
+                    },
+                    value: self.tags.sort_by.as_ref().map_or(0.0, |tag| self.tag_value(e, tag)),
+                    // What was found after mixing follows at the end, so that nothing moves.
+                    random: match random {
+                        true if i < mixed => (0, random_number(seed, &e.path)),
+                        true => (i, 0),
+                        false => (0, 0),
+                    },
+                    name: e.name.to_ascii_lowercase(),
+                };
+                (key, e)
             })
-            .filter(|e| q.is_empty() || e.name.to_ascii_lowercase().contains(&q))
-            .cloned()
             .collect();
+        found.sort_by(|(a, x), (b, y)| {
+            let first = a.section.cmp(&b.section).then_with(|| a.folder.cmp(&b.folder));
+            let first = first.then_with(|| b.value.total_cmp(&a.value));
+            let by_name = || a.name.cmp(&b.name);
+            let order = if self.tags.sort_by.is_some() { SortOrder::NameAsc } else { self.sort_order };
+            first.then_with(|| match order {
+                SortOrder::NameAsc => by_name(),
+                SortOrder::NameDesc => by_name().reverse(),
+                SortOrder::SizeDesc => y.size.cmp(&x.size).then_with(by_name),
+                SortOrder::ModifiedDesc => y.mod_time_millis.cmp(&x.mod_time_millis).then_with(by_name),
+                SortOrder::Random => a.random.cmp(&b.random).then_with(by_name),
+            })
+        });
+        found.into_iter().map(|(_, e)| e.clone()).collect()
+    }
 
-        let cmp = |a: &FileEntry, b: &FileEntry| match self.sort_order {
-            SortOrder::NameAsc => a
-                .name
-                .to_ascii_lowercase()
-                .cmp(&b.name.to_ascii_lowercase()),
-            SortOrder::NameDesc => b
-                .name
-                .to_ascii_lowercase()
-                .cmp(&a.name.to_ascii_lowercase()),
-            SortOrder::SizeDesc => b
-                .size
-                .cmp(&a.size)
-                .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase())),
-            SortOrder::ModifiedDesc => b
-                .mod_time_millis
-                .cmp(&a.mod_time_millis)
-                .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase())),
-        };
+    pub fn is_mixed(&self) -> bool {
+        self.sort_order == SortOrder::Random && self.tags.sort_by.is_none()
+    }
 
-        if self.view_mode == ExplorerViewMode::Grid {
-            let mut pictures = Vec::new();
-            let mut videos = Vec::new();
-            let mut dirs = Vec::new();
-            let mut other_files = Vec::new();
-            for e in filtered {
-                if e.is_dir {
-                    dirs.push(e);
-                } else if is_image_entry(&e) {
-                    pictures.push(e);
-                } else if is_video_entry(&e) {
-                    videos.push(e);
-                } else {
-                    other_files.push(e);
-                }
-            }
-            pictures.sort_by(cmp);
-            videos.sort_by(cmp);
-            dirs.sort_by(cmp);
-            other_files.sort_by(cmp);
-            let mut out = pictures;
-            out.extend(videos);
-            out.extend(dirs);
-            out.extend(other_files);
-            out
-        } else {
-            let mut dirs = Vec::new();
-            let mut files = Vec::new();
-            for e in filtered {
-                if e.is_dir {
-                    dirs.push(e);
-                } else {
-                    files.push(e);
-                }
-            }
-            dirs.sort_by(cmp);
-            files.sort_by(cmp);
-            dirs.extend(files);
-            dirs
+    /// Sorts by something else than a tag. Choosing the random order again mixes again.
+    pub fn sort_by(&mut self, order: SortOrder) {
+        self.sort_order = order;
+        self.sort_by_tag(None);
+        if order == SortOrder::Random {
+            self.shuffle = (crate::media_cache::now_millis() as u64 ^ self.shuffle.0.rotate_left(17), self.entries.len());
         }
     }
 
@@ -1009,6 +1093,7 @@ impl DesktopAppState {
                     // Only the last request counts, the answers can come in any order.
                     if load == self.folder_loads {
                         self.shown_folder = (remote.clone(), path.clone());
+                        self.load_tags(&path, &entries);
                         self.set_entries(entries.clone());
                         self.current_folder_cache_manifest = fast_manifest;
                         self.update_video_copy();
@@ -1017,6 +1102,18 @@ impl DesktopAppState {
                         self.trigger_folder_cache_sync(&remote, &path, &entries, false);
                     }
                 }
+                AppMessage::TagsLoaded { remote, folder, file, result } => {
+                    if remote == self.current_remote && self.lists_folder(&folder) {
+                        self.take_tags(&folder, file, result);
+                    }
+                }
+                AppMessage::TagsSaved { remote, folder, result } => {
+                    self.on_tags_saved(&remote, &folder, result)
+                }
+                AppMessage::SubfolderRead { search, path, result, dirs } => {
+                    self.on_subfolder_read(search, path, result, dirs)
+                }
+                AppMessage::SubfoldersDone { search, is_full } => self.on_subfolders_done(search, is_full),
                 AppMessage::DirectoryFailed { error, load } => {
                     if load == self.folder_loads {
                         // Never the files of the folder before under the name of this one.
@@ -1065,7 +1162,7 @@ impl DesktopAppState {
                         }
                     }
                     self.status_message = Some(format!("Saved {}", saved.file_name));
-                    self.refresh_current_directory();
+                    self.refresh_after_change();
                 }
                 AppMessage::StreamEnded { token } => {
                     if self.active_stream.as_ref().is_some_and(|s| s.token == token) {
@@ -1183,8 +1280,13 @@ impl DesktopAppState {
                     manifest,
                 } => {
                     self.mark_copies(&remote, &path, &manifest);
-                    if remote == self.current_remote && path == self.current_path {
-                        self.current_folder_cache_manifest = manifest;
+                    if remote == self.current_remote {
+                        if let Some(view) = self.subfolders.as_mut().filter(|view| view.manifests.contains_key(&path)) {
+                            view.manifests.insert(path.clone(), manifest.clone());
+                        }
+                        if path == self.current_path {
+                            self.current_folder_cache_manifest = manifest;
+                        }
                         self.update_video_copy();
                     }
                 }
@@ -1235,7 +1337,7 @@ impl DesktopAppState {
                     self.is_loading_files = false;
                 }
                 AppMessage::RefreshDirectory => {
-                    self.refresh_current_directory();
+                    self.refresh_after_change();
                 }
                 AppMessage::RefreshRemotesAndTransfers => {
                     self.refresh_remotes();
@@ -1281,6 +1383,7 @@ impl DesktopAppState {
         self.active_grid_thumb_keys.clear();
         self.active_tab = AppTab::Explorer;
         self.grid_aspects.clear();
+        self.leave_folder();
         if self.current_remote != remote {
             // Or a click would do something to files with the same names on the other remote.
             self.set_entries(Vec::new());
@@ -1292,12 +1395,22 @@ impl DesktopAppState {
         self.load_directory(&self.current_remote.clone(), &self.current_path.clone(), false);
     }
 
+    /// Before another folder is opened. What is listed of several folders belongs to none.
+    fn leave_folder(&mut self) {
+        if self.subfolders.is_some() {
+            self.close_subfolders();
+            self.set_entries(Vec::new());
+        }
+        self.leave_tags();
+    }
+
     pub fn navigate_to(&mut self, path: &str) {
         self.close_image_viewer();
         self.view_mode = ExplorerViewMode::List;
         self.is_grid_full_screen = false;
         self.active_grid_thumb_keys.clear();
         self.grid_aspects.clear();
+        self.leave_folder();
         self.current_path = path.trim_matches('/').to_string();
         self.selected_paths.clear();
         self.load_directory(&self.current_remote.clone(), &self.current_path.clone(), false);
@@ -1312,8 +1425,20 @@ impl DesktopAppState {
         true
     }
 
+    fn refresh_after_change(&mut self) {
+        if self.subfolders.is_some() {
+            self.refresh_touched_subfolders();
+        } else {
+            self.refresh_current_directory();
+        }
+    }
+
     pub fn refresh_current_directory(&mut self) {
         self.active_grid_thumb_keys.clear();
+        if self.subfolders.is_some() {
+            self.search_subfolders();
+            return;
+        }
         self.load_directory(&self.current_remote.clone(), &self.current_path.clone(), false);
     }
 
@@ -1410,6 +1535,7 @@ impl DesktopAppState {
     }
 
     pub fn exit_grid_view(&mut self) {
+        self.show_subfolders(false);
         self.view_mode = ExplorerViewMode::List;
         self.is_grid_full_screen = false;
         self.active_grid_thumb_keys.clear();
@@ -1447,6 +1573,10 @@ impl DesktopAppState {
             } else {
                 "This folder is not one of the places to cache".to_string()
             });
+            return;
+        }
+        if self.subfolders.is_some() {
+            self.status_message = Some("Turn off the view with subfolders first".to_string());
             return;
         }
         let entries = self.entries.clone();
@@ -1528,7 +1658,9 @@ impl DesktopAppState {
         entries: &[FileEntry],
         force_retry_ro: bool,
     ) {
-        if !self.media_cache_config.enabled || is_inside_media_cache_path(path) {
+        // The list isn't the one of this folder while it also has what is in subfolders.
+        let is_folder = self.subfolders.is_none();
+        if !self.media_cache_config.enabled || is_inside_media_cache_path(path) || !is_folder {
             return;
         }
         self.media_cache_scheduler
@@ -1699,11 +1831,7 @@ impl DesktopAppState {
         let targets: Vec<FileEntry> = if let Some(entry) = single {
             vec![entry]
         } else {
-            self.entries
-                .iter()
-                .filter(|e| self.selected_paths.contains(&e.path))
-                .cloned()
-                .collect()
+            self.selected_entries()
         };
         if targets.is_empty() {
             return;
@@ -1761,6 +1889,7 @@ impl DesktopAppState {
         if moves.is_empty() {
             return;
         }
+        self.touch_folders_of(moves.iter().flat_map(|(entry, new_path)| [&entry.path, new_path]));
 
         self.selected_paths.clear();
         self.selection_anchor = None;
@@ -1779,7 +1908,9 @@ impl DesktopAppState {
 
         let duplicates = Arc::clone(&self.duplicates);
         let scheduler = Arc::clone(&self.media_cache_scheduler);
+        let keeper = Arc::clone(&self.tag_keeper);
         self.rt.spawn(async move {
+            keeper.save_all().await;
             let paths = moves
                 .iter()
                 .flat_map(|(entry, new_path)| [entry.path.clone(), new_path.clone()])
@@ -1792,11 +1923,32 @@ impl DesktopAppState {
             let mut merged = 0usize;
             let mut first_err = None;
             let there = names_in(&*backend, &remote, &clean_dst).await;
-            for (entry, new_path) in moves {
-                match backend
+            let mut tagged = Vec::new();
+            let mut names = HashSet::new();
+            for (entry, mut new_path) in moves {
+                // Files from several folders can have the same name.
+                if !names.insert(entry.name.to_lowercase()) {
+                    let name = free_copy_name(&entry, |name| {
+                        names.contains(&name.to_lowercase()) || is_taken(&there, name)
+                    });
+                    names.insert(name.to_lowercase());
+                    new_path = join_path(&clean_dst, &name);
+                }
+                let (from, to) = ((remote.clone(), entry.path.clone()), (remote.clone(), new_path.clone()));
+                let mut replaced = Vec::new();
+                if !entry.is_dir {
+                    tagged.push(FileMove { from, to });
+                } else if is_taken(&there, &entry.name) {
+                    replaced = keeper.before_overwriting(&from, &to).await;
+                }
+                let result = backend
                     .move_item(&remote, &entry.path, &remote, &new_path, entry.is_dir)
-                    .await
-                {
+                    .await;
+                if result.is_err() {
+                    tagged.retain(|file| file.from.1 != entry.path);
+                }
+                keeper.restore(replaced).await;
+                match result {
                     // Moving it back would take along what was there before.
                     Ok(()) if is_taken(&there, &entry.name) => merged += 1,
                     Ok(()) => {
@@ -1841,6 +1993,7 @@ impl DesktopAppState {
                 Self::emit_from(&tx, &notify, AppMessage::Error(err));
             }
             Self::emit_from(&tx, &notify, AppMessage::RefreshDirectory);
+            carry_tags(&keeper, &tx, &notify, &tagged, false).await;
             duplicates.forget_if_gone(folders).await;
         });
     }
@@ -1857,8 +2010,13 @@ impl DesktopAppState {
 
         let duplicates = Arc::clone(&self.duplicates);
         let scheduler = Arc::clone(&self.media_cache_scheduler);
+        let keeper = Arc::clone(&self.tag_keeper);
+        let paths = action.paths();
+        self.touch_folders_of(paths.iter().map(|(_, path)| path));
         self.rt.spawn(async move {
-            let paths = action.paths();
+            keeper.save_all().await;
+            let mut tagged = Vec::new();
+            let mut gone = Vec::new();
             let _waiting = scheduler.begin_file_operation(paths.clone()).await;
             let res: Result<String, String> = match action {
                 UndoAction::Moved { items } => {
@@ -1881,7 +2039,13 @@ impl DesktopAppState {
                             .move_item(&dst_remote, &dst_path, &src_remote, &src_path, is_dir)
                             .await
                         {
-                            Ok(()) => restored += 1,
+                            Ok(()) => {
+                                restored += 1;
+                                if !is_dir {
+                                    let (from, to) = ((dst_remote, dst_path), (src_remote, src_path));
+                                    tagged.push(FileMove { from, to });
+                                }
+                            }
                             Err(err) => {
                                 if first_err.is_none() {
                                     first_err = Some(err.to_string());
@@ -1900,7 +2064,12 @@ impl DesktopAppState {
                     let mut first_err = None;
                     for (dst_remote, dst_path, is_dir) in items.into_iter().rev() {
                         match backend.delete(&dst_remote, &dst_path, is_dir).await {
-                            Ok(()) => removed += 1,
+                            Ok(()) => {
+                                removed += 1;
+                                if !is_dir {
+                                    gone.push((dst_remote, dst_path));
+                                }
+                            }
                             Err(err) => {
                                 if first_err.is_none() {
                                     first_err = Some(err.to_string());
@@ -1921,6 +2090,10 @@ impl DesktopAppState {
                     is_dir,
                 } => match backend.rename(&remote, &new_path, &old_path, is_dir).await {
                     Ok(()) => {
+                        if !is_dir {
+                            let (from, to) = ((remote.clone(), new_path), (remote, old_path.clone()));
+                            tagged.push(FileMove { from, to });
+                        }
                         let restored_name = old_path.rsplit('/').next().unwrap_or(&old_path);
                         Ok(format!("Undid rename -> {}", restored_name))
                     }
@@ -1944,6 +2117,8 @@ impl DesktopAppState {
                 Err(err) => Self::emit_from(&tx, &notify, AppMessage::Error(err)),
             }
             Self::emit_from(&tx, &notify, AppMessage::RefreshDirectory);
+            carry_tags(&keeper, &tx, &notify, &tagged, false).await;
+            forget_tags(&keeper, &tx, &notify, &gone).await;
             duplicates.forget_if_gone(paths).await;
         });
     }
@@ -1965,7 +2140,13 @@ impl DesktopAppState {
 
         let duplicates = Arc::clone(&self.duplicates);
         let scheduler = Arc::clone(&self.media_cache_scheduler);
+        let keeper = Arc::clone(&self.tag_keeper);
+        if is_cut {
+            let here = cb.items.iter().filter(|item| item.remote == dst_remote);
+            self.touch_folders_of(here.map(|item| &item.entry.path));
+        }
         self.rt.spawn(async move {
+            keeper.save_all().await;
             let mut paths = Vec::new();
             for item in &cb.items {
                 paths.push((dst_remote.clone(), join_path(&dst_dir, &item.entry.name)));
@@ -1982,12 +2163,15 @@ impl DesktopAppState {
             let mut moved_undo: Vec<(String, String, String, String, bool)> = Vec::new();
             let mut copied_undo: Vec<(String, String, bool)> = Vec::new();
             let mut there = names_in(&*backend, &dst_remote, &dst_dir).await;
+            let mut pasted = HashSet::new();
             for item in cb.items {
                 let mut dst_path = join_path(&dst_dir, &item.entry.name);
-                if item.remote == dst_remote && item.entry.path == dst_path {
-                    if is_cut {
-                        continue;
-                    }
+                let is_same = item.remote == dst_remote && item.entry.path == dst_path;
+                if is_same && is_cut {
+                    continue;
+                }
+                // Files from several folders can have the same name.
+                if !pasted.insert(item.entry.name.to_lowercase()) || is_same {
                     let copy = free_copy_name(&item.entry, |name| {
                         there.as_ref().is_some_and(|names| names.contains(&name.to_lowercase()))
                     });
@@ -1996,6 +2180,12 @@ impl DesktopAppState {
                 // Undoing would also remove what was there before, so that isn't offered.
                 let name = dst_path.rsplit('/').next().unwrap_or_default().to_string();
                 let is_new = !is_taken(&there, &name);
+                let from = (item.remote.clone(), item.entry.path.clone());
+                let to = (dst_remote.clone(), dst_path.clone());
+                let replaced = match item.entry.is_dir && !is_new {
+                    true => keeper.before_overwriting(&from, &to).await,
+                    false => Vec::new(),
+                };
                 if let Some(names) = &mut there {
                     names.insert(name.to_lowercase());
                 }
@@ -2012,8 +2202,7 @@ impl DesktopAppState {
                 {
                     Ok(job) => {
                         started += 1;
-                        let from = (item.remote == "local").then(|| item.entry.path.clone());
-                        jobs.push((job.id, from, dst_path.clone()));
+                        jobs.push((job.id, FileMove { from, to }, item.entry.is_dir, replaced));
                         if !is_new {
                             continue;
                         }
@@ -2064,17 +2253,23 @@ impl DesktopAppState {
             Self::emit_from(&tx, &notify, AppMessage::RefreshDirectory);
 
             // The jobs run in the engine. The media cache stays away until they are done.
-            for (id, from, to) in jobs {
+            let mut tagged = Vec::new();
+            for (id, file, is_dir, replaced) in jobs {
                 let is_done = wait_for_job(&*backend, &id).await;
+                keeper.restore(replaced).await;
                 // Files that were moved are not here any more.
-                if let Some(from) = from.filter(|_| is_done && !is_cut) {
-                    scheduler.add_uploaded_from_storage(&from, &dst_remote, &to).await;
+                if is_done && !is_cut && file.from.0 == "local" {
+                    scheduler.add_uploaded_from_storage(&file.from.1, &dst_remote, &file.to.1).await;
+                }
+                if is_done && !is_dir {
+                    tagged.push(file);
                 }
             }
             scheduler.finish_uploads(&dst_remote);
             if started > 0 {
                 Self::emit_from(&tx, &notify, AppMessage::RefreshDirectory);
             }
+            carry_tags(&keeper, &tx, &notify, &tagged, !is_cut).await;
             duplicates.forget_if_gone(folders).await;
         });
     }
@@ -2279,11 +2474,18 @@ impl DesktopAppState {
         open.confirm = None;
         open.changed = false;
         let request = open.request;
+        let keeper = Arc::clone(&self.tag_keeper);
         let duplicates = Arc::clone(&self.duplicates);
         let tx = self.tx.clone();
         let notify = self.on_notify.clone();
         self.rt.spawn(async move {
+            keeper.save_all().await;
             let result = duplicates.delete(&data, which, folder).await;
+            if result.is_ok() && !folder {
+                let gone = data.matching(which).into_iter();
+                let gone: Vec<_> = gone.map(|p| (data.remote.clone(), p.entry.path.clone())).collect();
+                forget_tags(&keeper, &tx, &notify, &gone).await;
+            }
             let done = AppMessage::DuplicatesDeleted { request, which, folder, result };
             Self::emit_from(&tx, &notify, done);
             Self::emit_from(&tx, &notify, AppMessage::RefreshDirectory);
@@ -2368,7 +2570,10 @@ impl DesktopAppState {
 
         let duplicates = Arc::clone(&self.duplicates);
         let scheduler = Arc::clone(&self.media_cache_scheduler);
+        let keeper = Arc::clone(&self.tag_keeper);
+        self.touch_folders_of([&old_path].into_iter());
         self.rt.spawn(async move {
+            keeper.save_all().await;
             let paths = [&old_path, &new_path].map(|path| (remote.clone(), path.clone()));
             let _waiting = scheduler.begin_file_operation(paths.to_vec()).await;
             match backend
@@ -2382,7 +2587,7 @@ impl DesktopAppState {
                         AppMessage::PushUndo(UndoAction::Renamed {
                             remote: remote.clone(),
                             old_path: old_path.clone(),
-                            new_path,
+                            new_path: new_path.clone(),
                             is_dir: entry.is_dir,
                         }),
                     );
@@ -2394,6 +2599,9 @@ impl DesktopAppState {
                     Self::emit_from(&tx, &notify, AppMessage::RefreshDirectory);
                     if entry.is_dir {
                         duplicates.forget_if_gone(vec![(remote, old_path)]).await;
+                    } else {
+                        let file = FileMove { from: (remote.clone(), old_path), to: (remote, new_path) };
+                        carry_tags(&keeper, &tx, &notify, &[file], false).await;
                     }
                 }
                 Err(err) => Self::emit_from(&tx, &notify, AppMessage::Error(err.to_string())),
@@ -2414,7 +2622,11 @@ impl DesktopAppState {
 
         let duplicates = Arc::clone(&self.duplicates);
         let scheduler = Arc::clone(&self.media_cache_scheduler);
+        let keeper = Arc::clone(&self.tag_keeper);
+        self.touch_folders_of(targets.iter().map(|e| &e.path));
         self.rt.spawn(async move {
+            keeper.save_all().await;
+            let mut gone = Vec::new();
             let paths = targets.iter().map(|e| (remote.clone(), e.path.clone())).collect();
             let _waiting = scheduler.begin_file_operation(paths).await;
             let folders = targets.iter().filter(|e| e.is_dir);
@@ -2423,7 +2635,12 @@ impl DesktopAppState {
             let mut first_err = None;
             for entry in targets {
                 match backend.delete(&remote, &entry.path, entry.is_dir).await {
-                    Ok(()) => deleted += 1,
+                    Ok(()) => {
+                        deleted += 1;
+                        if !entry.is_dir {
+                            gone.push((remote.clone(), entry.path));
+                        }
+                    }
                     Err(err) => {
                         if first_err.is_none() {
                             first_err = Some(err.to_string());
@@ -2441,6 +2658,7 @@ impl DesktopAppState {
                 );
             }
             Self::emit_from(&tx, &notify, AppMessage::RefreshDirectory);
+            forget_tags(&keeper, &tx, &notify, &gone).await;
             duplicates.forget_if_gone(folders).await;
         });
     }
@@ -2940,10 +3158,12 @@ impl DesktopAppState {
 
         let backend = Arc::clone(&self.backend);
         let cache = Arc::clone(&self.media_cache_scheduler);
+        let keeper = Arc::clone(&self.tag_keeper);
         let tx = self.tx.clone();
         let notify = self.on_notify.clone();
 
         self.rt.spawn(async move {
+            let mut tags = HostTags::default();
             let mut items = Vec::<DesktopBatchItem>::new();
             let mut dirs_to_create = Vec::<String>::new();
             let mut total_bytes = 0i64;
@@ -2974,6 +3194,8 @@ impl DesktopAppState {
                         let target = join_path(&remote_root, &rel_str);
                         if p.is_dir() {
                             dirs_to_create.push(target);
+                        } else if entry.file_name() == TAGS_FILE_NAME {
+                            tags.add_folder(p, &target);
                         } else {
                             let sz = p.metadata().map(|m| m.len() as i64).unwrap_or(0);
                             total_bytes += sz;
@@ -2990,7 +3212,10 @@ impl DesktopAppState {
                             });
                         }
                     }
+                } else if root_name == TAGS_FILE_NAME {
+                    tags.add_folder(&root_path, &join_path(&dst_dir, root_name));
                 } else {
+                    tags.add_file(&root_path, &dst_dir);
                     let target = join_path(&dst_dir, root_name);
                     let sz = root_path.metadata().map(|m| m.len() as i64).unwrap_or(0);
                     total_bytes += sz;
@@ -3036,9 +3261,23 @@ impl DesktopAppState {
             Self::emit_from(&tx, &notify, AppMessage::BatchUpdated(prepared.clone()));
 
             Self::execute_desktop_batch(
-                backend, cache, tx, notify, prepared, pause_flag, cancel_flag, limit,
+                backend,
+                cache,
+                tx.clone(),
+                notify.clone(),
+                prepared,
+                pause_flag,
+                Arc::clone(&cancel_flag),
+                limit,
             )
             .await;
+            if !cancel_flag.load(Ordering::Relaxed) {
+                let (any, result) = tags.upload(&keeper, &dst_remote).await;
+                report(&tx, &notify, result);
+                if any {
+                    Self::emit_from(&tx, &notify, AppMessage::RefreshDirectory);
+                }
+            }
         });
     }
 
@@ -3075,8 +3314,11 @@ impl DesktopAppState {
         let tx = self.tx.clone();
         let notify = self.on_notify.clone();
         let op = if dst_remote != "local" { "upload" } else { "copy" };
+        let keeper = Arc::clone(&self.tag_keeper);
 
         self.rt.spawn(async move {
+            keeper.save_all().await;
+            let there = names_in(&*backend, &dst_remote, &dst_dir).await;
             let mut started = 0usize;
             let mut jobs = Vec::new();
             let mut first_err = None;
@@ -3085,6 +3327,12 @@ impl DesktopAppState {
                 if dst_remote == "local" && entry.path == dst_path {
                     continue;
                 }
+                let from = ("local".to_string(), entry.path.clone());
+                let to = (dst_remote.clone(), dst_path.clone());
+                let replaced = match entry.is_dir && is_taken(&there, &entry.name) {
+                    true => keeper.before_overwriting(&from, &to).await,
+                    false => Vec::new(),
+                };
                 match backend
                     .start_transfer(
                         op,
@@ -3098,7 +3346,7 @@ impl DesktopAppState {
                 {
                     Ok(job) => {
                         started += 1;
-                        jobs.push((job.id, entry.path, dst_path));
+                        jobs.push((job.id, FileMove { from, to }, entry.is_dir, replaced));
                     }
                     Err(err) => {
                         if first_err.is_none() {
@@ -3124,12 +3372,19 @@ impl DesktopAppState {
             }
             Self::emit_from(&tx, &notify, AppMessage::RefreshDirectory);
 
-            for (id, from, to) in jobs {
-                if wait_for_job(&*backend, &id).await {
-                    cache.add_uploaded_from_storage(&from, &dst_remote, &to).await;
+            let mut tagged = Vec::new();
+            for (id, file, is_dir, replaced) in jobs {
+                let is_done = wait_for_job(&*backend, &id).await;
+                keeper.restore(replaced).await;
+                if is_done {
+                    cache.add_uploaded_from_storage(&file.from.1, &dst_remote, &file.to.1).await;
+                    if !is_dir {
+                        tagged.push(file);
+                    }
                 }
             }
             cache.finish_uploads(&dst_remote);
+            carry_tags(&keeper, &tx, &notify, &tagged, true).await;
         });
     }
 
@@ -3219,7 +3474,9 @@ impl DesktopAppState {
         let tx = self.tx.clone();
         let notify = self.on_notify.clone();
 
+        let keeper = Arc::clone(&self.tag_keeper);
         self.rt.spawn(async move {
+            let mut tags = HostTags::default();
             let mut items = Vec::<DesktopBatchItem>::new();
             let mut dirs_to_create = Vec::<PathBuf>::new();
             let mut total_bytes = 0i64;
@@ -3239,14 +3496,20 @@ impl DesktopAppState {
                         }
                         match backend.list(&src_remote, &dir_remote_path).await {
                             Ok(children) => {
+                                let has_tags = children.iter().any(is_tags_file);
+                                let mut stored_as = HashMap::new();
                                 let mut sorted = children
                                     .into_iter()
-                                    .filter(|c| !is_hidden_app_folder(c))
+                                    .filter(|c| !is_hidden_app_entry(c))
                                     .collect::<Vec<_>>();
                                 sorted.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
                                 let mut names = LocalNames::default();
                                 for child in sorted {
-                                    let child_local = dir_local_path.join(names.free(&child.name));
+                                    let local_name = names.free(&child.name);
+                                    let child_local = dir_local_path.join(&local_name);
+                                    if local_name != child.name {
+                                        stored_as.insert(child.name.clone(), local_name);
+                                    }
                                     if child.is_dir {
                                         dirs_to_create.push(child_local.clone());
                                         stack.push((child.path, child_local));
@@ -3268,6 +3531,9 @@ impl DesktopAppState {
                                             error: String::new(),
                                         });
                                     }
+                                }
+                                if has_tags {
+                                    tags.add_download(&dir_remote_path, &dir_local_path, stored_as);
                                 }
                             }
                             Err(err) => {
@@ -3320,14 +3586,17 @@ impl DesktopAppState {
             Self::execute_desktop_batch(
                 backend,
                 cache,
-                tx,
-                notify,
+                tx.clone(),
+                notify.clone(),
                 prepared,
                 pause_flag,
-                cancel_flag,
+                Arc::clone(&cancel_flag),
                 limit,
             )
             .await;
+            if !cancel_flag.load(Ordering::Relaxed) {
+                report(&tx, &notify, tags.download(&keeper, &src_remote).await);
+            }
         });
     }
 
@@ -3378,9 +3647,12 @@ impl DesktopAppState {
     /// A copy can be found or finished while its video is already open.
     fn update_video_copy(&mut self) {
         let Some(video) = self.video.as_ref().filter(|v| !v.show_copy) else { return };
-        if video.remote == self.current_remote
-            && video.entry.path == join_path(&self.current_path, &video.entry.name)
-        {
+        let folder = parent_path(&video.entry.path);
+        let is_listed = match &self.subfolders {
+            Some(view) => view.manifests.contains_key(&folder),
+            None => folder == self.current_path,
+        };
+        if video.remote == self.current_remote && is_listed {
             let copy = self.cached_copy(&video.entry).filter(is_video_entry);
             if let Some(video) = &mut self.video {
                 video.copy = copy;
@@ -3464,13 +3736,13 @@ impl DesktopAppState {
 
     /// The copy of a picture or video in the media cache of the open folder.
     fn cached_copy(&self, entry: &FileEntry) -> Option<FileEntry> {
-        let rec = self.current_folder_cache_manifest.entries.get(&entry.name)?;
+        let rec = self.manifest_of(entry)?.entries.get(&entry.name)?;
         if rec.cached_file_name.is_empty() {
             return None;
         }
         Some(FileEntry {
             name: rec.cached_file_name.clone(),
-            path: join_path(&media_cache_dir_path(&self.current_path), &rec.cached_file_name),
+            path: join_path(&media_cache_dir_path(&parent_path(&entry.path)), &rec.cached_file_name),
             size: if rec.cached_size > 0 { rec.cached_size } else { entry.size },
             mime_type: if rec.cached_mime_type.is_empty() {
                 entry.mime_type.clone()
@@ -3496,18 +3768,17 @@ impl DesktopAppState {
 
     pub fn viewer_cached_media_path_for(
         &self,
-        folder_path: &str,
         entry: &FileEntry,
         prefer_cached: bool,
     ) -> Option<String> {
         if !prefer_cached {
             return None;
         }
-        let rec = self.current_folder_cache_manifest.entries.get(&entry.name)?;
+        let rec = self.manifest_of(entry)?.entries.get(&entry.name)?;
         if rec.cached_file_name.is_empty() {
             None
         } else {
-            Some(join_path(&media_cache_dir_path(folder_path), &rec.cached_file_name))
+            Some(join_path(&media_cache_dir_path(&parent_path(&entry.path)), &rec.cached_file_name))
         }
     }
 
@@ -3529,7 +3800,6 @@ impl DesktopAppState {
         self.viewer_focus_index.store(start_idx, Ordering::Relaxed);
         self.image_viewer = Some(ImageViewerState {
             remote: self.current_remote.clone(),
-            folder_path: self.current_path.clone(),
             entries: Arc::new(images),
             current_index: start_idx,
             prefer_cached,
@@ -3602,9 +3872,7 @@ impl DesktopAppState {
         let mut keep_keys = HashSet::new();
         for idx in keep_start..=keep_end {
             let entry = &viewer.entries[idx];
-            let cached_path = self.viewer_cached_media_path_for(
-                &viewer.folder_path,
-                entry,
+            let cached_path = self.viewer_cached_media_path_for(entry,
                 viewer.prefer_cached,
             );
             keep_keys.insert(self.viewer_image_key(&viewer.remote, entry, cached_path.as_deref()));
@@ -3623,9 +3891,7 @@ impl DesktopAppState {
 
         for idx in indices {
             let entry = viewer.entries[idx].clone();
-            let cached_path = self.viewer_cached_media_path_for(
-                &viewer.folder_path,
-                &entry,
+            let cached_path = self.viewer_cached_media_path_for(&entry,
                 viewer.prefer_cached,
             );
             let key = self.viewer_image_key(&viewer.remote, &entry, cached_path.as_deref());
@@ -3637,7 +3903,7 @@ impl DesktopAppState {
             let media_mgr = Arc::clone(&self.media_cache_manager);
             let media_cfg = self.media_cache_config.clone();
             let remote = viewer.remote.clone();
-            let folder_path = viewer.folder_path.clone();
+            let folder_path = parent_path(&entry.path);
             let tx = self.tx.clone();
             let notify = self.on_notify.clone();
 
@@ -3699,7 +3965,14 @@ impl DesktopAppState {
         let thumb_cache = Arc::clone(&self.thumbnail_cache);
         let media_mgr = Arc::clone(&self.media_cache_manager);
         let media_cfg = self.media_cache_config.clone();
-        let cache_folder = self.caches_folder(&viewer.remote, &viewer.folder_path);
+        let cached_folders: HashSet<String> = viewer
+            .entries
+            .iter()
+            .map(|e| parent_path(&e.path))
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .filter(|folder| self.caches_folder(&viewer.remote, folder))
+            .collect();
         let tx = self.tx.clone();
         let notify = self.on_notify.clone();
         let target_px: u32 = 180;
@@ -3723,10 +3996,11 @@ impl DesktopAppState {
                 };
                 let entry = &viewer.entries[idx];
                 processed.insert(idx);
+                let folder_path = parent_path(&entry.path);
 
                 let cached_thumb_path = media_mgr.get_cached_thumbnail_path(
                     &viewer.remote,
-                    &viewer.folder_path,
+                    &folder_path,
                     &entry.name,
                 );
                 let cache_key = ThumbnailCache::compute_key(
@@ -3751,7 +4025,7 @@ impl DesktopAppState {
                         &notify,
                         AppMessage::ThumbnailLoaded { cache_key, thumb },
                     );
-                } else if cache_folder {
+                } else if cached_folders.contains(&folder_path) {
                     // Single download -> decode strip thumb AND cache into `.img/` sequentially!
                     if let Some(src_file) = thumb_cache
                         .resolve_original_source_file(&viewer.remote, entry)
@@ -3789,11 +4063,11 @@ impl DesktopAppState {
                         let tx_m = tx.clone();
                         let notify_m = notify.clone();
                         let r_m = viewer.remote.clone();
-                        let f_m = viewer.folder_path.clone();
+                        let f_m = folder_path.clone();
                         let _ = media_mgr
                             .cache_single_image_if_needed(
                                 &viewer.remote,
-                                &viewer.folder_path,
+                                &folder_path,
                                 entry,
                                 &media_cfg,
                                 Some(&src_file),

@@ -688,6 +688,9 @@ fn confirm_dialog(
                 }
                 help_text(ui, &names);
             }
+            if whole && side.has_tags {
+                note(ui, Tone::Warn, "Files here have tags or are favorites. That is deleted with the folder.");
+            }
             if better > 0 {
                 let text = if better == 1 {
                     "1 picture here is the better version of the two.".to_string()

@@ -15,6 +15,7 @@ pub mod models;
 pub mod mrc;
 #[cfg(feature = "gui")]
 pub mod state;
+pub mod tags;
 #[cfg(feature = "gui")]
 pub mod theme;
 pub mod thumbnail_cache;

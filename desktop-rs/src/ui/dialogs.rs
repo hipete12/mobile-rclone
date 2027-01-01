@@ -11,6 +11,7 @@ use crate::theme::{
     SPACE_MD, SPACE_SM, SPACE_XS,
 };
 use crate::ui::icons;
+use crate::ui::tags::FilterDraft;
 use crate::ui::widgets::{
     help_text,
     checkbox, checkbox_row, dialog, dialog_with, elided_label, field, list_row, note, paint_icon,
@@ -47,6 +48,8 @@ pub struct ExplorerDialogState {
 
     pub show_local_upload_picker: bool,
 
+    pub tag_filter: Option<FilterDraft>,
+
     pub open_with_custom_cmd: String,
     pub open_with_always: bool,
 }
@@ -74,6 +77,7 @@ impl ExplorerDialogState {
             || self.rename_target.is_some()
             || self.delete_targets.is_some()
             || self.show_local_upload_picker
+            || self.tag_filter.is_some()
     }
 }
 
