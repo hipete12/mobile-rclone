@@ -106,6 +106,14 @@ class PriorityMediaCacheScheduler(
     private val _backgroundStatus = MutableStateFlow(BackgroundCacheStatus())
     val backgroundStatus: StateFlow<BackgroundCacheStatus> = _backgroundStatus.asStateFlow()
 
+    private val _config = MutableStateFlow(config)
+    val currentConfig: StateFlow<MediaCacheConfig> = _config.asStateFlow()
+
+    private val _isCachingUploads = MutableStateFlow(false)
+
+    /** Whether uploaded pictures still wait for their copies. */
+    val isCachingUploads: StateFlow<Boolean> = _isCachingUploads.asStateFlow()
+
     private val _manifestUpdates = MutableSharedFlow<Triple<String, String, MediaCacheManifest>>(
         extraBufferCapacity = 256, onBufferOverflow = BufferOverflow.DROP_OLDEST
     )
@@ -143,8 +151,14 @@ class PriorityMediaCacheScheduler(
                 isScanning = isRunning && (open != null || scanning != null || queue.isNotEmpty()),
                 elsewhere = isRunning && openKey != null && tasks.none { it.key == openKey }
             )
+            _config.value = config
+            showUploaded()
             changes.value++
         }
+    }
+
+    private fun showUploaded() {
+        _isCachingUploads.value = isActive && (uploaded.isNotEmpty() || stopUploaded != null)
     }
 
     /** Waits until [take] finds something. */
@@ -324,6 +338,7 @@ class PriorityMediaCacheScheduler(
                     val again = uploaded.getOrPut(key) { Uploaded(folder.remote, folder.path) }
                     again.complete = again.complete || folder.complete
                 }
+                showUploaded()
                 key !in uploaded
             }
             if (isOver) manager.forgetUploads { remote, path -> folderKey(remote, path) == key }

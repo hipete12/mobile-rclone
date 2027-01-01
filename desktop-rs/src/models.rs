@@ -1,5 +1,6 @@
+use crate::helpers::{is_image_entry, is_inside_media_cache_path, parent_path};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -906,6 +907,8 @@ pub struct BackgroundCacheStatus {
     pub is_scanning: bool,
     /// The open folder is done, the work is for other ones.
     pub elsewhere: bool,
+    /// Uploaded pictures still wait for their copies.
+    pub caching_uploads: bool,
 }
 
 impl BackgroundCacheStatus {
@@ -1036,6 +1039,8 @@ pub struct DesktopBatchItem {
     pub local_dest_path: String,
     pub size_bytes: i64,
     pub status: TransferBatchItemStatus,
+    /// It was the same on the remote already.
+    pub unchanged: bool,
     pub error: String,
 }
 
@@ -1067,9 +1072,63 @@ pub struct DesktopTransferBatch {
     pub unchanged_files: usize,
     /// Shared, because the lists of large batches are passed around a lot.
     pub items: Arc<Vec<DesktopBatchItem>>,
+    /// Pictures of this upload that get a small copy, and how many have theirs.
+    pub pictures_to_cache: usize,
+    pub pictures_cached: usize,
+    /// Everything is uploaded, and copies are still being made.
+    pub is_caching: bool,
 }
 
 impl DesktopTransferBatch {
+    /// Such as "120/300 cached", `None` when nothing is cached.
+    pub fn cached_label(&self) -> Option<String> {
+        (self.pictures_to_cache > 0)
+            .then(|| format!("{}/{} cached", self.pictures_cached, self.pictures_to_cache))
+    }
+
+    /// Counts the pictures that get a copy. `cached` has the indexes of those that have one.
+    pub fn count_copies(&mut self, cached: &HashSet<usize>, config: &MediaCacheConfig, working: bool) {
+        let is_picture = |path: &str| {
+            let name = path.rsplit('/').next().unwrap_or_default().to_string();
+            is_image_entry(&FileEntry { name, size: 1, ..Default::default() })
+        };
+        let mut covered: HashMap<String, bool> = HashMap::new();
+        (self.pictures_to_cache, self.pictures_cached) = (0, 0);
+        if config.enabled && self.direction == TransferBatchDirection::Upload {
+            for item in self.items.iter() {
+                // The normal caching looks after files that were there before.
+                let skipped = item.unchanged || item.status == TransferBatchItemStatus::Failed;
+                if skipped || !is_picture(&item.remote_path) || is_inside_media_cache_path(&item.remote_path) {
+                    continue;
+                }
+                let folder = parent_path(&item.remote_path);
+                if !*covered.entry(folder).or_insert_with_key(|f| config.covers(&self.dst_remote, f)) {
+                    continue;
+                }
+                self.pictures_to_cache += 1;
+                let sent = item.status == TransferBatchItemStatus::Completed;
+                self.pictures_cached += usize::from(sent && cached.contains(&item.index));
+            }
+        }
+        self.is_caching = working
+            && self.status == TransferBatchStatus::Completed
+            && self.pictures_cached < self.pictures_to_cache;
+    }
+
+    /// The files of this upload that have a copy in `manifest`, the one of `folder`.
+    pub fn copies_in(&self, folder: &str, manifest: &MediaCacheManifest) -> Vec<usize> {
+        let has_copy = |item: &&DesktopBatchItem| {
+            let Some(name) = item.remote_path.strip_prefix(folder) else { return false };
+            let name = if folder.is_empty() { name } else { name.strip_prefix('/').unwrap_or("/") };
+            // With another size it is the copy of a file that was there before.
+            manifest.entries.get(name).is_some_and(|copy| {
+                !copy.cached_file_name.is_empty()
+                    && (item.size_bytes <= 0 || copy.source_size == item.size_bytes)
+            })
+        };
+        self.items.iter().filter(has_copy).map(|item| item.index).collect()
+    }
+
     pub fn transferred_bytes_overall(&self) -> i64 {
         (self.completed_bytes + self.active_file_transferred).min(self.total_bytes.max(0))
     }

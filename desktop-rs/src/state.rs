@@ -374,6 +374,8 @@ pub struct DesktopAppState {
     pub transfers: Vec<TransferJob>,
     pub batches: Vec<DesktopTransferBatch>,
     pub batch_controls: HashMap<String, (Arc<AtomicBool>, Arc<AtomicBool>)>,
+    /// The files of every upload that have a small copy, by index.
+    batch_copies: HashMap<String, HashSet<usize>>,
     pub next_batch_seq: u64,
     pub active_stream: Option<StreamRegistration>,
     /// Where a download of the streamed file would be.
@@ -571,6 +573,7 @@ impl DesktopAppState {
             transfers: Vec::new(),
             batches: Vec::new(),
             batch_controls: HashMap::new(),
+            batch_copies: HashMap::new(),
             next_batch_seq: 1,
             active_stream: None,
             active_stream_file: None,
@@ -1179,6 +1182,7 @@ impl DesktopAppState {
                     path,
                     manifest,
                 } => {
+                    self.mark_copies(&remote, &path, &manifest);
                     if remote == self.current_remote && path == self.current_path {
                         self.current_folder_cache_manifest = manifest;
                         self.update_video_copy();
@@ -1194,7 +1198,11 @@ impl DesktopAppState {
                     }
                 }
                 AppMessage::BackgroundCacheStatusUpdated(status) => {
+                    let was_caching = self.background_cache_status.caching_uploads;
                     self.background_cache_status = status;
+                    if was_caching != self.background_cache_status.caching_uploads {
+                        self.recount_copies();
+                    }
                 }
                 AppMessage::ComparisonReady { request, result } => {
                     self.show_comparison(request, result)
@@ -1423,6 +1431,7 @@ impl DesktopAppState {
         } else {
             self.background_cache_status = BackgroundCacheStatus::default();
         }
+        self.recount_copies();
     }
 
     pub fn sync_current_folder_cache_now(&mut self) {
@@ -2442,7 +2451,31 @@ impl DesktopAppState {
         id
     }
 
-    fn upsert_batch(&mut self, batch: DesktopTransferBatch) {
+    /// Notes which uploaded files of a folder have a copy now.
+    fn mark_copies(&mut self, remote: &str, folder: &str, manifest: &MediaCacheManifest) {
+        let uploads = self.batches.iter_mut();
+        for batch in uploads.filter(|b| b.direction == TransferBatchDirection::Upload && b.dst_remote == remote) {
+            let found = batch.copies_in(folder.trim_matches('/'), manifest);
+            if found.is_empty() {
+                continue;
+            }
+            let cached = self.batch_copies.entry(batch.id.clone()).or_default();
+            cached.extend(found);
+            batch.count_copies(cached, &self.media_cache_config, self.background_cache_status.caching_uploads);
+        }
+    }
+
+    fn recount_copies(&mut self) {
+        let nothing = HashSet::new();
+        for batch in &mut self.batches {
+            let cached = self.batch_copies.get(&batch.id).unwrap_or(&nothing);
+            batch.count_copies(cached, &self.media_cache_config, self.background_cache_status.caching_uploads);
+        }
+    }
+
+    fn upsert_batch(&mut self, mut batch: DesktopTransferBatch) {
+        let cached = self.batch_copies.entry(batch.id.clone()).or_default();
+        batch.count_copies(cached, &self.media_cache_config, self.background_cache_status.caching_uploads);
         if let Some(pos) = self.batches.iter().position(|b| b.id == batch.id) {
             self.batches[pos] = batch;
         } else {
@@ -2532,6 +2565,7 @@ impl DesktopAppState {
         self.cancel_batch(batch_id);
         self.batches.retain(|b| b.id != batch_id);
         self.batch_controls.remove(batch_id);
+        self.batch_copies.remove(batch_id);
     }
 
     pub fn clear_finished_batches(&mut self) {
@@ -2543,6 +2577,7 @@ impl DesktopAppState {
             .collect();
         for id in &remove_ids {
             self.batch_controls.remove(id);
+            self.batch_copies.remove(id);
         }
         self.batches.retain(|b| !b.status.is_terminal());
     }
@@ -2699,6 +2734,7 @@ impl DesktopAppState {
                             } else {
                                 moved.unwrap_or(0).max(0)
                             };
+                            item.unchanged = moved.is_none();
                             if moved.is_none() {
                                 batch.unchanged_files += 1;
                             }
@@ -2829,6 +2865,7 @@ impl DesktopAppState {
             if let Some((size, time)) = folders[&folder].get(&item.remote_path) {
                 if *size == item.size_bytes && (time - modified.as_millis() as i64).abs() < 1000 {
                     item.status = TransferBatchItemStatus::Completed;
+                    item.unchanged = true;
                     unchanged += 1;
                 }
             }
@@ -2893,6 +2930,9 @@ impl DesktopAppState {
             only_changed,
             unchanged_files: 0,
             items: Arc::default(),
+            pictures_to_cache: 0,
+            pictures_cached: 0,
+            is_caching: false,
         };
         self.upsert_batch(initial.clone());
         self.status_message = Some(format!("Preparing upload for \"{}\"…", title));
@@ -2945,6 +2985,7 @@ impl DesktopAppState {
                                 local_dest_path: String::new(),
                                 size_bytes: sz,
                                 status: TransferBatchItemStatus::Pending,
+                                unchanged: false,
                                 error: String::new(),
                             });
                         }
@@ -2961,6 +3002,7 @@ impl DesktopAppState {
                         local_dest_path: String::new(),
                         size_bytes: sz,
                         status: TransferBatchItemStatus::Pending,
+                        unchanged: false,
                         error: String::new(),
                     });
                 }
@@ -3164,6 +3206,9 @@ impl DesktopAppState {
             only_changed: false,
             unchanged_files: 0,
             items: Arc::default(),
+            pictures_to_cache: 0,
+            pictures_cached: 0,
+            is_caching: false,
         };
         self.upsert_batch(initial.clone());
         self.status_message = Some(format!("Preparing download for \"{}\"…", title));
@@ -3219,6 +3264,7 @@ impl DesktopAppState {
                                             local_dest_path: child_local.to_string_lossy().into_owned(),
                                             size_bytes: child.size.max(0),
                                             status: TransferBatchItemStatus::Pending,
+                                            unchanged: false,
                                             error: String::new(),
                                         });
                                     }
@@ -3245,6 +3291,7 @@ impl DesktopAppState {
                         local_dest_path: local_dest.to_string_lossy().into_owned(),
                         size_bytes: root.size.max(0),
                         status: TransferBatchItemStatus::Pending,
+                        unchanged: false,
                         error: String::new(),
                     });
                 }

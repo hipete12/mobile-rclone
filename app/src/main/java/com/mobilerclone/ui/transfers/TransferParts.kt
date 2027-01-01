@@ -61,6 +61,8 @@ internal data class TransferView(
     val speed: String,
     val secondsLeft: Long?,
     val files: String? = null,
+    /** "120/300 cached", for uploads with pictures that get small copies. */
+    val cached: String? = null,
     val error: String = ""
 ) {
     val percent: String? get() = fraction?.let { "${(it * 100f).roundToInt()}%" }
@@ -102,6 +104,7 @@ internal fun UploadBatch.toView() = TransferView(
     speed = RcloneConfigHelper.formatSpeed(speedBytesPerSec),
     secondsLeft = etaSeconds,
     files = if (totalFiles > 0) "$completedFiles of $totalFiles files" else null,
+    cached = cachedCount?.let { "$it cached" },
     error = lastError
 )
 

@@ -66,7 +66,7 @@ internal fun ActivityBanners(
     padding: PaddingValues
 ) {
     val activities = listOfNotNull(
-        state.uploadBatches.firstOrNull { it.isActive || it.canResume }?.let { transferActivity(it, controller) },
+        state.uploadBatches.run { firstOrNull { it.isActive || it.canResume } ?: firstOrNull { it.isCaching } }?.let { transferActivity(it, controller) },
         state.activeStream?.let { stream ->
             Activity(
                 Icons.Outlined.Podcasts, "Streaming ${stream.fileName}",
@@ -87,6 +87,14 @@ private fun transferActivity(batch: UploadBatch, controller: MainController): Ac
     val done = "${batch.completedFiles} of ${counted(batch.totalFiles, "file")}"
     val open = { controller.openProgressDetail(ProgressDetailTarget.Batch(batch.id)) }
     val noun = if (batch.isDownload) "Download" else "Upload"
+    if (batch.isCaching) {
+        return Activity(
+            Icons.Outlined.PhotoLibrary,
+            "Uploaded, ${batch.cachedCount} cached – ${batch.title}",
+            onClick = open,
+            progress = batch.picturesCached.toFloat() / batch.picturesToCache
+        )
+    }
     if (batch.canResume) {
         val failed = batch.status == UploadBatchStatus.FAILED
         return Activity(
@@ -97,11 +105,13 @@ private fun transferActivity(batch: UploadBatch, controller: MainController): Ac
             button = "Resume" to { controller.resumeUploadBatch(batch.id) }
         )
     }
+    // Both numbers have to fit on a phone.
+    val short = batch.cachedCount?.let { "${batch.completedFiles}/${batch.totalFiles}, $it cached" } ?: done
     val text = if (batch.status == UploadBatchStatus.PREPARING) {
         val count = if (batch.totalFiles > 0) "${batch.stagedFiles} of ${counted(batch.totalFiles, "file")}" else "files"
         "Preparing $count – ${batch.title}"
     } else {
-        "${batch.verbPresent} $done – ${batch.activeFileName.ifBlank { batch.title }}"
+        "${batch.verbPresent} $short – ${batch.activeFileName.ifBlank { batch.title }}"
     }
     return Activity(
         if (batch.isDownload) Icons.Outlined.FileDownload else Icons.Outlined.FileUpload,

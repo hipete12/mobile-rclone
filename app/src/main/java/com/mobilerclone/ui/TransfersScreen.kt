@@ -252,7 +252,7 @@ private fun TransferCard(
             )
             Column(side.padding(top = 8.dp)) {
                 StatPair(view.percent, view.amount, view.speed.ifEmpty { null })
-                StatPair(null, view.files, view.timeLeft?.let { "$it left" })
+                StatPair(null, listOfNotNull(view.files, view.cached).joinToString(", ").ifEmpty { null }, view.timeLeft?.let { "$it left" })
             }
         }
         if (view.error.isNotBlank()) ErrorText(view.error, side.padding(top = 8.dp), maxLines = 4)
@@ -308,6 +308,7 @@ private fun FinishedFacts(view: TransferView, showFacts: Boolean, modifier: Modi
             }
             amount?.let { StatText(it, centred) }
             view.files?.let { StatText(it, centred) }
+            view.cached?.let { StatText(it, centred) }
             view.speed.ifEmpty { null }?.let { StatText("$it on average", centred) }
         }
     }

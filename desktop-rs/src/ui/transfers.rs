@@ -474,10 +474,17 @@ fn batch_view(batch: &DesktopTransferBatch) -> CardView {
         speed: format_speed(batch.speed_bytes_per_sec),
         time_left: time_left(batch.eta_seconds()),
         files: format!("{} of {} files", batch.completed_files, batch.total_files),
-        detail: if batch.active_file_name.is_empty() {
-            batch.status_detail.clone()
-        } else {
-            batch.active_file_name.clone()
+        detail: {
+            let now = if batch.active_file_name.is_empty() {
+                &batch.status_detail
+            } else {
+                &batch.active_file_name
+            };
+            match batch.cached_label() {
+                Some(cached) if now.is_empty() => cached,
+                Some(cached) => format!("{cached}, {now}"),
+                None => now.clone(),
+            }
         },
         error: if batch.status == TransferBatchStatus::Failed {
             batch.last_error.clone()

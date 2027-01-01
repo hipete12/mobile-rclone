@@ -13,6 +13,7 @@ import com.mobilerclone.security.KeystoreSeedStore
 import com.mobilerclone.service.TransferAndStreamService
 import com.mobilerclone.ui.ImageThumbnailCache
 import com.mobilerclone.upload.AndroidUploadSourceBridge
+import com.mobilerclone.upload.UploadCopies
 import com.mobilerclone.upload.UploadListener
 import com.mobilerclone.upload.UploadQueueManager
 import java.io.File
@@ -59,7 +60,8 @@ class MobileRcloneApp : Application() {
                     scheduler.addUploaded(remote, path, file, temporary, isNew)
 
                 override fun onUploadsFinished(remote: String) = scheduler.finishUploads(remote)
-            }
+            },
+            copies = mediaCacheManager.backgroundScheduler.run { UploadCopies(currentConfig, isCachingUploads, manifestUpdates) }
         ).also { it.setTransferLimits(transferLimits) }
     }
 

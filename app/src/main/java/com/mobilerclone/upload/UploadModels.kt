@@ -54,7 +54,9 @@ data class UploadBatchItem(
     /** Date of the source file, 0 when unknown. */
     val lastModifiedMillis: Long = 0L,
     /** Completed without an upload because the remote already had the same file. */
-    val unchanged: Boolean = false
+    val unchanged: Boolean = false,
+    /** The media cache has a small copy of it. */
+    val isCached: Boolean = false
 )
 
 @Serializable
@@ -95,6 +97,13 @@ data class UploadBatch(
     val speedBytesPerSec: Double = 0.0,
     val statusDetail: String = "",
     val lastError: String = "",
+    /** Pictures of this upload that get a small copy, and how many have theirs. */
+    val picturesToCache: Int = 0,
+    val picturesCached: Int = 0,
+    /** Everything is uploaded, and copies are still being made. */
+    val isCaching: Boolean = false,
+    /** False for uploads of versions that did not keep track of the copies. */
+    val followsCopies: Boolean = false,
     val createdAtMillis: Long = System.currentTimeMillis(),
     val updatedAtMillis: Long = System.currentTimeMillis()
 ) {
@@ -122,6 +131,10 @@ data class UploadBatch(
                 else -> "$sent $files uploaded, $unchangedFiles already up to date"
             }
         }
+
+    /** Such as "120/300", null when nothing is cached. */
+    val cachedCount: String?
+        get() = if (picturesToCache > 0) "$picturesCached/$picturesToCache" else null
 
     val isActive: Boolean
         get() = status == UploadBatchStatus.PREPARING ||

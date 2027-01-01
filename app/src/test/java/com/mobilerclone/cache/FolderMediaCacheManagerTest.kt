@@ -10,6 +10,9 @@ import com.mobilerclone.rclone.ClipboardMode
 import com.mobilerclone.ui.FakeRcloneBackend
 import com.mobilerclone.ui.MainController
 import com.mobilerclone.ui.ThumbnailCacheCore
+import com.mobilerclone.upload.UploadBatch
+import com.mobilerclone.upload.UploadBatchStatus
+import com.mobilerclone.upload.UploadCopies
 import com.mobilerclone.upload.UploadListener
 import com.mobilerclone.upload.UploadQueueManager
 import com.mobilerclone.upload.UploadSourceBridge
@@ -873,8 +876,9 @@ class FolderMediaCacheManagerTest {
             scheduler.duringFileOperation(listOf("cloud" to "trip", "cloud" to "old/trip")) {
                 val before = paths
                 // Even a slow move sees no writes, and the viewer can't write either.
+                // A copy that was just written may not be known to the manager yet, so the storage decides.
                 val entry = backend.list("cloud", "trip")
-                    .first { !it.isDir && manager.getCachedEntry("cloud", "trip", it.name) == null }
+                    .first { file -> !file.isDir && before.none { it.startsWith("trip/.img/${file.name}") } }
                 assertNull(manager.cacheSingleImageIfNeeded("cloud", "trip", entry, MediaCacheConfig(enabled = true)))
                 open("other")
                 delay(250)
@@ -1191,8 +1195,11 @@ class FolderMediaCacheManagerTest {
                 override fun onUploaded(remote: String, path: String, file: File, temporary: Boolean, isNew: Boolean) =
                     scheduler.addUploaded(remote, path, file, temporary, isNew)
                 override fun onUploadsFinished(remote: String) = scheduler.finishUploads(remote)
-            }
+            },
+            copies = scheduler.run { UploadCopies(currentConfig, isCachingUploads, manifestUpdates) }
         )
+        val seen = Collections.synchronizedList(mutableListOf<UploadBatch>())
+        val watching = CoroutineScope(Dispatchers.Default).launch { queue.batches.collect { seen += it } }
         try {
             backend.putDir("cloud", "Trip")
             queue.onEngineReady()
@@ -1201,11 +1208,33 @@ class FolderMediaCacheManagerTest {
             waitFor("temporary files to go") { keptFiles.isEmpty() }
             waitFor("the end of the upload") { queue.batches.value.none { it.isActive } }
             assertEquals(22, queue.batches.value.single().completedFiles)
+            // The note gets no copy, and the count goes on after the last file was sent.
+            waitFor("the count") { queue.batches.value.single().run { cachedCount == "21/21" && !isCaching } }
+            val counts = synchronized(seen) { seen.toList() }.filter { it.items.isNotEmpty() }
+            assertEquals(setOf(21), counts.map { it.picturesToCache }.toSet())
+            assertTrue(counts.all { it.picturesCached <= it.completedFiles })
+            assertEquals(counts.map { it.picturesCached }.sorted(), counts.map { it.picturesCached })
+            assertTrue("a count before the end", counts.any { it.picturesCached < 21 })
+            waitFor("it to be saved") {
+                File(workRoot, "queue/upload_batches").listFiles().orEmpty().any { "\"picturesCached\":21" in it.readText() }
+            }
+            // With the copies waiting for a video, the upload is over long before them.
+            scheduler.setPaused(CachePause.PLAYBACK, true)
+            backend.putDir("cloud", "later")
+            queue.enqueueSafFolder("content://tree", "cloud", "later")
+            waitFor("the second upload") { queue.batches.value.any { it.cachedCount == "0/21" && it.isCaching } }
+            assertEquals(UploadBatchStatus.COMPLETED, queue.batches.value.first { it.isCaching }.status)
+            scheduler.setPaused(CachePause.PLAYBACK, false)
+            waitFor("its copies") { queue.batches.value.all { it.cachedCount == "21/21" && !it.isCaching } }
+            // Nothing is counted when nothing is cached.
+            scheduler.updateConfig(MediaCacheConfig())
+            waitFor("no count") { queue.batches.value.all { it.cachedCount == null } }
             assertEquals(emptyList<String>(), backend.downloadCalls)
-            assertEquals(21, engine.calls.get())
+            assertEquals("one for every picture", 42, engine.calls.get())
             val left = File(workRoot, "queue/upload_staging").walk().filter { it.isFile }.toList()
             assertEquals(emptyList<File>(), left)
         } finally {
+            watching.cancel()
             queue.shutdown()
         }
     }

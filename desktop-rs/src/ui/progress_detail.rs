@@ -307,6 +307,19 @@ fn batch_body(ui: &mut Ui, batch: &DesktopTransferBatch, icon: &str, verb: &str)
     } else if !batch.status_detail.is_empty() {
         help_text(ui, &batch.status_detail);
     }
+    if batch.pictures_to_cache > 0 {
+        let (done, total) = (batch.pictures_cached, batch.pictures_to_cache);
+        split_row(
+            ui,
+            "cached",
+            20.0,
+            80.0,
+            |ui| elided_label(ui, "Pictures cached", medium(FONT_ROW_META), p.text_primary),
+            |ui| elided_label(ui, &format!("{done}/{total}"), regular(FONT_ROW_META), p.text_muted),
+        );
+        progress_bar(ui, Some(done as f32 / total as f32), Tone::Info);
+        ui.add_space(SPACE_XS);
+    }
     if !batch.last_error.is_empty() {
         error_box(ui, &batch.last_error);
     }

@@ -1025,6 +1025,9 @@ fn banner_buttons_act_themselves_and_the_rest_of_the_banner_opens_details() {
         only_changed: false,
         unchanged_files: 0,
         items: Default::default(),
+        pictures_to_cache: 0,
+        pictures_cached: 0,
+        is_caching: false,
     }];
 
     h.step(vec![], Modifiers::NONE, 0.2);
