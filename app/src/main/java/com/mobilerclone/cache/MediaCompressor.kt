@@ -94,6 +94,7 @@ class AndroidMediaCompressor(
      * files are converted at once, the others load or save in the meantime.
      */
     private val converters = Semaphore(MAX_CONVERTERS)
+    private val memory = MemoryBudget(MAX_PICTURES_MB)
 
     override suspend fun compressImage(
         sourceFile: File,
@@ -102,7 +103,20 @@ class AndroidMediaCompressor(
         qualityPercent: Int,
         maxDimensionPx: Int
     ): CompressedOutput = onConverter(Dispatchers.IO) {
-        val targetMax = if (maxDimensionPx > 0) maxDimensionPx else 8192
+        val targetMax = if (maxDimensionPx > 0) maxDimensionPx else MAX_DIMENSION_PX
+        memory.use(decodedBytes(sourceFile, targetMax)) {
+            compressDecoded(sourceFile, destFile, algorithm, qualityPercent, maxDimensionPx, targetMax)
+        }
+    }
+
+    private fun compressDecoded(
+        sourceFile: File,
+        destFile: File,
+        algorithm: ImageCompressionAlgorithm,
+        qualityPercent: Int,
+        maxDimensionPx: Int,
+        targetMax: Int
+    ): CompressedOutput {
         val decoded = ImageThumbnailCache.decodeSampledBitmap(sourceFile, targetMax)
             ?: throw IllegalStateException("Unable to decode image ${sourceFile.name}")
 
@@ -127,26 +141,41 @@ class AndroidMediaCompressor(
             sourceFile.copyTo(destFile, overwrite = true)
         }
 
-        CompressedOutput(
+        return CompressedOutput(
             outputFile = destFile,
             sizeBytes = destFile.length(),
             mimeType = algorithm.mimeType
         )
     }
 
+    /** What decoding takes: the picture in its new size, and as much again while it is made smaller. */
+    private fun decodedBytes(file: File, maxDimPx: Int): Long {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(file.absolutePath, bounds)
+        val (w, h) = bounds.outWidth.toDouble() to bounds.outHeight.toDouble()
+        // Not known for some formats. A square is the most it can be.
+        if (w <= 0 || h <= 0) return 8L * maxDimPx * maxDimPx
+        val scale = min(1.0, maxDimPx / max(w, h))
+        return (w * scale * h * scale * 8).toLong()
+    }
+
     override suspend fun fingerprint(copy: File, source: File): ImagePrint? = onConverter(Dispatchers.IO) {
-        val bitmap = BitmapFactory.decodeFile(copy.absolutePath) ?: return@onConverter null
-        val (width, height) = bitmap.width to bitmap.height
-        val pixels = IntArray(width * height)
-        bitmap.getPixels(pixels, 0, width, 0, 0, width, height)
-        bitmap.recycle()
+        val (print, size) = memory.use(decodedBytes(copy, MAX_DIMENSION_PX)) {
+            BitmapFactory.decodeFile(copy.absolutePath)?.let { bitmap ->
+                val (w, h) = bitmap.width to bitmap.height
+                val print = ImageFingerprint.of(w, h) { y, row -> bitmap.getPixels(row, 0, w, 0, y, w, 1) }
+                bitmap.recycle()
+                print to (w to h)
+            }
+        } ?: return@onConverter null
+        val (width, height) = size
         val original = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeFile(source.absolutePath, original)
         // The copy is upright, the file may say that it has to be turned.
         val isTurned = (original.outWidth > original.outHeight) != (width > height) && width != height
-        val size = listOf(original.outWidth, original.outHeight).map { it.coerceAtLeast(0) }
-        val (w, h) = if (isTurned) size.reversed() else size
-        ImagePrint(ImageFingerprint.of(pixels, width, height), w, h)
+        val sides = listOf(original.outWidth, original.outHeight).map { it.coerceAtLeast(0) }
+        val (w, h) = if (isTurned) sides.reversed() else sides
+        ImagePrint(print, w, h)
     }
 
     override suspend fun extractVideoPoster(
@@ -385,6 +414,12 @@ class AndroidMediaCompressor(
     companion object {
         /** How many files the phone itself works on at the same moment. */
         const val MAX_CONVERTERS = 8
+
+        /** The longest side of a copy in the size of the original. */
+        private const val MAX_DIMENSION_PX = 8192
+
+        /** The memory for the pictures among them. */
+        private const val MAX_PICTURES_MB = 256
 
         internal fun scaleBitmapIfNeeded(bitmap: Bitmap, maxDimensionPx: Int): Bitmap {
             if (maxDimensionPx <= 0) return bitmap

@@ -695,6 +695,14 @@ fn render_path(
     }
 }
 
+/// Lets the user choose one or more folders on this computer.
+fn pick_folders() -> Option<Vec<std::path::PathBuf>> {
+    #[cfg(windows)]
+    return crate::ui::folder_dialog::pick_folders();
+    #[cfg(not(windows))]
+    rfd::FileDialog::new().pick_folders()
+}
+
 fn render_add_menu(
     ui: &mut egui::Ui,
     state: &mut DesktopAppState,
@@ -707,7 +715,7 @@ fn render_add_menu(
         }
         if MenuItem::new(icons::FOLDER_OPEN, "Upload folders…").show(ui).clicked() {
             ui.close_menu();
-            if let Some(folders) = rfd::FileDialog::new().pick_folders() {
+            if let Some(folders) = pick_folders() {
                 state.upload_host_paths(folders);
             }
         }
@@ -721,7 +729,7 @@ fn render_add_menu(
         }
         if MenuItem::new(icons::REFRESH, "Update folders (changes only)…").show(ui).on_hover_text(tip).clicked() {
             ui.close_menu();
-            if let Some(folders) = rfd::FileDialog::new().pick_folders() {
+            if let Some(folders) = pick_folders() {
                 state.update_from_host_paths(folders);
             }
         }
@@ -880,13 +888,14 @@ fn render_explorer_banners(
             b.status.is_active()
                 || matches!(b.status, TransferBatchStatus::Paused | TransferBatchStatus::Failed)
         })
+        .or_else(|| state.batches.iter().find(|b| b.is_caching))
         .cloned();
     let stream = state.active_stream.clone();
     let cache_on = state.media_cache_config.enabled;
     let folder_cache = state
         .folder_cache_status
         .clone()
-        .filter(|s| cache_on && !s.is_syncing && (s.cached_item_count > 0 || s.read_only_skipped));
+        .filter(|s| cache_on && !s.is_syncing && (s.cached_item_count > 0 || s.refusal.is_some()));
     let background = state.background_cache_status.clone();
     let show_progress = cache_on && background.is_visible();
     if batch.is_none() && stream.is_none() && folder_cache.is_none() && !show_progress {
@@ -904,6 +913,7 @@ fn render_explorer_banners(
                 (TransferBatchStatus::Failed, false) => "Download failed at",
                 (TransferBatchStatus::Paused, true) => "Upload paused at",
                 (TransferBatchStatus::Paused, false) => "Download paused at",
+                (TransferBatchStatus::Completed, _) => "Uploaded",
                 (_, true) if batch.only_changed => "Updating",
                 (_, true) => "Uploading",
                 (_, false) => "Downloading",
@@ -911,26 +921,35 @@ fn render_explorer_banners(
             let speed = format_speed(batch.speed_bytes_per_sec);
             let speed = if speed.is_empty() { speed } else { format!(", {speed}") };
             // Numbers first: a long folder name must not push them out.
-            let title = format!(
-                "{verb} {} of {} files ({:.0}%{speed}) – {}",
-                batch.completed_files,
-                batch.total_files,
-                batch.overall_progress() * 100.0,
-                batch.title,
-            );
+            let cached = batch.cached_label().map_or_else(String::new, |label| format!(", {label}"));
+            let title = if batch.is_caching {
+                format!("{verb}{cached} – {}", batch.title)
+            } else {
+                format!(
+                    "{verb} {} of {} files ({:.0}%{speed}){cached} – {}",
+                    batch.completed_files,
+                    batch.total_files,
+                    batch.overall_progress() * 100.0,
+                    batch.title,
+                )
+            };
+            let progress = batch
+                .is_caching
+                .then(|| batch.pictures_cached as f32 / batch.pictures_to_cache.max(1) as f32);
             let (tone, icon) = match batch.status {
                 TransferBatchStatus::Failed => (Tone::Danger, icons::ERROR),
                 TransferBatchStatus::Paused => (Tone::Neutral, icons::PAUSE),
+                _ if batch.is_caching => (Tone::Neutral, icons::CACHE),
                 _ if upload => (Tone::Neutral, icons::UPLOAD),
                 _ => (Tone::Neutral, icons::DOWNLOAD),
             };
-            let (details, clicked) = clickable_banner(ui, "batch", tone, icon, &title, None, |ui| {
+            let (details, clicked) = clickable_banner(ui, "batch", tone, icon, &title, progress, |ui| {
                 ui.spacing_mut().item_spacing.x = SPACE_XS;
                 if batch.status.is_active() {
                     if Btn::ghost("Pause").small().show(ui).clicked() {
                         state.pause_batch(&batch.id);
                     }
-                } else if Btn::ghost("Resume").small().show(ui).clicked() {
+                } else if !batch.is_caching && Btn::ghost("Resume").small().show(ui).clicked() {
                     state.resume_batch(&batch.id);
                 }
                 Btn::ghost("Details").small().show(ui).clicked()
@@ -981,8 +1000,8 @@ fn render_explorer_banners(
             );
             open_detail |= details || clicked;
         } else if let Some(status) = folder_cache {
-            let (tone, icon, title) = if status.read_only_skipped {
-                let title = "Media cache skipped: this storage is read-only".to_string();
+            let (tone, icon, title) = if let Some(refusal) = status.refusal {
+                let title = format!("No new copies, {}", refusal.label());
                 (Tone::Warn, icons::WARNING, title)
             } else {
                 let title = format!(

@@ -403,8 +403,8 @@ fn media_cache_form(
     } else if !covered {
         note(ui, Tone::Neutral, "This folder is not one of the places you chose to cache.");
     } else if let Some(status) = &state.folder_cache_status {
-        if status.read_only_skipped {
-            note(ui, Tone::Warn, "This storage is read-only, so nothing can be cached here.");
+        if let Some(refusal) = status.refusal {
+            note(ui, Tone::Warn, &format!("Nothing new is cached, {}.", refusal.label()));
         } else if status.cached_item_count > 0 {
             let text = format!(
                 "Files cached: {}. The copies take {} instead of {}, saving about {} per view.",

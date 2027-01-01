@@ -7,8 +7,10 @@ use mobile_rclone_desktop::media_cache::{
     RustMediaCompressor,
 };
 use mobile_rclone_desktop::models::{
-    BackgroundCacheStatus, CacheLocation, CachePause, FileEntry, ImageCompressionAlgorithm,
-    MediaCacheConfig, MediaCacheManifest, VideoCompressionAlgorithm,
+    BackgroundCacheStatus, CacheLocation, CachePause, CachedMediaEntry, DesktopBatchItem,
+    DesktopTransferBatch, FileEntry, ImageCompressionAlgorithm, MediaCacheConfig, MediaCacheManifest,
+    TransferBatchDirection, TransferBatchItemStatus, TransferBatchStatus, VideoCompressionAlgorithm,
+    WriteRefusal,
 };
 use mobile_rclone_desktop::thumbnail_cache::{resolve_safe_local_file, ThumbnailCache};
 mod common;
@@ -293,7 +295,7 @@ async fn oversized_video_uses_http_stream_poster_without_full_download_and_read_
     assert!(*compressor.last_poster_was_http.lock().unwrap());
     assert_eq!(compressor.video_calls.load(Ordering::SeqCst), 0);
 
-    // Read-only remote marks itself read_only_skipped
+    // Read-only remote is left alone
     let ro_entries = backend.list("ro_remote", "pics").await.unwrap();
     let ro_status = mgr
         .sync_folder(
@@ -307,7 +309,7 @@ async fn oversized_video_uses_http_stream_poster_without_full_download_and_read_
             |_| {},
         )
         .await;
-    assert!(ro_status.read_only_skipped);
+    assert_eq!(ro_status.refusal, Some(WriteRefusal::NotAllowed));
     assert_eq!(backend.state.lock().unwrap().download_calls.load(Ordering::SeqCst), 0);
 }
 
@@ -1453,6 +1455,7 @@ fn an_upload_of_a_folder_makes_its_copies_on_the_way() {
         st.files.keys().filter(|k| k.contains("/.img/") && k.ends_with(".webp")).count()
     };
     let mut made_during_upload = 0;
+    let mut counts = Vec::new();
     let mut upload = |app: &mut DesktopAppState, only_changed: bool, wanted: usize| {
         if only_changed {
             app.update_from_host_paths(vec![source.clone()]);
@@ -1464,8 +1467,19 @@ fn an_upload_of_a_folder_makes_its_copies_on_the_way() {
             let is_active = app.batches.iter().any(|b| b.status.is_active());
             if is_active {
                 made_during_upload = made();
-            } else if made() == wanted {
-                return;
+            }
+            let newest = app.batches.first().filter(|b| b.completed_files > 0);
+            if let Some(batch) = newest {
+                // Only new pictures are counted, not the note.
+                let count = (batch.pictures_cached, batch.pictures_to_cache);
+                assert!(count.0 <= batch.completed_files, "{batch:?}");
+                if counts.last() != Some(&count) {
+                    counts.push(count);
+                }
+                if !is_active && made() == wanted && count.0 == count.1 {
+                    assert!(!batch.is_caching);
+                    return;
+                }
             }
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -1479,7 +1493,175 @@ fn an_upload_of_a_folder_makes_its_copies_on_the_way() {
     upload(&mut app, true, 91);
     assert_eq!(downloads(&fake), 0);
     assert_eq!(compressor.image_calls.load(Ordering::SeqCst), 91);
+    let first: Vec<usize> = counts.iter().filter(|c| c.1 == 90).map(|c| c.0).collect();
+    assert!(first.len() > 2 && first.is_sorted() && first.ends_with(&[90]), "{counts:?}");
+    assert_eq!(counts.last(), Some(&(1, 1)));
+
+    // With the copies waiting for something else, the upload is over long before them.
+    app.media_cache_scheduler.set_paused(CachePause::FileOperation, true);
+    app.current_path = "later".to_string();
+    app.upload_host_paths(vec![source.clone()]);
+    let wait = |app: &mut DesktopAppState, what: &str, done: &dyn Fn(&DesktopTransferBatch) -> bool| {
+        for _ in 0..2000 {
+            app.poll_messages();
+            if done(&app.batches[0]) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("{what}: {:?}", app.batches[0]);
+    };
+    wait(&mut app, "waiting", &|b| b.is_caching && b.cached_label().as_deref() == Some("0/91 cached"));
+    assert_eq!(app.batches[0].status, TransferBatchStatus::Completed);
+    app.media_cache_scheduler.set_paused(CachePause::FileOperation, false);
+    wait(&mut app, "done", &|b| !b.is_caching && b.cached_label().as_deref() == Some("91/91 cached"));
+    // Nothing is counted when nothing is cached.
+    app.update_media_cache_config(MediaCacheConfig::default());
+    assert_eq!(app.batches[0].cached_label(), None);
     assert!(made_during_upload > 0, "copies are made while the upload is running");
     let hidden = walkdir::WalkDir::new(&source).into_iter().flatten().any(|f| f.file_name() == ".img");
     assert!(!hidden, "nothing is written next to the files on this device");
+}
+
+#[test]
+fn only_pictures_that_get_a_copy_are_counted() {
+    use std::collections::HashSet;
+    use TransferBatchItemStatus::{Completed, Failed, Pending, Running};
+    let item = |(index, (path, status, unchanged)): (usize, (&str, TransferBatchItemStatus, bool))| DesktopBatchItem {
+        index,
+        display_name: path.to_string(),
+        source_local_path: path.to_string(),
+        remote_path: path.to_string(),
+        local_dest_path: String::new(),
+        size_bytes: 100,
+        status,
+        unchanged,
+        error: String::new(),
+    };
+    let files = [
+        ("夏/1.jpg", Completed, false),
+        ("夏/2.jpg", Completed, false),
+        ("夏/3.jpg", Running, false),
+        ("夏天/1.jpg", Pending, false),
+        ("夏/v.mp4", Completed, false),
+        ("夏/n.txt", Completed, false),
+        ("夏/same.jpg", Completed, true),
+        ("夏/broken.jpg", Failed, false),
+        ("夏/.img/1.webp", Completed, false),
+        ("top.png", Completed, false),
+    ];
+    let mut batch = DesktopTransferBatch {
+        id: "b".into(),
+        title: "Trip".into(),
+        direction: TransferBatchDirection::Upload,
+        src_remote: String::new(),
+        src_dir: String::new(),
+        dst_remote: "cloud".into(),
+        dst_dir: String::new(),
+        status: TransferBatchStatus::Running,
+        status_detail: String::new(),
+        last_error: String::new(),
+        created_at_ms: 0,
+        total_files: files.len(),
+        completed_files: 0,
+        failed_files: 0,
+        total_bytes: 0,
+        completed_bytes: 0,
+        active_file_name: String::new(),
+        active_file_transferred: 0,
+        active_file_total: 0,
+        speed_bytes_per_sec: 0.0,
+        only_changed: false,
+        unchanged_files: 0,
+        items: Arc::new(files.into_iter().enumerate().map(item).collect()),
+        pictures_to_cache: 0,
+        pictures_cached: 0,
+        is_caching: false,
+    };
+    let manifest = |files: &[(&str, i64)]| MediaCacheManifest {
+        entries: files
+            .iter()
+            .map(|(name, size)| {
+                let entry = CachedMediaEntry {
+                    source_name: name.to_string(),
+                    source_size: *size,
+                    cached_file_name: format!("{name}.webp"),
+                    ..Default::default()
+                };
+                (name.to_string(), entry)
+            })
+            .collect(),
+        ..Default::default()
+    };
+    // 2.jpg is the copy of an older file of that name, and 3.jpg isn't there yet.
+    let copies = batch.copies_in("夏", &manifest(&[("1.jpg", 100), ("2.jpg", 50), ("3.jpg", 100)]));
+    assert_eq!(copies, [0, 2]);
+    assert_eq!(batch.copies_in("", &manifest(&[("top.png", 100), ("1.jpg", 100)])), [9]);
+    let copies: HashSet<usize> = copies.into_iter().collect();
+    batch.count_copies(&copies, &caching(), true);
+    assert_eq!(batch.cached_label().as_deref(), Some("1/5 cached"));
+    assert!(!batch.is_caching, "the upload is still running");
+    batch.status = TransferBatchStatus::Completed;
+    batch.count_copies(&copies, &caching(), true);
+    assert!(batch.is_caching);
+    batch.count_copies(&copies, &caching(), false);
+    assert!(!batch.is_caching);
+    let location = CacheLocation { remote: "cloud".into(), path: "夏".into() };
+    let chosen = MediaCacheConfig { all_remotes: false, locations: vec![location], ..caching() };
+    batch.count_copies(&copies, &chosen, true);
+    assert_eq!(batch.cached_label().as_deref(), Some("1/3 cached"));
+    batch.direction = TransferBatchDirection::Download;
+    batch.count_copies(&copies, &caching(), true);
+    assert_eq!(batch.cached_label(), None);
+}
+
+/// Errors with "403" in them used to make the whole storage count as read-only.
+#[tokio::test]
+async fn passing_errors_and_one_closed_folder_do_not_make_a_storage_read_only() {
+    let backend = Arc::new(FakeBackend::new());
+    let compressor = Arc::new(StubCompressor::default());
+    let work = TempDir::new().unwrap();
+    {
+        let mut st = backend.state.lock().unwrap();
+        for path in ["busy/a.jpg", "slow/IMG_20240403.jpg", "shared/b.jpg", "mine/c.jpg"] {
+            st.put_file("cloud", path, vec![1; 100], 1_700_000_000_000);
+        }
+        let errors = [
+            ("busy/", "googleapi: Error 403: User Rate Limit Exceeded., userRateLimitExceeded"),
+            ("slow/", "slow/.img/IMG_20240403.jpg.webp: i/o timeout"),
+            ("shared/", "googleapi: Error 403: The user does not have sufficient permissions for this file."),
+        ];
+        st.upload_errors = errors.map(|(start, error)| (start.to_string(), error.to_string())).into();
+    }
+    let manager = FolderMediaCacheManager::new(
+        Arc::clone(&backend) as Arc<dyn RcloneBackend>,
+        Arc::clone(&compressor) as Arc<dyn MediaCompressionEngine>,
+        work.path(),
+        None,
+    );
+    let sync = |folder: &'static str| {
+        let (backend, manager) = (&backend, &manager);
+        async move {
+            let entries = backend.list("cloud", folder).await.unwrap();
+            let stop = Arc::new(AtomicBool::new(false));
+            manager.sync_folder("cloud", folder, &entries, &caching(), false, stop, |_| {}, |_| {}).await
+        }
+    };
+    for folder in ["busy", "slow"] {
+        let status = sync(folder).await;
+        assert_eq!(status.refusal, None, "{folder}");
+        assert!(status.last_error.is_some(), "{folder}");
+    }
+    assert_eq!(sync("shared").await.refusal, Some(WriteRefusal::NotAllowed));
+    // Nothing is downloaded for it again, and the other folders go on.
+    let before = downloads(&backend);
+    assert_eq!(sync("shared").await.refusal, Some(WriteRefusal::NotAllowed));
+    assert_eq!(downloads(&backend), before);
+    let mine = sync("mine").await;
+    assert_eq!((mine.refusal, mine.cached_item_count), (None, 1));
+    // The storage answers again.
+    backend.state.lock().unwrap().upload_errors.clear();
+    for folder in ["busy", "slow"] {
+        assert_eq!(sync(folder).await.cached_item_count, 1, "{folder}");
+    }
 }

@@ -229,7 +229,8 @@ data class FolderCacheStatus(
     val cachedItemCount: Int = 0,
     val totalOriginalBytes: Long = 0L,
     val totalCachedBytes: Long = 0L,
-    val readOnlySkipped: Boolean = false,
+    /** Nothing can be written here at the moment. */
+    val refusal: WriteRefusal? = null,
     val lastError: String? = null
 ) {
     val savedBytes: Long

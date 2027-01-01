@@ -258,6 +258,9 @@ object DemoData {
             activeFileTotalBytes = if (status == UploadBatchStatus.UPLOADING) 9 * MB else 0,
             speedBytesPerSec = if (status == UploadBatchStatus.UPLOADING) 3.7 * MB else 0.0,
             lastError = if (status == UploadBatchStatus.FAILED) "webdav: 507 Insufficient Storage: quota exceeded for user zhangwei on cloud.example.cn" else "",
+            picturesToCache = if (download) 0 else total - total / 4,
+            picturesCached = if (download) 0 else done / 2,
+            isCaching = status == UploadBatchStatus.COMPLETED,
             createdAtMillis = NOW,
             updatedAtMillis = NOW
         )

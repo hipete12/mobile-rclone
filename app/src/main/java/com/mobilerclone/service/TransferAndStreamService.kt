@@ -10,6 +10,7 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
+import android.util.Log
 import androidx.core.app.NotificationCompat
 import com.mobilerclone.MainActivity
 import com.mobilerclone.MobileRcloneApp
@@ -49,7 +50,8 @@ class TransferAndStreamService : Service() {
                 putExtra(EXTRA_STREAM_TITLE, fileName)
                 putExtra(EXTRA_STREAM_TOKEN, token)
             }
-            context.startForegroundService(intent)
+            // Not allowed when the app has just left the screen. The stream works without it.
+            runCatching { context.startForegroundService(intent) }
         }
 
         fun notifyTransfersActive(context: Context) {
@@ -74,6 +76,10 @@ class TransferAndStreamService : Service() {
     @Volatile
     private var activeStreamToken: String? = null
 
+    /** The last start that has arrived here. */
+    @Volatile
+    private var lastStartId = 0
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
@@ -82,6 +88,7 @@ class TransferAndStreamService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        lastStartId = startId
         when (intent?.action) {
             ACTION_START_STREAM -> {
                 activeStreamTitle = intent.getStringExtra(EXTRA_STREAM_TITLE) ?: "Media stream"
@@ -111,8 +118,14 @@ class TransferAndStreamService : Service() {
             NOTIFICATION_ID,
             buildNotification("Open the app to go on with your transfers", "Android stopped them after six hours in the background", ongoing = false)
         )
-        stopSelf()
+        stopUnlessStarted()
     }
+
+    /**
+     * Android ends the app when a service that was started for the foreground stops before it got there.
+     * So it goes on when another start is on its way, which `stopSelf()` would not notice.
+     */
+    private fun stopUnlessStarted() = stopSelfResult(lastStartId)
 
     private fun endStream(revoke: Boolean) {
         val token = activeStreamToken
@@ -150,7 +163,7 @@ class TransferAndStreamService : Service() {
                 if (running.isEmpty() && activeBatches.isEmpty() && streamName == null) {
                     stopForeground(STOP_FOREGROUND_REMOVE)
                     getSystemService(NotificationManager::class.java)?.cancel(NOTIFICATION_ID)
-                    stopSelf()
+                    stopUnlessStarted()
                     break
                 }
 
@@ -203,14 +216,20 @@ class TransferAndStreamService : Service() {
 
     private fun promoteForeground(title: String, content: String) {
         val notification = buildNotification(title, content)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(
-                NOTIFICATION_ID,
-                notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC or ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
-            )
-        } else {
-            startForeground(NOTIFICATION_ID, notification)
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(
+                    NOTIFICATION_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC or ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+                )
+            } else {
+                startForeground(NOTIFICATION_ID, notification)
+            }
+        } catch (err: IllegalStateException) {
+            // Refused in the background, and after the six hours a day. What is running goes on for as
+            // long as Android lets it, and an interrupted batch continues when the app is opened.
+            Log.w("TransferService", "Not allowed in the foreground", err)
         }
     }
 

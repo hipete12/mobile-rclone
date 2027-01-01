@@ -146,7 +146,7 @@ impl FolderMediaCacheManager {
                         Some(entry) => self.backend.stat(remote, &entry.path).await.is_ok(),
                         None => false,
                     };
-                    if there && !self.is_remote_read_only(remote) {
+                    if there && self.refusal(remote, folder_path).is_none() {
                         self.write_prints(remote, &cache_dir, stored).await;
                     }
                 }

@@ -1,5 +1,6 @@
 package com.mobilerclone.upload
 
+import com.mobilerclone.cache.MediaCacheManifest
 import com.mobilerclone.rclone.FileEntry
 import com.mobilerclone.rclone.JobLimiter
 import com.mobilerclone.rclone.RcloneBackend
@@ -25,6 +26,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.io.File
@@ -93,7 +95,8 @@ class UploadQueueManager(
     private val dispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val minStagingHeadroomBytes: Long = 128L * 1024L * 1024L,
     private val retryDelaysMs: List<Long> = listOf(1500L, 4000L),
-    private val listener: UploadListener? = null
+    private val listener: UploadListener? = null,
+    private val copies: UploadCopies? = null
 ) {
     private val scope = CoroutineScope(SupervisorJob() + dispatcher)
     private val batchesDir = File(storageRootDir, "upload_batches").apply { mkdirs() }
@@ -125,6 +128,47 @@ class UploadQueueManager(
 
     init {
         loadPersistedBatchesFromDisk()
+        if (copies != null) scope.launch { followCopies(copies) }
+    }
+
+    /** Keeps the numbers of cached pictures up to date, also after an upload is over. */
+    private suspend fun followCopies(copies: UploadCopies) = coroutineScope {
+        val news = ConcurrentHashMap<Pair<String, String>, MediaCacheManifest>()
+        val wake = Channel<Unit>(Channel.CONFLATED)
+        launch {
+            copies.manifests.collect { (remote, folder, manifest) ->
+                news[remote to folder.trim('/')] = manifest
+                wake.trySend(Unit)
+            }
+        }
+        launch { copies.config.collect { wake.trySend(Unit) } }
+        launch { copies.isWorking.collect { wake.trySend(Unit) } }
+        val unsaved = HashSet<String>()
+        while (true) {
+            // Saving takes long for many files, so it waits until there is nothing new for a while.
+            if (unsaved.isEmpty()) wake.receive() else if (withTimeoutOrNull(3000) { wake.receive() } == null) {
+                stateMutex.withLock {
+                    unsaved.forEach { id -> batchMap[id]?.let(::saveBatchLocked) }
+                }
+                unsaved.clear()
+                continue
+            }
+            val latest = news.keys.toList().mapNotNull { key -> news.remove(key)?.let { key to it } }
+            stateMutex.withLock {
+                for (batch in batchMap.values.toList()) {
+                    if (!batch.followsCopies || batch.isDownload) continue
+                    val marked = latest.filter { (place, _) -> place.first == batch.dstRemote }
+                        .fold(batch) { now, (place, manifest) -> markCached(now, place.second, manifest) }
+                    val counted = countCopies(marked, copies)
+                    if (counted == batch) continue
+                    batchMap[batch.id] = counted
+                    unsaved += batch.id
+                }
+                if (unsaved.isNotEmpty()) publishBatchesLocked()
+            }
+            // Every copy is announced, which is more often than anybody can read it.
+            delay(300)
+        }
     }
 
     /** Applies right away. With a smaller number, files in transfer are still finished. */
@@ -471,7 +515,7 @@ class UploadQueueManager(
         cancelRequested.remove(initial.id)
         scope.launch {
             stateMutex.withLock {
-                saveBatchLocked(initial)
+                saveBatchLocked(initial.copy(followsCopies = copies != null))
                 publishBatchesLocked()
                 if (engineReady && !workerStarted) {
                     workerStarted = true
@@ -912,7 +956,15 @@ class UploadQueueManager(
                 wakeupChannel.receive()
                 continue
             }
-            executeBatch(nextBatchId)
+            try {
+                executeBatch(nextBatchId)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                // Such as too little memory. It must not end the app, nor the work on other batches.
+                pauseAsInterrupted(nextBatchId, summarizeError(t))
+                delay(1000)
+            }
         }
     }
 
@@ -1302,7 +1354,9 @@ class UploadQueueManager(
             val changed = if (item == null) {
                 cur
             } else {
-                recomputeMetrics(cur.copy(items = cur.items.map { if (it.index == item.index) item else it }))
+                recomputeMetrics(cur.copy(items = cur.items.map {
+                    if (it.index == item.index) item.copy(isCached = item.isCached || it.isCached) else it
+                }))
             }
             val next = showActive(changed, run).copy(updatedAtMillis = System.currentTimeMillis())
             run.unsaved = run.unsaved || finished
@@ -1456,7 +1510,7 @@ class UploadQueueManager(
         val failedFiles = items.count { it.status == UploadItemStatus.FAILED }
         val totalBytes = if (items.isNotEmpty()) items.sumOf { it.sizeBytes.coerceAtLeast(0L) } else batch.totalBytes
         val completedBytes = completedItems.sumOf { it.sizeBytes.coerceAtLeast(0L) }
-        return batch.copy(
+        val counted = batch.copy(
             totalFiles = totalFiles,
             stagedFiles = stagedFiles,
             completedFiles = completedItems.size,
@@ -1465,6 +1519,7 @@ class UploadQueueManager(
             totalBytes = totalBytes,
             completedBytes = completedBytes
         )
+        return countCopies(counted, copies)
     }
 
     private fun loadPersistedBatchesFromDisk() {
@@ -1480,7 +1535,7 @@ class UploadQueueManager(
     }
 
     private fun saveBatchLocked(batch: UploadBatch) {
-        val stamped = batch.copy(updatedAtMillis = System.currentTimeMillis())
+        val stamped = countCopies(batch, copies).copy(updatedAtMillis = System.currentTimeMillis())
         batchMap[batch.id] = stamped
         val target = File(batchesDir, "${batch.id}.json")
         val tmp = File(batchesDir, "${batch.id}.json.tmp")

@@ -266,6 +266,14 @@ private fun BatchDetail(batch: UploadBatch, controller: MainController, onDismis
                 Column {
                     Heading(view)
                     Metrics(transferMetrics(view, elapsed, "Files done" to "${batch.completedFiles} of ${batch.totalFiles}"))
+                    batch.cachedCount?.let { count ->
+                        ProgressRow(
+                            progress = batch.picturesCached.toFloat() / batch.picturesToCache,
+                            label = "Pictures cached",
+                            value = count,
+                            modifier = Modifier.padding(top = 16.dp)
+                        )
+                    }
                     if (batch.activeFileName.isNotBlank() && batch.status == UploadBatchStatus.UPLOADING) {
                         Text(
                             "Transferring now",

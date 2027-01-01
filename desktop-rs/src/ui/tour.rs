@@ -282,6 +282,13 @@ const STATE_STEPS: &[Step] = &[
         app.state.background_cache_status = cache_progress(None);
         true
     }),
+    Step::new("35_upload_copies_left.png", |app| {
+        inject_transfers(app);
+        app.state.batches.retain(|b| b.id == "b5");
+        let batch = &mut app.state.batches[0];
+        (batch.pictures_cached, batch.pictures_to_cache, batch.is_caching) = (120, 300, true);
+        true
+    }),
     Step::new("36_grid_selected.png", |app| {
         app.state.enter_grid_view(
             GridViewConfig {
@@ -934,6 +941,7 @@ fn batch(
                 local_dest_path: String::new(),
                 size_bytes: per_file,
                 status: item_status,
+                unchanged: false,
                 error: if item_status == ItemStatus::Failed {
                     "googleapi: Error 403: The user's Drive storage quota has been exceeded, storageQuotaExceeded".into()
                 } else {
@@ -978,6 +986,9 @@ fn batch(
         only_changed: false,
         unchanged_files: 0,
         items: items.into(),
+        pictures_to_cache: if direction == Dir::Upload { total - total / 8 } else { 0 },
+        pictures_cached: if direction == Dir::Upload { done * 3 / 4 } else { 0 },
+        is_caching: false,
     }
 }
 

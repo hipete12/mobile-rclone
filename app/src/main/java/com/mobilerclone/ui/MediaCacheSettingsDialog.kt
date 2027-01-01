@@ -311,9 +311,9 @@ private fun CurrentFolder(
     val muted = MaterialTheme.colorScheme.onSurfaceVariant
     Column {
         Text(label, style = MaterialTheme.typography.bodyLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
-        if (status != null && status.readOnlySkipped) {
+        if (status?.refusal != null) {
             Text(
-                "Nothing is cached here because this storage is read-only.",
+                "Nothing new is cached, ${status.refusal.label}.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.error
             )

@@ -152,6 +152,7 @@ impl State {
             tasks.any(|t| self.open_key.as_ref().is_none_or(|open| *open == t.key()));
         BackgroundCacheStatus {
             elsewhere: is_running && !open_folder_waits,
+            caching_uploads: self.active() && (!self.uploaded.is_empty() || self.stop_uploaded.is_some()),
             is_running,
             paused: operation.or(self.pauses.first().copied()).filter(|_| is_running),
             processed_files: self.processed,
@@ -353,7 +354,7 @@ impl Shared {
                 if let Some(entries) = &entries {
                     st.enqueue_children(&task, entries);
                     if task.thorough {
-                        if let Planned::Done(FolderCacheStatus { last_error: None, read_only_skipped: false, .. }) = &planned {
+                        if let Planned::Done(FolderCacheStatus { last_error: None, refusal: None, .. }) = &planned {
                             st.complete.insert(task.key(), look_of(entries));
                         }
                     }
@@ -460,13 +461,14 @@ impl Shared {
             };
             let done =
                 self.manager.cache_uploaded(remote, path, &config, &stop, &mut on_manifest).await;
-            let mut st = self.state.lock().unwrap();
-            st.stop_uploaded = None;
-            // Interrupted, for example by a video.
-            if !done && stop.load(Ordering::SeqCst) && st.active() && st.config.covers(remote, path) {
-                let again = Uploaded { since: Instant::now(), complete };
-                st.uploaded.entry(key).or_insert(again).complete |= complete;
-            }
+            self.update(|st| {
+                st.stop_uploaded = None;
+                // Interrupted, for example by a video.
+                if !done && stop.load(Ordering::SeqCst) && st.active() && st.config.covers(remote, path) {
+                    let again = Uploaded { since: Instant::now(), complete };
+                    st.uploaded.entry(key.clone()).or_insert(again).complete |= complete;
+                }
+            });
         }
     }
 

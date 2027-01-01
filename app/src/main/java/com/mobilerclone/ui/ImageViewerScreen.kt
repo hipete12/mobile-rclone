@@ -74,11 +74,14 @@ import com.mobilerclone.ui.components.BackButton
 import com.mobilerclone.ui.components.BarAction
 import com.mobilerclone.ui.components.CopySwitch
 import com.mobilerclone.ui.components.EmptyState
+import com.mobilerclone.ui.explorer.uniqueKeys
 import com.mobilerclone.ui.theme.Dimens
 import com.mobilerclone.ui.theme.MobileRcloneTheme
 import kotlin.math.abs
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /** Shows the pictures of a folder on black, in the dark colours whatever the theme of the app is. */
 @Composable
@@ -185,7 +188,10 @@ private fun ViewerContent(
                 val resolved = thumbnailCache.resolveOriginalSourceFile(viewer.remote, item)
                 val sourceFile = resolved?.first
                 if (sourceFile != null) {
-                    val bmp = ImageThumbnailCache.decodeSampledBitmap(sourceFile, 180)
+                    // Not on the main thread, which would stand still for every picture.
+                    val bmp = withContext(Dispatchers.IO) {
+                        runCatching { ImageThumbnailCache.decodeSampledBitmap(sourceFile, 180) }.getOrNull()
+                    }
                         ?: thumbnailCache.loadThumbnail(viewer.remote, item, 180, null)
                     if (bmp != null) stripThumbnails[item.path] = bmp
                     controller.cacheImageEntryOnDemand(
@@ -423,6 +429,7 @@ private fun Filmstrip(
     onSelect: (Int) -> Unit
 ) {
     val scheme = MaterialTheme.colorScheme
+    val keys = remember(entries) { uniqueKeys(entries) }
     BoxWithConstraints(
         Modifier
             .fillMaxWidth()
@@ -435,7 +442,7 @@ private fun Filmstrip(
             contentPadding = PaddingValues(horizontal = ((maxWidth - StripItem) / 2).coerceAtLeast(0.dp)),
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            itemsIndexed(entries, key = { _, item -> item.path }) { idx, item ->
+            itemsIndexed(entries, key = { i, _ -> keys[i] }) { idx, item ->
                 val current = idx == currentIndex
                 val shape = MaterialTheme.shapes.small
                 Box(

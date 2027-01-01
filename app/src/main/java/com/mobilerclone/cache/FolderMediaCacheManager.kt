@@ -234,7 +234,7 @@ class FolderMediaCacheManager(
     private val folderMutexes = ConcurrentHashMap<String, Mutex>()
     private val manifestMutexes = ConcurrentHashMap<String, Mutex>()
     private val manifestsByFolder = ConcurrentHashMap<String, MediaCacheManifest>()
-    private val readOnlyRemotes = ConcurrentHashMap.newKeySet<String>()
+    private val refusals = WriteRefusals()
 
     private val failed = FailedFiles(File(workRootDir, "media_cache_failed.json"))
     private val jobs = JobLimiter(MediaCacheConfig.DEFAULT_PARALLEL_JOBS)
@@ -274,8 +274,6 @@ class FolderMediaCacheManager(
         config.caches(remote, folderPath) &&
             !RcloneConfigHelper.isInsideMediaCachePath(folderPath) &&
             !isLocalStorage(remote)
-
-    fun isRemoteReadOnly(remote: String): Boolean = remote in readOnlyRemotes
 
     private fun folderKey(remote: String, folderPath: String): String =
         "$remote::${folderPath.trim('/')}"
@@ -401,13 +399,13 @@ class FolderMediaCacheManager(
         if (!mayCache(remote, path, cfg)) return@withContext Planned.Done(nothing)
         val key = folderKey(remote, path)
         if (retry) {
-            readOnlyRemotes.remove(remote)
+            refusals.forget(remote)
             failed.forgetFolder(remote, path)
         }
-        if (remote in readOnlyRemotes) {
+        refusals.find(remote, path)?.let { refusal ->
             loadManifestIfPresent(remote, path, folderEntries)
             return@withContext Planned.Done(
-                statusOf(remote, path, manifestsByFolder[key]).copy(readOnlySkipped = true)
+                statusOf(remote, path, manifestsByFolder[key]).copy(refusal = refusal)
             )
         }
         val run = registerRun(remote, path) ?: return@withContext Planned.Done(nothing)
@@ -513,9 +511,7 @@ class FolderMediaCacheManager(
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
-                    val message = e.message ?: "Unable to create .img cache folder"
-                    lastError = message
-                    if (isLikelyReadOnlyError(message)) readOnlyRemotes += plan.remote
+                    lastError = e.message ?: "Unable to create .img cache folder"
                 }
                 fun status(syncing: Boolean) = statusOf(plan.remote, plan.path, manifestsByFolder[key]).copy(
                     isSyncing = syncing, processedCount = processed, totalToProcess = total, lastError = lastError
@@ -533,7 +529,7 @@ class FolderMediaCacheManager(
                 val saves = AtomicInteger()
                 val hasSaved = AtomicBoolean()
                 val waiting = WorkQueue(plan.diff.toProcess, plan.anywhere)
-                fun mustStop() = stop.get() || run.revoked || plan.remote in readOnlyRemotes
+                fun mustStop() = stop.get() || run.revoked || refusals.find(plan.remote, plan.path) != null
                 coroutineScope {
                     while (waiting.size > 0) {
                         jobs.acquire()
@@ -591,11 +587,7 @@ class FolderMediaCacheManager(
                                     else -> {
                                         val message = error.message ?: "conversion failed"
                                         lastError = "${entry.name}: $message"
-                                        if (error is BrokenSourceException) {
-                                            failed.add(plan.remote, plan.path, entry)
-                                        } else if (isLikelyReadOnlyError(message)) {
-                                            readOnlyRemotes += plan.remote
-                                        }
+                                        if (error is BrokenSourceException) failed.add(plan.remote, plan.path, entry)
                                     }
                                 }
                                 processed++
@@ -616,7 +608,7 @@ class FolderMediaCacheManager(
                 if (unsaved > 0) saveManifest(folder, removed, witness)
 
                 if (run.revoked) manifestsByFolder.remove(key)
-                val status = status(syncing = false).copy(readOnlySkipped = plan.remote in readOnlyRemotes)
+                val status = status(syncing = false).copy(refusal = refusals.find(plan.remote, plan.path))
                 onProgress(status)
                 RunOutcome(status, left = total - processed, moved = run.revoked)
             } finally {
@@ -800,8 +792,8 @@ class FolderMediaCacheManager(
         val path = folderPath.trim('/')
         if (entry.isDir ||
             !RcloneConfigHelper.isImageEntry(entry) ||
-            remote in readOnlyRemotes ||
-            !mayCache(remote, path, cfg)
+            !mayCache(remote, path, cfg) ||
+            refusals.find(remote, path) != null
         ) {
             return@withContext null
         }
@@ -829,8 +821,7 @@ class FolderMediaCacheManager(
             record
         } catch (e: CancellationException) {
             throw e
-        } catch (e: Exception) {
-            if (e !is BrokenSourceException && isLikelyReadOnlyError(e.message.orEmpty())) readOnlyRemotes += remote
+        } catch (_: Exception) {
             null
         } finally {
             unregisterRun(run)
@@ -892,6 +883,8 @@ class FolderMediaCacheManager(
     } catch (e: CancellationException) {
         throw e
     } catch (_: Exception) {
+        null
+    } catch (_: OutOfMemoryError) {
         null
     }
 
@@ -996,7 +989,10 @@ class FolderMediaCacheManager(
         writing(folder.run) {
             createCacheDir(folder, entry)
             folder.stored += name
-            backend.uploadLocal(copy.absolutePath, remote, RcloneConfigHelper.joinPath(folder.cacheDir, name))
+            noticingRefusals(folder, name) {
+                backend.uploadLocal(copy.absolutePath, remote, RcloneConfigHelper.joinPath(folder.cacheDir, name))
+            }
+            refusals.worked(remote, folder.run.path)
         } ?: throw SourceGoneException()
     }
 
@@ -1008,9 +1004,18 @@ class FolderMediaCacheManager(
         val remote = folder.run.remote
         ignoringErrors { backend.stat(remote, entry.path) } ?: throw SourceGoneException()
         folder.creating.withLock {
-            if (!folder.created) backend.mkdir(remote, folder.cacheDir)
+            if (!folder.created) noticingRefusals(folder, entry.name) { backend.mkdir(remote, folder.cacheDir) }
             folder.created = true
         }
+    }
+
+    private suspend fun noticingRefusals(folder: OpenFolder, name: String, write: suspend () -> Unit) = try {
+        write()
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        refusals.failed(folder.run.remote, folder.run.path, e.message.orEmpty(), listOf(name))
+        throw e
     }
 
     /** Deletes older copies of a file that the new one does not overwrite, such as another format. */
@@ -1055,6 +1060,9 @@ class FolderMediaCacheManager(
         throw e
     } catch (e: Exception) {
         throw BrokenSourceException(e.message ?: "the file can't be converted")
+    } catch (_: OutOfMemoryError) {
+        // Says nothing about the file, so that it is tried again another time.
+        throw IllegalStateException("not enough memory to convert it")
     }
 
     private suspend fun <T> withTempFile(prefix: String, extension: String, block: suspend (File) -> T): T {
@@ -1375,19 +1383,6 @@ class FolderMediaCacheManager(
                     if (isImage) config.imageSettingsFingerprint() else config.videoSettingsFingerprint(),
                 updatedAtMillis = listOfNotNull(copy, poster).maxOf { it.modTimeMillis }
             )
-        }
-
-        internal fun isLikelyReadOnlyError(message: String): Boolean {
-            val lower = message.lowercase()
-            return lower.contains("read-only") ||
-                lower.contains("readonly") ||
-                lower.contains("read only") ||
-                lower.contains("permission denied") ||
-                lower.contains("access denied") ||
-                lower.contains("method not allowed") ||
-                lower.contains("not supported") ||
-                lower.contains("403") ||
-                lower.contains("405")
         }
     }
 }

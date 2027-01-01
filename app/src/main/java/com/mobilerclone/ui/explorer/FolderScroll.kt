@@ -56,6 +56,18 @@ class FolderScroll internal constructor(val list: LazyListState, val grid: LazyS
         if (path == null) null else indexOfFirst { it.path == path }.takeIf { it >= 0 }
 }
 
+/**
+ * A key for every entry of a list. Mostly its path, but Google Drive and others allow several files with
+ * one name in a folder, and Compose ends the app when a key is there twice.
+ */
+internal fun uniqueKeys(entries: List<FileEntry>): List<String> {
+    val seen = HashMap<String, Int>()
+    return entries.map { entry ->
+        val count = seen.merge(entry.path, 1, Int::plus)!!
+        if (count == 1) entry.path else "${entry.path}//$count"
+    }
+}
+
 /** Starts at the top when another folder is shown. */
 @Composable
 internal fun rememberFolderScroll(state: MainUiState): FolderScroll {

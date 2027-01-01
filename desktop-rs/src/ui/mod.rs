@@ -2,6 +2,8 @@ pub mod dialogs;
 pub mod duplicates;
 pub mod editor;
 pub mod explorer;
+#[cfg(windows)]
+mod folder_dialog;
 pub mod icons;
 pub mod image_viewer;
 pub mod progress_detail;

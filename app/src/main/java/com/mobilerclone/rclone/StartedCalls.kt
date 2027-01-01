@@ -58,7 +58,8 @@ internal class StartedCalls(private val callNative: (method: String, payload: St
                 val answer = json.decodeFromString<Envelope<Finished>>(callNative("finished_call", "{}"))
                 val done = answer.data ?: throw RcloneException(answer.error ?: "No result")
                 waiting[done.id]?.complete(done.response)
-            } catch (_: Exception) {
+            } catch (_: Throwable) {
+                // Also when the memory is full for a moment: without this thread no transfer ever ends.
                 Thread.sleep(1000)
             }
         }

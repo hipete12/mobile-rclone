@@ -10,6 +10,9 @@ import com.mobilerclone.rclone.ClipboardMode
 import com.mobilerclone.ui.FakeRcloneBackend
 import com.mobilerclone.ui.MainController
 import com.mobilerclone.ui.ThumbnailCacheCore
+import com.mobilerclone.upload.UploadBatch
+import com.mobilerclone.upload.UploadBatchStatus
+import com.mobilerclone.upload.UploadCopies
 import com.mobilerclone.upload.UploadListener
 import com.mobilerclone.upload.UploadQueueManager
 import com.mobilerclone.upload.UploadSourceBridge
@@ -45,6 +48,8 @@ class FolderMediaCacheManagerTest {
         val modTimes = linkedMapOf<String, Long>()
         val downloadCalls: MutableList<String> = Collections.synchronizedList(mutableListOf())
         val uploadCalls: MutableList<String> = Collections.synchronizedList(mutableListOf())
+        /** What uploads to paths with this beginning are answered with. */
+        var uploadErrors: Map<String, String> = emptyMap()
         val streamRegistered = mutableListOf<String>()
         val streamRevoked = mutableListOf<String>()
 
@@ -140,6 +145,7 @@ class FolderMediaCacheManagerTest {
 
         override suspend fun uploadLocal(localPath: String, remote: String, path: String) {
             if (remote == readOnlyRemote) throw RcloneException("403 Permission denied: read-only remote")
+            uploadErrors.entries.firstOrNull { path.startsWith(it.key) }?.let { throw RcloneException(it.value) }
             uploadCalls += "$remote:$path"
             val file = File(localPath)
             val bytes = file.readBytes()
@@ -389,6 +395,45 @@ class FolderMediaCacheManagerTest {
         }
     }
 
+    /** Errors with "403" in them used to make the whole storage count as read-only. */
+    @Test
+    fun passingErrorsAndOneClosedFolderDoNotMakeAStorageReadOnly() = runBlocking {
+        val workRoot = Files.createTempDirectory("folder_cache_refused").toFile()
+        try {
+            val backend = MockMediaBackend()
+            val manager = FolderMediaCacheManager(backend, FakeCompressionEngine(), workRoot, ioDispatcher = Dispatchers.IO)
+            for (path in listOf("busy/a.jpg", "slow/IMG_20240403.jpg", "shared/b.jpg", "mine/c.jpg")) {
+                backend.putDir("cloud", path.substringBefore('/'))
+                backend.putFile("cloud", path, ByteArray(2048))
+            }
+            backend.uploadErrors = mapOf(
+                "busy/" to "googleapi: Error 403: User Rate Limit Exceeded., userRateLimitExceeded",
+                "slow/" to "slow/.img/IMG_20240403.jpg.webp: i/o timeout",
+                "shared/" to "googleapi: Error 403: The user does not have sufficient permissions for this file."
+            )
+            suspend fun sync(folder: String) =
+                manager.syncFolder("cloud", folder, backend.list("cloud", folder), MediaCacheConfig(enabled = true))
+            for (folder in listOf("busy", "slow")) {
+                val status = sync(folder)
+                assertNull(folder, status.refusal)
+                assertNotNull(folder, status.lastError)
+            }
+            assertEquals(WriteRefusal.NOT_ALLOWED, sync("shared").refusal)
+            // Nothing is downloaded for it again, and the other folders go on.
+            val before = backend.downloadCalls.size
+            assertEquals(WriteRefusal.NOT_ALLOWED, sync("shared").refusal)
+            assertEquals(before, backend.downloadCalls.size)
+            val mine = sync("mine")
+            assertNull(mine.refusal)
+            assertEquals(1, mine.cachedItemCount)
+            // The storage answers again.
+            backend.uploadErrors = emptyMap()
+            for (folder in listOf("busy", "slow")) assertEquals(folder, 1, sync(folder).cachedItemCount)
+        } finally {
+            workRoot.deleteRecursively()
+        }
+    }
+
     @Test
     fun readOnlyRemoteIsSkippedGracefullyAndClearFolderCacheRemovesImgDir() = runBlocking {
         val workRoot = Files.createTempDirectory("folder_cache_readonly").toFile()
@@ -400,12 +445,12 @@ class FolderMediaCacheManagerTest {
             backend.putFile("public-http", "pic.jpg", ByteArray(2048))
             val cfg = MediaCacheConfig(enabled = true)
             val status1 = manager.syncFolder("public-http", "", backend.list("public-http", ""), cfg)
-            assertTrue(status1.readOnlySkipped)
+            assertEquals(WriteRefusal.NOT_ALLOWED, status1.refusal)
             assertEquals(0, compressor.imageCompressCount.get())
 
             // Second sync skips immediately without hammering remote
             val status2 = manager.syncFolder("public-http", "", backend.list("public-http", ""), cfg)
-            assertTrue(status2.readOnlySkipped)
+            assertEquals(WriteRefusal.NOT_ALLOWED, status2.refusal)
 
             // Clear folder cache on a writable remote removes .img cleanly
             backend.putDir("cloud", "Gallery")
@@ -873,8 +918,9 @@ class FolderMediaCacheManagerTest {
             scheduler.duringFileOperation(listOf("cloud" to "trip", "cloud" to "old/trip")) {
                 val before = paths
                 // Even a slow move sees no writes, and the viewer can't write either.
+                // A copy that was just written may not be known to the manager yet, so the storage decides.
                 val entry = backend.list("cloud", "trip")
-                    .first { !it.isDir && manager.getCachedEntry("cloud", "trip", it.name) == null }
+                    .first { file -> !file.isDir && before.none { it.startsWith("trip/.img/${file.name}") } }
                 assertNull(manager.cacheSingleImageIfNeeded("cloud", "trip", entry, MediaCacheConfig(enabled = true)))
                 open("other")
                 delay(250)
@@ -1191,8 +1237,11 @@ class FolderMediaCacheManagerTest {
                 override fun onUploaded(remote: String, path: String, file: File, temporary: Boolean, isNew: Boolean) =
                     scheduler.addUploaded(remote, path, file, temporary, isNew)
                 override fun onUploadsFinished(remote: String) = scheduler.finishUploads(remote)
-            }
+            },
+            copies = scheduler.run { UploadCopies(currentConfig, isCachingUploads, manifestUpdates) }
         )
+        val seen = Collections.synchronizedList(mutableListOf<UploadBatch>())
+        val watching = CoroutineScope(Dispatchers.Default).launch { queue.batches.collect { seen += it } }
         try {
             backend.putDir("cloud", "Trip")
             queue.onEngineReady()
@@ -1201,11 +1250,33 @@ class FolderMediaCacheManagerTest {
             waitFor("temporary files to go") { keptFiles.isEmpty() }
             waitFor("the end of the upload") { queue.batches.value.none { it.isActive } }
             assertEquals(22, queue.batches.value.single().completedFiles)
+            // The note gets no copy, and the count goes on after the last file was sent.
+            waitFor("the count") { queue.batches.value.single().run { cachedCount == "21/21" && !isCaching } }
+            val counts = synchronized(seen) { seen.toList() }.filter { it.items.isNotEmpty() }
+            assertEquals(setOf(21), counts.map { it.picturesToCache }.toSet())
+            assertTrue(counts.all { it.picturesCached <= it.completedFiles })
+            assertEquals(counts.map { it.picturesCached }.sorted(), counts.map { it.picturesCached })
+            assertTrue("a count before the end", counts.any { it.picturesCached < 21 })
+            waitFor("it to be saved") {
+                File(workRoot, "queue/upload_batches").listFiles().orEmpty().any { "\"picturesCached\":21" in it.readText() }
+            }
+            // With the copies waiting for a video, the upload is over long before them.
+            scheduler.setPaused(CachePause.PLAYBACK, true)
+            backend.putDir("cloud", "later")
+            queue.enqueueSafFolder("content://tree", "cloud", "later")
+            waitFor("the second upload") { queue.batches.value.any { it.cachedCount == "0/21" && it.isCaching } }
+            assertEquals(UploadBatchStatus.COMPLETED, queue.batches.value.first { it.isCaching }.status)
+            scheduler.setPaused(CachePause.PLAYBACK, false)
+            waitFor("its copies") { queue.batches.value.all { it.cachedCount == "21/21" && !it.isCaching } }
+            // Nothing is counted when nothing is cached.
+            scheduler.updateConfig(MediaCacheConfig())
+            waitFor("no count") { queue.batches.value.all { it.cachedCount == null } }
             assertEquals(emptyList<String>(), backend.downloadCalls)
-            assertEquals(21, engine.calls.get())
+            assertEquals("one for every picture", 42, engine.calls.get())
             val left = File(workRoot, "queue/upload_staging").walk().filter { it.isFile }.toList()
             assertEquals(emptyList<File>(), left)
         } finally {
+            watching.cancel()
             queue.shutdown()
         }
     }
@@ -1242,6 +1313,48 @@ class FolderMediaCacheManagerTest {
             assertTrue(backend.paths("local").none { ".img" in it })
         } finally {
             controller.dispose()
+        }
+    }
+
+    @Test(timeout = 30_000)
+    fun tooLittleMemoryForAPictureIsNotTheEndOfTheApp() = runBlocking {
+        val crashes = Collections.synchronizedList(mutableListOf<Throwable>())
+        val before = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { _, e -> crashes += e }
+        val work = Files.createTempDirectory("memory").toFile()
+        val fake = FakeCompressionEngine()
+        val isFull = java.util.concurrent.atomic.AtomicBoolean(true)
+        val engine = object : MediaCompressionEngine by fake {
+            override suspend fun compressImage(
+                sourceFile: File, destFile: File, algorithm: ImageCompressionAlgorithm, qualityPercent: Int, maxDimensionPx: Int
+            ): CompressedOutput {
+                if (isFull.get()) throw OutOfMemoryError("Failed to allocate a 201326604 byte allocation")
+                return fake.compressImage(sourceFile, destFile, algorithm, qualityPercent, maxDimensionPx)
+            }
+        }
+        val backend = MockMediaBackend()
+        backend.putDir("cloud", "big")
+        repeat(3) { backend.putFile("cloud", "big/$it.jpg", ByteArray(500)) }
+        val manager = FolderMediaCacheManager(backend, engine, work)
+        val scheduler = manager.backgroundScheduler
+        try {
+            scheduler.updateConfig(MediaCacheConfig(enabled = true, allRemotes = true))
+            suspend fun open() {
+                scheduler.openFolder("cloud", "big", backend.list("cloud", "big"))
+                delay(50)
+                while (scheduler.backgroundStatus.value.isRunning) delay(10)
+            }
+            open()
+            assertEquals(0, fake.imageCompressCount.get())
+            // Nothing is wrong with the pictures, so they get their copies the next time.
+            isFull.set(false)
+            open()
+            assertEquals(3, fake.imageCompressCount.get())
+            assertEquals(emptyList<Throwable>(), crashes)
+        } finally {
+            scheduler.shutdown()
+            Thread.setDefaultUncaughtExceptionHandler(before)
+            work.deleteRecursively()
         }
     }
 }
