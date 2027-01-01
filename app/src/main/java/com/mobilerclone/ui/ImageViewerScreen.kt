@@ -74,6 +74,10 @@ import com.mobilerclone.ui.components.BackButton
 import com.mobilerclone.ui.components.BarAction
 import com.mobilerclone.ui.components.CopySwitch
 import com.mobilerclone.ui.components.EmptyState
+import com.mobilerclone.ui.explorer.TagDialog
+import com.mobilerclone.ui.explorer.TagIcon
+import com.mobilerclone.ui.explorer.favoriteAction
+import com.mobilerclone.ui.explorer.thumbPath
 import com.mobilerclone.ui.explorer.uniqueKeys
 import com.mobilerclone.ui.theme.Dimens
 import com.mobilerclone.ui.theme.MobileRcloneTheme
@@ -118,11 +122,12 @@ private fun ViewerContent(
     val coroutineScope = rememberCoroutineScope()
 
     var showChrome by remember { mutableStateOf(true) }
-    val pageScales = remember(viewer.remote, viewer.folderPath) { mutableStateMapOf<String, Float>() }
-    val resetZoomTriggers = remember(viewer.remote, viewer.folderPath) { mutableStateMapOf<String, Int>() }
-    val stripThumbnails = remember(viewer.remote, viewer.folderPath) { mutableStateMapOf<String, Bitmap>() }
-    val fullBitmaps = remember(viewer.remote, viewer.folderPath) { mutableStateMapOf<String, Bitmap>() }
-    val failedPaths = remember(viewer.remote, viewer.folderPath) { mutableStateMapOf<String, Boolean>() }
+    var tagTarget by remember { mutableStateOf<FileEntry?>(null) }
+    val pageScales = remember(viewer.remote) { mutableStateMapOf<String, Float>() }
+    val resetZoomTriggers = remember(viewer.remote) { mutableStateMapOf<String, Int>() }
+    val stripThumbnails = remember(viewer.remote) { mutableStateMapOf<String, Bitmap>() }
+    val fullBitmaps = remember(viewer.remote) { mutableStateMapOf<String, Bitmap>() }
+    val failedPaths = remember(viewer.remote) { mutableStateMapOf<String, Boolean>() }
 
     val currentIdx = pagerState.currentPage.coerceIn(0, entries.lastIndex)
     val currentEntry = entries[currentIdx]
@@ -144,7 +149,7 @@ private fun ViewerContent(
     // Sequential thumbnail strip loader: uses `.img` if already cached, otherwise loads
     // one thumbnail at a time sequentially (prioritizing active & scrolled window) and caches
     // into `.img` at the same time when `.img` caching is enabled.
-    LaunchedEffect(viewer.remote, viewer.folderPath, entries, state.mediaCacheConfig.enabled) {
+    LaunchedEffect(viewer.remote, entries, state.mediaCacheConfig.enabled) {
         val loaded = HashSet<String>()
         fun focus(): Int {
             val active = pagerState.currentPage.coerceIn(0, entries.lastIndex)
@@ -167,15 +172,7 @@ private fun ViewerContent(
             val item = entries[nextIdx]
             loaded += item.path
 
-            val manifestEntry = controller.state.value.currentFolderCacheManifest.entries[item.name]
-            val cachedThumbPath = manifestEntry?.preferredThumbnailFileName()
-                ?.takeIf { it.isNotBlank() }
-                ?.let { name ->
-                    RcloneConfigHelper.joinPath(
-                        RcloneConfigHelper.mediaCacheDirPath(viewer.folderPath),
-                        name
-                    )
-                }
+            val cachedThumbPath = controller.state.value.thumbPath(item)
 
             val memHit = thumbnailCache.peekMemory(viewer.remote, item, 180, cachedThumbPath)
             if (memHit != null) {
@@ -183,7 +180,7 @@ private fun ViewerContent(
             } else if (cachedThumbPath != null) {
                 val bmp = thumbnailCache.loadThumbnail(viewer.remote, item, 180, cachedThumbPath)
                 if (bmp != null) stripThumbnails[item.path] = bmp
-            } else if (controller.state.value.mediaCacheConfig.caches(viewer.remote, viewer.folderPath)) {
+            } else if (controller.state.value.mediaCacheConfig.caches(viewer.remote, RcloneConfigHelper.parentPath(item.path))) {
                 // Download once into open_cache (or read local) -> decode thumbnail AND cache to `.img`
                 val resolved = thumbnailCache.resolveOriginalSourceFile(viewer.remote, item)
                 val sourceFile = resolved?.first
@@ -196,7 +193,7 @@ private fun ViewerContent(
                     if (bmp != null) stripThumbnails[item.path] = bmp
                     controller.cacheImageEntryOnDemand(
                         remote = viewer.remote,
-                        folderPath = viewer.folderPath,
+                        folderPath = RcloneConfigHelper.parentPath(item.path),
                         entry = item,
                         sourceLocalFile = sourceFile
                     )
@@ -224,22 +221,10 @@ private fun ViewerContent(
     }
 
     // Load active full-res image (+ gentle prefetch of +/- 1 adjacent images) and evict distant pages.
-    val currentCachedRec = state.currentFolderCacheManifest.entries[currentEntry.name]
-    val useCurrentCached = viewer.preferCached &&
-        currentCachedRec != null &&
-        currentCachedRec.cachedFileName.isNotBlank()
-    val currentCachedMediaPath = if (useCurrentCached) {
-        RcloneConfigHelper.joinPath(
-            RcloneConfigHelper.mediaCacheDirPath(viewer.folderPath),
-            currentCachedRec!!.cachedFileName
-        )
-    } else {
-        null
-    }
+    val currentCachedMediaPath = if (viewer.preferCached) state.cachedCopy(currentEntry)?.path else null
 
     LaunchedEffect(
         viewer.remote,
-        viewer.folderPath,
         currentIdx,
         viewer.preferCached,
         currentCachedMediaPath,
@@ -257,19 +242,7 @@ private fun ViewerContent(
             .distinct()
         for (idx in candidateIndices) {
             val item = entries[idx]
-            val forceOrig = !viewer.preferCached
-            val rec = controller.state.value.currentFolderCacheManifest.entries[item.name]
-            val cachedPath = if (!forceOrig &&
-                rec != null &&
-                rec.cachedFileName.isNotBlank()
-            ) {
-                RcloneConfigHelper.joinPath(
-                    RcloneConfigHelper.mediaCacheDirPath(viewer.folderPath),
-                    rec.cachedFileName
-                )
-            } else {
-                null
-            }
+            val cachedPath = if (viewer.preferCached) controller.state.value.cachedCopy(item)?.path else null
             val memKey = "${item.path}::${cachedPath ?: "orig"}"
             if (fullBitmaps.containsKey(memKey)) continue
 
@@ -288,7 +261,7 @@ private fun ViewerContent(
                 if (cachedPath == null && srcFile != null) {
                     controller.cacheImageEntryOnDemand(
                         remote = viewer.remote,
-                        folderPath = viewer.folderPath,
+                        folderPath = RcloneConfigHelper.parentPath(item.path),
                         entry = item,
                         sourceLocalFile = srcFile
                     )
@@ -310,19 +283,7 @@ private fun ViewerContent(
             modifier = Modifier.fillMaxSize()
         ) { pageIdx ->
             val pageEntry = entries[pageIdx]
-            val pageForceOrig = !viewer.preferCached
-            val pageRec = state.currentFolderCacheManifest.entries[pageEntry.name]
-            val pageCachedPath = if (!pageForceOrig &&
-                pageRec != null &&
-                pageRec.cachedFileName.isNotBlank()
-            ) {
-                RcloneConfigHelper.joinPath(
-                    RcloneConfigHelper.mediaCacheDirPath(viewer.folderPath),
-                    pageRec.cachedFileName
-                )
-            } else {
-                null
-            }
+            val pageCachedPath = if (viewer.preferCached) state.cachedCopy(pageEntry)?.path else null
             val memKey = "${pageEntry.path}::${pageCachedPath ?: "orig"}"
             val fullBmp = fullBitmaps[memKey]
             val previewBmp = stripThumbnails[pageEntry.path]
@@ -348,9 +309,10 @@ private fun ViewerContent(
             modifier = Modifier.align(Alignment.TopCenter)
         ) {
             // Shown for every picture of a folder that has copies, so it stays in its place.
-            val hasCopies = remember(state.currentFolderCacheManifest) {
-                state.currentFolderCacheManifest.entries.values.any {
-                    it.mediaKind == MediaKind.IMAGE && it.cachedFileName.isNotBlank()
+            val hasCopies = remember(state.currentFolderCacheManifest, state.subfolders?.manifests) {
+                val manifests = state.subfolders?.manifests?.values ?: listOf(state.currentFolderCacheManifest)
+                manifests.any { manifest ->
+                    manifest.entries.values.any { it.mediaKind == MediaKind.IMAGE && it.cachedFileName.isNotBlank() }
                 }
             }
             ViewerBar(
@@ -361,6 +323,9 @@ private fun ViewerContent(
                     if (currentCachedMediaPath != null) "small copy" else if (!hasCopies) null else if (viewer.preferCached) "no small copy" else "original"
                 ).joinToString(", "),
                 zoomed = isCurrentZoomed,
+                isFavorite = state.tags.isFavorite(currentEntry),
+                onToggleFavorite = { controller.tagging.toggleFavorite(currentEntry) },
+                onTags = { tagTarget = currentEntry },
                 small = viewer.preferCached.takeIf { hasCopies },
                 onResetZoom = {
                     resetZoomTriggers[currentEntry.path] = (resetZoomTriggers[currentEntry.path] ?: 0) + 1
@@ -386,6 +351,7 @@ private fun ViewerContent(
             )
         }
     }
+    tagTarget?.let { TagDialog(listOf(it), state.tags, controller, onDismiss = { tagTarget = null }) }
 }
 
 @Composable
@@ -393,6 +359,9 @@ private fun ViewerBar(
     name: String,
     details: String,
     zoomed: Boolean,
+    isFavorite: Boolean,
+    onToggleFavorite: () -> Unit,
+    onTags: () -> Unit,
     /** Whether small copies are shown. Null where there are none. */
     small: Boolean?,
     onResetZoom: () -> Unit,
@@ -409,6 +378,8 @@ private fun ViewerBar(
             containerColor = Color.Transparent,
             navigationIcon = { BackButton(onClose, contentDescription = "Close viewer") },
             actions = listOfNotNull(
+                favoriteAction(isFavorite, onToggleFavorite),
+                BarAction(TagIcon, "Tags…", onTags),
                 if (zoomed) BarAction(Icons.Outlined.ZoomOutMap, "Reset zoom", onResetZoom) else null,
                 BarAction(Icons.AutoMirrored.Outlined.OpenInNew, "Open with…", onOpenWith)
             )

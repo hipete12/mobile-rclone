@@ -41,9 +41,10 @@ class FolderScroll internal constructor(val list: LazyListState, val grid: LazyS
         if (!isInView) list.requestScrollToItem(first + index, -end / 3)
     }
 
-    /** The same for the grid. */
-    internal fun showViewedInGrid(entries: List<FileEntry>, first: Int) {
-        val index = entries.indexOfPath(takeViewed()) ?: return
+    /** The same for the grid. [paths] are those of its cells, null for a heading. */
+    internal fun showViewedInGrid(paths: List<String?>, first: Int) {
+        val path = takeViewed() ?: return
+        val index = paths.indexOf(path).takeIf { it >= 0 } ?: return
         val info = grid.layoutInfo
         val end = info.viewportEndOffset - info.afterContentPadding
         val isInView = info.visibleItemsInfo.any {
@@ -73,7 +74,8 @@ internal fun uniqueKeys(entries: List<FileEntry>): List<String> {
 internal fun rememberFolderScroll(state: MainUiState): FolderScroll {
     // While a folder is loading, the one before is still on the screen.
     val (remote, path) = state.shownFolder ?: (state.currentRemote to state.currentPath)
+    val withSubfolders = state.subfolders != null
     val list = rememberSaveable(remote, path, saver = LazyListState.Saver) { LazyListState() }
-    val grid = rememberSaveable(remote, path, saver = LazyStaggeredGridState.Saver) { LazyStaggeredGridState() }
+    val grid = rememberSaveable(remote, path, withSubfolders, saver = LazyStaggeredGridState.Saver) { LazyStaggeredGridState() }
     return remember(list, grid) { FolderScroll(list, grid) }
 }

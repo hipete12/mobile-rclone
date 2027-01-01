@@ -28,6 +28,8 @@ data class AppColors(
     val secureSoft: Color,
     val warn: Color,
     val warnSoft: Color,
+    /** Of favorites. */
+    val star: Color,
     /** Fill of the confirming button of a destructive dialog; pair with [onDangerFill]. */
     val dangerFill: Color,
     val onDangerFill: Color,
@@ -43,6 +45,7 @@ internal val DarkAppColors = AppColors(
     secureSoft = Color(0xFF11332D),
     warn = Color(0xFFF5B94A),
     warnSoft = Color(0xFF38290F),
+    star = Color(0xFFF5B94A),
     dangerFill = Color(0xFFC62828),
     onDangerFill = Color.White,
     textTertiary = Color(0xFF7585A3)
@@ -56,6 +59,7 @@ internal val LightAppColors = AppColors(
     secureSoft = Color(0xFFDFF5EA),
     warn = Color(0xFF985600),
     warnSoft = Color(0xFFFDF1DA),
+    star = Color(0xFFC98400),
     dangerFill = Color(0xFFC62828),
     onDangerFill = Color.White,
     textTertiary = Color(0xFF6B7A94)

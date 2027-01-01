@@ -9,6 +9,8 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material.icons.outlined.FileUpload
+import androidx.compose.material.icons.outlined.FilterAlt
+import androidx.compose.material.icons.outlined.FolderCopy
 import androidx.compose.material.icons.outlined.FolderOff
 import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material.icons.outlined.Refresh
@@ -32,14 +34,14 @@ import com.mobilerclone.ui.components.EmptyState
 
 /** First load of a folder, when there is nothing to show yet. */
 @Composable
-internal fun LoadingFolder() {
+internal fun LoadingFolder(text: String = "Loading folder…") {
     Column(
         Modifier.fillMaxSize(),
         verticalArrangement = Arrangement.spacedBy(16.dp, Alignment.CenterVertically),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
         CircularProgressIndicator(Modifier.size(32.dp), strokeWidth = 3.dp)
-        Text("Loading folder…", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Text(text, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
 }
 
@@ -64,6 +66,24 @@ internal fun NoMatches(query: String, onClear: () -> Unit) = EmptyState(
     "No name in this folder contains “${query.trim()}”.",
     actionLabel = "Clear filter",
     onAction = onClear
+)
+
+@Composable
+internal fun NoTaggedFiles(onClear: () -> Unit) = EmptyState(
+    Icons.Outlined.FilterAlt,
+    "No matching files",
+    "No file here has these tags.",
+    actionLabel = "Show all files",
+    onAction = onClear
+)
+
+@Composable
+internal fun NoPictures(onClose: () -> Unit) = EmptyState(
+    Icons.Outlined.FolderCopy,
+    "No pictures or videos",
+    "There are none in this folder and the folders below it.",
+    actionLabel = "Show this folder",
+    onAction = onClose
 )
 
 @Composable

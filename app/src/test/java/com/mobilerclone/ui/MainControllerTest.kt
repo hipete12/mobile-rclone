@@ -1168,7 +1168,7 @@ class MainControllerTest {
         runCurrent()
         val stream = player().stream
         assertNull(player().copy)
-        state.update { it.withManifest(copies) }
+        state.update { it.withManifest("Movies", copies) }
         assertEquals("Movies/.img/demo.mp4.mp4", player().copy!!.path)
         assertFalse(player().showCopy)
         assertEquals("it plays on", stream, player().stream)

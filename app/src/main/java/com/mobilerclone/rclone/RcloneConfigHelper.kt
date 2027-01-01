@@ -1,5 +1,6 @@
 package com.mobilerclone.rclone
 
+import com.mobilerclone.tags.isTagsFile
 import java.net.URI
 import kotlin.math.ln
 import kotlin.math.pow
@@ -133,9 +134,9 @@ object RcloneConfigHelper {
     fun isHiddenMediaCacheFolder(entry: FileEntry): Boolean =
         entry.isDir && entry.name == MEDIA_CACHE_DIR_NAME
 
-    /** Folders of this app that are not shown between the user's own ones. */
-    fun isHiddenAppFolder(entry: FileEntry): Boolean =
-        isHiddenMediaCacheFolder(entry) || (entry.isDir && entry.name == APP_DIR_NAME)
+    /** Folders and files of this app that are not shown between the user's own ones. */
+    fun isHiddenAppEntry(entry: FileEntry): Boolean =
+        isHiddenMediaCacheFolder(entry) || (entry.isDir && entry.name == APP_DIR_NAME) || isTagsFile(entry)
 
     /**
      * Returns true if any segment of [path] is `.img`, preventing infinite `.img/.img` recursion.
@@ -216,12 +217,14 @@ object RcloneConfigHelper {
             .let { if (it.isBlank() || it == "." || it == "..") "_" else it }
 
     /** [name], or the first free one of "name (1).txt", "name (2).txt" and so on. */
-    fun freeName(name: String, taken: Set<String>): String {
-        if (name !in taken) return name
+    fun freeName(name: String, taken: Set<String>): String = freeName(name) { it in taken }
+
+    fun freeName(name: String, isTaken: (String) -> Boolean): String {
+        if (!isTaken(name)) return name
         val dot = name.lastIndexOf('.').takeIf { it > 0 } ?: name.length
         return generateSequence(1) { it + 1 }
             .map { "${name.substring(0, dot)} ($it)${name.substring(dot)}" }
-            .first { it !in taken }
+            .first { !isTaken(it) }
     }
 
     fun parentPath(path: String): String {

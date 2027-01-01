@@ -50,7 +50,8 @@ data class BarAction(
     val enabled: Boolean = true,
     val selected: Boolean = false,
     val danger: Boolean = false,
-    val alwaysInMenu: Boolean = false
+    val alwaysInMenu: Boolean = false,
+    val tint: Color? = null
 )
 
 /** The insets a bar at the top of a full-size window has to stay clear of. */
@@ -113,7 +114,7 @@ fun AppTopBar(
                         onClick = action.onClick,
                         enabled = action.enabled,
                         selected = action.selected,
-                        tint = if (action.danger && action.enabled) MaterialTheme.colorScheme.error else Color.Unspecified
+                        tint = action.tint ?: if (action.danger && action.enabled) MaterialTheme.colorScheme.error else Color.Unspecified
                     )
                 }
                 if (needsMenu) BarMenu(inMenu, menuContent)
@@ -133,6 +134,7 @@ private fun BarMenu(items: List<BarAction>, extra: (@Composable ColumnScope.(clo
                     text = item.label,
                     icon = item.icon,
                     onClick = { open = false; item.onClick() },
+                    selected = item.selected,
                     enabled = item.enabled,
                     danger = item.danger
                 )

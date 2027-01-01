@@ -36,6 +36,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.mobilerclone.rclone.FileEntry
 import com.mobilerclone.rclone.RcloneConfigHelper
+import com.mobilerclone.tags.isTagsFile
 import com.mobilerclone.ui.MainController
 import com.mobilerclone.ui.components.AppIconButton
 import com.mobilerclone.ui.components.AppIcons
@@ -68,7 +69,8 @@ internal fun DeviceUploadDialog(
         loadError = null
         runCatching { controller.backend.list("local", localPath) }
             .onSuccess { list ->
-                entries = list
+                // Their tags go along without being ticked.
+                entries = list.filterNot(::isTagsFile)
                 isLoading = false
             }
             .onFailure { err ->

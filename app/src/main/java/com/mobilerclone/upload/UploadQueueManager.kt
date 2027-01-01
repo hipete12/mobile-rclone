@@ -7,6 +7,9 @@ import com.mobilerclone.rclone.RcloneBackend
 import com.mobilerclone.rclone.RcloneConfigHelper
 import com.mobilerclone.rclone.TransferJob
 import com.mobilerclone.rclone.TransferLimits
+import com.mobilerclone.tags.TagKeeper
+import com.mobilerclone.tags.UnreadableTagsException
+import com.mobilerclone.tags.attempt
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
@@ -32,6 +35,7 @@ import kotlinx.serialization.json.Json
 import java.io.File
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.ConcurrentSkipListMap
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.coroutines.coroutineContext
@@ -60,6 +64,9 @@ interface UploadSourceBridge {
     fun copyUriToFile(uriString: String, destFile: File): Long
     fun copyFileToSafTree(localFile: File, treeUriString: String, relativePath: String): Long =
         throw UnsupportedOperationException("SAF tree download unavailable")
+
+    /** Null when there is no such file. */
+    fun readFromSafTree(treeUriString: String, relativePath: String): ByteArray? = null
     fun localStorageFile(relPath: String): File?
 }
 
@@ -96,8 +103,10 @@ class UploadQueueManager(
     private val minStagingHeadroomBytes: Long = 128L * 1024L * 1024L,
     private val retryDelaysMs: List<Long> = listOf(1500L, 4000L),
     private val listener: UploadListener? = null,
-    private val copies: UploadCopies? = null
+    private val copies: UploadCopies? = null,
+    tagKeeper: TagKeeper? = null
 ) {
+    private val tags = tagKeeper?.let { TransferTags(it, sourceBridge) }
     private val scope = CoroutineScope(SupervisorJob() + dispatcher)
     private val batchesDir = File(storageRootDir, "upload_batches").apply { mkdirs() }
     private val stagingRootDir = File(storageRootDir, "upload_staging").apply { mkdirs() }
@@ -1042,6 +1051,13 @@ class UploadQueueManager(
             return
         }
 
+        if (tags != null) {
+            val done = stateMutex.withLock { batchMap[batchId] } ?: return
+            val temporary = File(stagingRootDir, "$batchId.tags")
+            attempt { tags.finish(done, temporary) }.onFailure { run.tagProblems += summarizeError(it) }
+            temporary.delete()
+        }
+
         // Batch finished!
         val finalBatch = stateMutex.withLock {
             val cur = batchMap[batchId] ?: return
@@ -1099,6 +1115,9 @@ class UploadQueueManager(
                 )
             )
         }
+        run.tagProblems.firstOrNull()?.let {
+            _events.tryEmit(UploadQueueEvent.BatchNotice("The files are done, but not all of their tags: $it", isError = true))
+        }
     }
 
     /** A file while it is being transferred. */
@@ -1126,6 +1145,9 @@ class UploadQueueManager(
         @Volatile
         var interruption: String? = null
         val failuresInARow = AtomicInteger()
+
+        /** What went wrong with tags. The files are done nevertheless. */
+        val tagProblems = ConcurrentLinkedQueue<String>()
 
         /** Two files can have the same target. The later one waits. */
         val targets = ConcurrentHashMap<String, Mutex>()
@@ -1243,11 +1265,14 @@ class UploadQueueManager(
                 file.transferId = transferId
                 run.active[item.index] = file
                 updateRun(run, item)
-                val result = runCatching { transferOnce(batch, item, local, transferId) }
+                val isTags = tags?.isFor(item) == true
+                val result = runCatching {
+                    if (isTags) item.sizeBytes to transferTags(run, batch, item, local) else transferOnce(batch, item, local, transferId)
+                }
                 file.transferId = ""
                 result.onSuccess { (bytes, uploaded) ->
                     completed = true
-                    if (!batch.isDownload) {
+                    if (!batch.isDownload && !isTags) {
                         runCatching {
                             listener?.onUploaded(batch.dstRemote, item.remotePath, local, temporary != null, uploaded)
                         }
@@ -1283,6 +1308,14 @@ class UploadQueueManager(
     private fun waitingAgain(item: UploadBatchItem): UploadBatchItem {
         val hasStaged = item.stagedPath.isNotBlank() && File(item.stagedPath).exists()
         return item.copy(status = if (hasStaged) UploadItemStatus.STAGED else UploadItemStatus.PENDING)
+    }
+
+    private suspend fun transferTags(run: BatchRun, batch: UploadBatch, item: UploadBatchItem, local: File): Boolean = try {
+        tags!!.transfer(batch, item, local)
+    } catch (e: UnreadableTagsException) {
+        // Trying again would not help, and what can't be read is never replaced.
+        run.tagProblems += e.message.orEmpty()
+        false
     }
 
     /** Returns the size, and whether anything had to be sent. */

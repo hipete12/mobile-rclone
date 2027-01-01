@@ -42,7 +42,7 @@ pub fn paint_star(ui: &egui::Ui, center: egui::Pos2, size: f32, filled: bool, co
 }
 
 fn star_color(p: &ThemePalette) -> Color32 {
-    p.accent_amber
+    if p.is_dark { p.accent_amber } else { Color32::from_rgb(0xC9, 0x84, 0x00) }
 }
 
 fn star_tip(on: bool) -> &'static str {

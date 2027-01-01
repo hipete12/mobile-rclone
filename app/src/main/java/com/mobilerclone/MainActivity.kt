@@ -95,6 +95,9 @@ class MainActivity : ComponentActivity() {
             ?.normalized()
             ?: MediaCacheConfig()
 
+        val savedKnownTags = prefs.getString(KEY_KNOWN_TAGS, null)
+            ?.let { raw -> runCatching { prefsJson.decodeFromString<List<String>>(raw) }.getOrNull() }
+            .orEmpty()
         val savedUseBuiltinImageViewer = prefs.getBoolean(KEY_USE_BUILTIN_IMAGE_VIEWER, true)
         val savedUseBuiltinVideoPlayer = prefs.getBoolean(KEY_USE_BUILTIN_VIDEO_PLAYER, true)
         val savedThemeMode = prefs.getString(KEY_THEME_MODE, null)
@@ -160,7 +163,12 @@ class MainActivity : ComponentActivity() {
                     prefs.edit().putString(KEY_THEME_MODE, mode.name).apply()
                 },
                 openCacheDir = app.openCacheDir,
-                onStreamStopped = { TransferAndStreamService.stopStream(app) }
+                onStreamStopped = { TransferAndStreamService.stopStream(app) },
+                tagKeeper = app.tagKeeper,
+                initialKnownTags = savedKnownTags,
+                onKnownTagsChanged = { tags ->
+                    prefs.edit().putString(KEY_KNOWN_TAGS, prefsJson.encodeToString(tags)).apply()
+                }
             )
         }
         controller = sessionController
@@ -270,6 +278,12 @@ class MainActivity : ComponentActivity() {
             leftActivityWhileStreaming = false
             controller.stopActiveStream(silent = true)
         }
+    }
+
+    override fun onStop() {
+        // Android may end the app any time from here on.
+        (application as? MobileRcloneApp)?.tagKeeper?.saveSoon()
+        super.onStop()
     }
 
     override fun onDestroy() {
@@ -425,6 +439,7 @@ class MainActivity : ComponentActivity() {
         private const val KEY_USE_BUILTIN_IMAGE_VIEWER = "use_builtin_image_viewer"
         private const val KEY_USE_BUILTIN_VIDEO_PLAYER = "use_builtin_video_player"
         private const val KEY_THEME_MODE = "theme_mode"
+        private const val KEY_KNOWN_TAGS = "known_tags"
 
         private const val STATE_ACTIVE_TAB = "state_active_tab"
         private const val STATE_CURRENT_REMOTE = "state_current_remote"
@@ -579,12 +594,14 @@ internal fun MobileRcloneRoot(
             state.imageViewer != null ||
             state.videoPlayer != null ||
             isImmersiveGrid ||
+            (state.activeTab == AppTab.EXPLORER && state.subfolders != null) ||
             (state.activeTab == AppTab.EXPLORER && state.currentPath.isNotEmpty())
     ) {
         when {
             state.progressDetailTarget != null -> controller.closeProgressDetail()
             state.videoPlayer != null -> controller.closeVideoPlayer()
             state.imageViewer != null -> controller.closeImageViewer()
+            state.activeTab == AppTab.EXPLORER && state.subfolders != null -> controller.showSubfolders(false)
             state.activeTab == AppTab.EXPLORER && state.currentPath.isNotEmpty() -> controller.navigateUp()
             isImmersiveGrid -> controller.setGridFullScreen(false)
         }
@@ -598,7 +615,7 @@ internal fun MobileRcloneRoot(
     val folderScroll = rememberFolderScroll(state)
 
     state.videoPlayer?.let { video ->
-        VideoPlayerScreen(video, controller)
+        VideoPlayerScreen(video, state, controller)
         return
     }
 

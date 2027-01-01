@@ -78,7 +78,9 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import com.mobilerclone.rclone.OpenStrategy
 import com.mobilerclone.rclone.RcloneConfigHelper
+import com.mobilerclone.ui.ListedTags
 import com.mobilerclone.ui.MainController
+import com.mobilerclone.ui.MainUiState
 import com.mobilerclone.ui.VideoPlayerState
 import com.mobilerclone.ui.components.AppIcons
 import com.mobilerclone.ui.components.AppTopBar
@@ -86,6 +88,9 @@ import com.mobilerclone.ui.components.BackButton
 import com.mobilerclone.ui.components.BarAction
 import com.mobilerclone.ui.components.CopySwitch
 import com.mobilerclone.ui.components.EmptyState
+import com.mobilerclone.ui.explorer.TagDialog
+import com.mobilerclone.ui.explorer.TagIcon
+import com.mobilerclone.ui.explorer.favoriteAction
 import com.mobilerclone.ui.theme.Dimens
 import com.mobilerclone.ui.theme.MobileRcloneTheme
 import kotlin.math.abs
@@ -100,7 +105,7 @@ private const val DRAG_MS = 180_000L
 
 /** Plays a video on black, in the dark colours whatever the theme of the app is. */
 @Composable
-fun VideoPlayerScreen(video: VideoPlayerState, controller: MainController) = MobileRcloneTheme(darkTheme = true) {
+fun VideoPlayerScreen(video: VideoPlayerState, state: MainUiState, controller: MainController) = MobileRcloneTheme(darkTheme = true) {
     val context = LocalContext.current
     val create = LocalVideoPlayback.current
     val url = video.stream?.url
@@ -126,15 +131,16 @@ fun VideoPlayerScreen(video: VideoPlayerState, controller: MainController) = Mob
         view.keepScreenOn = awake
         onDispose { view.keepScreenOn = false }
     }
-    PlayerContent(video, playback, controller)
+    PlayerContent(video, state.tags, playback, controller)
 }
 
 @Composable
-private fun PlayerContent(video: VideoPlayerState, playback: VideoPlayback?, controller: MainController) {
+private fun PlayerContent(video: VideoPlayerState, tags: ListedTags, playback: VideoPlayback?, controller: MainController) {
     var showControls by remember { mutableStateOf(true) }
     var touches by remember { mutableIntStateOf(0) }
     // Where a drag would go to.
     var scrubMs by remember { mutableStateOf<Long?>(null) }
+    var showTags by remember { mutableStateOf(false) }
     var note by remember { mutableStateOf<Pair<ImageVector, String>?>(null) }
     val error = video.error ?: playback?.error
     val position = { playback?.positionMs ?: video.startMs }
@@ -240,7 +246,13 @@ private fun PlayerContent(video: VideoPlayerState, playback: VideoPlayback?, con
 
         AnimatedVisibility(controlsVisible, Modifier.align(Alignment.TopCenter), enter = fadeIn(), exit = fadeOut()) {
             val prefersCopy = controller.state.value.mediaCacheConfig.prefersCopy(video = true)
-            PlayerBar(video, prefersCopy, onSwitchCopy = { small -> controller.switchVideoCopy(small, position()) }, onOpenWith = {
+            PlayerBar(video, prefersCopy, tags.isFavorite(video.entry), onToggleFavorite = {
+                controller.tagging.toggleFavorite(video.entry)
+                touches++
+            }, onTags = {
+                playback?.pause()
+                showTags = true
+            }, onSwitchCopy = { small -> controller.switchVideoCopy(small, position()) }, onOpenWith = {
                 controller.closeVideoPlayer()
                 controller.openFile(
                     video.entry,
@@ -272,6 +284,7 @@ private fun PlayerContent(video: VideoPlayerState, playback: VideoPlayback?, con
             })
         }
     }
+    if (showTags) TagDialog(listOf(video.entry), tags, controller, onDismiss = { showTags = false })
 }
 
 @Composable
@@ -290,6 +303,9 @@ private fun PlayerBar(
     video: VideoPlayerState,
     /** The user wants small copies, where there are some. */
     prefersCopy: Boolean,
+    isFavorite: Boolean,
+    onToggleFavorite: () -> Unit,
+    onTags: () -> Unit,
     onSwitchCopy: (Boolean) -> Unit,
     onOpenWith: () -> Unit,
     onClose: () -> Unit
@@ -305,7 +321,11 @@ private fun PlayerBar(
             ).joinToString(", "),
             containerColor = Color.Transparent,
             navigationIcon = { BackButton(onClose, contentDescription = "Close player") },
-            actions = listOf(BarAction(Icons.AutoMirrored.Outlined.OpenInNew, "Open with…", onOpenWith))
+            actions = listOf(
+                favoriteAction(isFavorite, onToggleFavorite),
+                BarAction(TagIcon, "Tags…", onTags),
+                BarAction(Icons.AutoMirrored.Outlined.OpenInNew, "Open with…", onOpenWith)
+            )
         )
         if (video.copy != null) CopySwitch(video.showCopy, onSwitchCopy)
     }

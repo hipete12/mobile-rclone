@@ -20,6 +20,11 @@ import com.mobilerclone.rclone.SecuritySummary
 import com.mobilerclone.rclone.StreamRegistration
 import com.mobilerclone.rclone.TransferJob
 import com.mobilerclone.rclone.TransferLimits
+import com.mobilerclone.tags.FileMove
+import com.mobilerclone.tags.Place
+import com.mobilerclone.tags.TagKeeper
+import com.mobilerclone.tags.TagTable
+import com.mobilerclone.tags.attempt
 import com.mobilerclone.ui.theme.AppThemeMode
 import com.mobilerclone.upload.UploadBatch
 import com.mobilerclone.upload.UploadQueueEvent
@@ -49,10 +54,25 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlin.random.Random
 
 enum class AppTab { EXPLORER, REMOTES, TRANSFERS, SETTINGS }
 
-enum class SortOrder { NAME_ASC, NAME_DESC, SIZE_DESC, MODIFIED_DESC }
+enum class SortOrder { NAME_ASC, NAME_DESC, SIZE_DESC, MODIFIED_DESC, RANDOM }
+
+/**
+ * How the random order is mixed. Only the first [count] entries are: what was found later follows at the
+ * end, so that nothing moves.
+ */
+data class Mixed(val seed: Long = 0, val count: Int = Int.MAX_VALUE) {
+    /** Looks random, and is the same each time. */
+    fun place(path: String): Long {
+        var x = path.hashCode() * -0x61c8864680b583ebL + seed
+        x = (x xor (x ushr 30)) * -0x40a7b892e31b1a47L
+        x = (x xor (x ushr 27)) * -0x6b2fb644ecceee15L
+        return x xor (x ushr 31)
+    }
+}
 
 enum class ExplorerViewMode { LIST, GRID }
 
@@ -106,7 +126,6 @@ data class EditorDocument(
 
 data class ImageViewerState(
     val remote: String,
-    val folderPath: String,
     val entries: List<FileEntry>,
     val currentIndex: Int,
     /** Shows the small copies, where there are some. */
@@ -163,6 +182,10 @@ data class MainUiState(
     val backgroundCacheStatus: BackgroundCacheStatus = BackgroundCacheStatus(),
     val transferLimits: TransferLimits = TransferLimits(),
     val currentFolderCacheManifest: MediaCacheManifest = MediaCacheManifest(),
+    val tags: ListedTags = ListedTags(),
+    /** Set while the grid shows the pictures of all subfolders. [entries] are what was found then. */
+    val subfolders: SubfolderView? = null,
+    val mixed: Mixed = Mixed(),
     val selectedPaths: Set<String> = emptySet(),
     val clipboard: ClipboardState? = null,
     val isLoadingFiles: Boolean = false,
@@ -192,24 +215,36 @@ data class MainUiState(
     /** Whether small copies are kept in this folder of the current remote. */
     fun cachesFolder(path: String): Boolean = !isOnThisDevice && mediaCacheConfig.caches(currentRemote, path)
 
-    /** The copy of a picture or video in the media cache of the open folder. */
+    /** The files of this folder are listed. */
+    fun listsFolder(path: String): Boolean = subfolders?.folders?.contains(path) ?: (path == currentPath)
+
+    /** What the media cache has of the folder that [entry] is in. */
+    fun manifestOf(entry: FileEntry): MediaCacheManifest =
+        if (subfolders == null) currentFolderCacheManifest
+        else subfolders.manifests[RcloneConfigHelper.parentPath(entry.path)] ?: MediaCacheManifest()
+
+    /** The copy of a picture or video in the media cache of its folder. */
     fun cachedCopy(entry: FileEntry): FileEntry? {
-        val record = currentFolderCacheManifest.entries[entry.name]?.takeIf { it.cachedFileName.isNotBlank() } ?: return null
+        val record = manifestOf(entry).entries[entry.name]?.takeIf { it.cachedFileName.isNotBlank() } ?: return null
+        val folder = RcloneConfigHelper.parentPath(entry.path)
         return entry.copy(
             name = record.cachedFileName,
-            path = RcloneConfigHelper.joinPath(RcloneConfigHelper.mediaCacheDirPath(currentPath), record.cachedFileName),
+            path = RcloneConfigHelper.joinPath(RcloneConfigHelper.mediaCacheDirPath(folder), record.cachedFileName),
             size = if (record.cachedSize > 0) record.cachedSize else entry.size,
             mimeType = record.cachedMimeType.ifBlank { entry.mimeType },
             modTimeMillis = if (record.updatedAtMillis > 0) record.updatedAtMillis else entry.modTimeMillis
         )
     }
 
-    /** With what is known of the media cache in the open folder. A copy can be found or finished while its video plays. */
-    fun withManifest(manifest: MediaCacheManifest): MainUiState {
-        val next = copy(currentFolderCacheManifest = manifest)
+    /** With what is known of the media cache in a listed folder. A copy can be found or finished while its video plays. */
+    fun withManifest(folder: String, manifest: MediaCacheManifest): MainUiState {
+        val next = if (subfolders == null) {
+            copy(currentFolderCacheManifest = manifest)
+        } else {
+            copy(subfolders = subfolders.copy(manifests = subfolders.manifests + (folder to manifest)))
+        }
         val video = videoPlayer?.takeIf {
-            !it.showCopy && it.remote == currentRemote &&
-                it.entry.path.trim('/') == RcloneConfigHelper.joinPath(currentPath, it.entry.name).trim('/')
+            !it.showCopy && it.remote == currentRemote && RcloneConfigHelper.parentPath(it.entry.path) == folder.trim('/')
         } ?: return next
         return next.copy(videoPlayer = video.copy(copy = next.playableCopy(video.entry)))
     }
@@ -225,38 +260,67 @@ data class MainUiState(
     val isTransferring: Boolean
         get() = uploadBatches.any { it.isActive } || transfers.any { it.isUnfinished }
 
-    val visibleEntries: List<FileEntry> by lazy(LazyThreadSafetyMode.PUBLICATION) {
-        val nonHidden = if (mediaCacheConfig.showHiddenCacheFolders) {
-            entries
-        } else {
-            entries.filterNot { RcloneConfigHelper.isHiddenAppFolder(it) }
-        }
-        val filtered = if (searchQuery.isBlank()) {
-            nonHidden
-        } else {
-            val q = searchQuery.trim().lowercase()
-            nonHidden.filter { it.name.lowercase().contains(q) }
-        }
-        val cmp: Comparator<FileEntry> = when (sortOrder) {
-            SortOrder.NAME_ASC -> compareBy(String.CASE_INSENSITIVE_ORDER) { it.name }
-            SortOrder.NAME_DESC -> compareByDescending(String.CASE_INSENSITIVE_ORDER) { it.name }
-            SortOrder.SIZE_DESC -> compareByDescending<FileEntry> { it.size }.thenBy(String.CASE_INSENSITIVE_ORDER) { it.name }
-            SortOrder.MODIFIED_DESC -> compareByDescending<FileEntry> { it.modTimeMillis }.thenBy(String.CASE_INSENSITIVE_ORDER) { it.name }
-        }
-        if (viewMode == ExplorerViewMode.GRID) {
-            val pictures = filtered.filter { !it.isDir && RcloneConfigHelper.isImageEntry(it) }.sortedWith(cmp)
-            val videos = filtered.filter { !it.isDir && RcloneConfigHelper.isVideoEntry(it) }.sortedWith(cmp)
-            val dirs = filtered.filter { it.isDir }.sortedWith(cmp)
-            val otherFiles = filtered.filter {
-                !it.isDir && !RcloneConfigHelper.isImageEntry(it) && !RcloneConfigHelper.isVideoEntry(it)
-            }.sortedWith(cmp)
-            pictures + videos + dirs + otherFiles
-        } else {
-            val dirs = filtered.filter { it.isDir }
-            val files = filtered.filterNot { it.isDir }
-            dirs.sortedWith(cmp) + files.sortedWith(cmp)
-        }
+    /** The entries that can be shown, whatever their tags are. */
+    private fun isShown(entry: FileEntry, query: String): Boolean =
+        (mediaCacheConfig.showHiddenCacheFolders || !RcloneConfigHelper.isHiddenAppEntry(entry)) &&
+            (query.isEmpty() || query in entry.name.lowercase())
+
+    /** How many files there are without the filter for tags. */
+    val filesWithoutTagFilter: Int by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        val query = searchQuery.trim().lowercase()
+        entries.count { !it.isDir && isShown(it, query) }
     }
+
+    /** What is shown in random order. A tag to sort by wins. */
+    val isMixed: Boolean get() = sortOrder == SortOrder.RANDOM && tags.sortBy == null
+
+    private class Sortable(val entry: FileEntry, val section: Int, val folder: Int, val value: Double, val found: Int, val random: Long)
+
+    val visibleEntries: List<FileEntry> by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        val query = searchQuery.trim().lowercase()
+        val shown = entries.withIndex().filter { (_, entry) ->
+            isShown(entry, query) && (tags.filter == null || !entry.isDir && tags.filter.matches(tags.tableOf(entry), entry.name))
+        }
+        // By folder, unless all are mixed.
+        val folders = if (subfolders == null || isMixed) {
+            emptyMap()
+        } else {
+            shown.map { RcloneConfigHelper.parentPath(it.value.path) }.distinct()
+                .sortedWith(compareBy(folderOrder, ::folderKey)).withIndex().associate { (i, folder) -> folder to i }
+        }
+        val sortable = shown.map { (i, entry) ->
+            Sortable(
+                entry,
+                section = when {
+                    subfolders != null -> 0
+                    viewMode == ExplorerViewMode.LIST -> if (entry.isDir) 0 else 1
+                    entry.isDir -> 2
+                    RcloneConfigHelper.isImageEntry(entry) -> 0
+                    RcloneConfigHelper.isVideoEntry(entry) -> 1
+                    else -> 3
+                },
+                folder = if (folders.isEmpty()) 0 else folders.getValue(RcloneConfigHelper.parentPath(entry.path)),
+                value = tags.sortBy?.let { tags.value(entry, it) } ?: 0.0,
+                found = if (!isMixed || i < mixed.count) 0 else i,
+                random = if (!isMixed || entry.isDir || i >= mixed.count) 0 else mixed.place(entry.path)
+            )
+        }
+        val byName = compareBy<Sortable, String>(String.CASE_INSENSITIVE_ORDER) { it.entry.name }
+        val order: Comparator<Sortable> = when {
+            tags.sortBy != null -> compareByDescending<Sortable> { it.value }.then(byName)
+            else -> when (sortOrder) {
+                SortOrder.NAME_ASC -> byName
+                SortOrder.NAME_DESC -> byName.reversed()
+                SortOrder.SIZE_DESC -> compareByDescending<Sortable> { it.entry.size }.then(byName)
+                SortOrder.MODIFIED_DESC -> compareByDescending<Sortable> { it.entry.modTimeMillis }.then(byName)
+                SortOrder.RANDOM -> compareBy<Sortable>({ it.found }, { it.random }).then(byName)
+            }
+        }
+        sortable.sortedWith(compareBy<Sortable>({ it.section }, { it.folder }).then(order)).map { it.entry }
+    }
+
+    /** What is selected and can be seen. Nothing else may be changed. */
+    val selectedEntries: List<FileEntry> get() = visibleEntries.filter { it.path in selectedPaths }
 }
 
 sealed class UiEvent {
@@ -287,7 +351,11 @@ class MainController(
     private val onThemeModeChanged: (AppThemeMode) -> Unit = {},
     /** Where files are downloaded to when they are opened in another app. */
     private val openCacheDir: File? = null,
-    private val onStreamStopped: () -> Unit = {}
+    private val onStreamStopped: () -> Unit = {},
+    tagKeeper: TagKeeper = TagKeeper(backend, CoroutineScope(SupervisorJob() + dispatcher)),
+    initialKnownTags: List<String> = emptyList(),
+    onKnownTagsChanged: (List<String>) -> Unit = {},
+    maxSubfolderFiles: Int = MAX_SUBFOLDER_FILES
 ) {
     private val scope = CoroutineScope(SupervisorJob() + dispatcher)
     private val _state = MutableStateFlow(
@@ -298,10 +366,15 @@ class MainController(
             useBuiltinVideoPlayer = initialUseBuiltinVideoPlayer,
             mediaCacheConfig = initialMediaCacheConfig.normalized(),
             transferLimits = initialTransferLimits.normalized(),
-            uploadBatches = uploadQueueManager?.batches?.value ?: emptyList()
+            uploadBatches = uploadQueueManager?.batches?.value ?: emptyList(),
+            tags = ListedTags(known = initialKnownTags)
         )
     )
     val state: StateFlow<MainUiState> = _state.asStateFlow()
+
+    /** Everything about the tags of the listed files. */
+    val tagging = Tagging(_state, scope, tagKeeper, onKnownTagsChanged)
+    private val subfolderSearch = SubfolderSearch(backend, mediaCacheManager, _state, scope, tagging, maxSubfolderFiles)
 
     /** Where a download of the streamed file would be. */
     private var streamedFile: File? = null
@@ -312,18 +385,18 @@ class MainController(
     /** Counts the times a folder was loaded. An answer that comes after the next question is not shown. */
     private var folderLoads = 0
 
-
     private val _events = MutableSharedFlow<UiEvent>(extraBufferCapacity = 16)
     val events: SharedFlow<UiEvent> = _events.asSharedFlow()
 
     init {
+        tagging.start()
         mediaCacheManager?.backgroundScheduler?.let { scheduler ->
             scheduler.updateConfig(initialMediaCacheConfig.normalized())
             scope.launch {
                 scheduler.manifestUpdates.collect { (remote, path, manifest) ->
                     _state.update { cur ->
-                        if (cur.currentRemote == remote && cur.currentPath == path) {
-                            cur.withManifest(manifest)
+                        if (cur.currentRemote == remote && cur.listsFolder(path)) {
+                            cur.withManifest(path, manifest)
                         } else {
                             cur
                         }
@@ -373,9 +446,7 @@ class MainController(
                     when (event) {
                         is UploadQueueEvent.BatchCompleted -> {
                             val snap = _state.value
-                            if (snap.currentRemote == event.batch.dstRemote && snap.currentPath == event.batch.dstDir) {
-                                loadDirectoryInternal(snap.currentRemote, snap.currentPath)
-                            }
+                            if (snap.currentRemote == event.batch.dstRemote) reload(snap.currentRemote, event.batch.dstDir)
                             refreshTransfersInternal()
                         }
                         is UploadQueueEvent.BatchNotice -> {
@@ -475,7 +546,44 @@ class MainController(
     }
 
     fun setSortOrder(order: SortOrder) {
-        _state.update { it.copy(sortOrder = order) }
+        tagging.sortBy(null)
+        // Choosing the random order again mixes again.
+        _state.update {
+            val count = if (it.subfolders?.isRunning == true) it.entries.size else Int.MAX_VALUE
+            it.copy(sortOrder = order, mixed = if (order == SortOrder.RANDOM) Mixed(Random.nextLong(), count) else it.mixed)
+        }
+    }
+
+    /** Shows the pictures and videos of all folders below the open one too, or only this folder again. */
+    fun showSubfolders(on: Boolean) {
+        val s = _state.value
+        if (on == (s.subfolders != null)) return
+        if (on) {
+            // An answer for the folder alone must not replace what is found.
+            folderLoads++
+            _state.update { it.copy(viewMode = ExplorerViewMode.GRID, selectedPaths = emptySet()) }
+            subfolderSearch.start()
+        } else {
+            leaveSubfolders()
+            refreshCurrentDirectory()
+        }
+    }
+
+    fun stopSubfolderSearch() = subfolderSearch.stop()
+
+    private fun leaveSubfolders() {
+        if (_state.value.subfolders == null) return
+        subfolderSearch.cancel()
+        tagging.leave()
+        _state.update {
+            it.copy(
+                subfolders = null,
+                entries = emptyList(),
+                selectedPaths = emptySet(),
+                mixed = it.mixed.copy(count = Int.MAX_VALUE),
+                tags = it.tags.copy(tables = emptyMap(), errors = emptyMap())
+            )
+        }
     }
 
     fun enterGridView(config: GridViewConfig, fullScreen: Boolean = false) {
@@ -510,6 +618,7 @@ class MainController(
 
     fun exitGridView() {
         _state.update { it.copy(viewMode = ExplorerViewMode.LIST, isGridFullScreen = false) }
+        showSubfolders(false)
     }
 
     fun updateMediaCacheConfig(config: MediaCacheConfig) {
@@ -521,25 +630,36 @@ class MainController(
         if (normalized.enabled) {
             if (!s.cachesCurrentFolder) _state.update { it.copy(folderCacheStatus = null) }
             // A folder that is still loading does this when it is there.
-            if (!s.isLoadingFiles) {
-                triggerFolderCacheSync(s.currentRemote, s.currentPath, s.entries, forceRetryReadOnly = true)
-            }
+            if (!s.isLoadingFiles) cacheOpenFolder()
         } else {
             _state.update {
                 it.copy(
                     folderCacheStatus = null,
                     backgroundCacheStatus = BackgroundCacheStatus(),
-                    currentFolderCacheManifest = MediaCacheManifest()
+                    currentFolderCacheManifest = MediaCacheManifest(),
+                    subfolders = it.subfolders?.copy(manifests = emptyMap())
                 )
             }
         }
     }
 
+    private fun cacheOpenFolder() {
+        val s = _state.value
+        if (s.subfolders == null) {
+            triggerFolderCacheSync(s.currentRemote, s.currentPath, s.entries, forceRetryReadOnly = true)
+            return
+        }
+        // The list has the pictures of all folders, and the cache needs everything in this one.
+        scope.launch {
+            val entries = runCatching { backend.list(s.currentRemote, s.currentPath) }.getOrNull() ?: return@launch
+            val isOpen = _state.value.run { currentRemote == s.currentRemote && currentPath == s.currentPath }
+            if (isOpen) triggerFolderCacheSync(s.currentRemote, s.currentPath, entries, forceRetryReadOnly = true)
+        }
+    }
+
     fun syncCurrentFolderCacheNow() {
         val s = _state.value
-        if (canCache(s.currentPath)) {
-            triggerFolderCacheSync(s.currentRemote, s.currentPath, s.entries, forceRetryReadOnly = true)
-        }
+        if (canCache(s.currentPath)) cacheOpenFolder()
     }
 
     /** Makes all copies in a folder of the current remote and everything below it again. */
@@ -598,7 +718,7 @@ class MainController(
                     statusMessage = if (removed) "Cleared .img cache for this folder" else "No .img cache found in this folder"
                 )
             }
-            loadDirectoryInternal(s.currentRemote, s.currentPath, skipAutoCacheSync = true)
+            reload(s.currentRemote, s.currentPath, skipAutoCacheSync = true)
         }
     }
 
@@ -641,6 +761,8 @@ class MainController(
 
     fun openRemote(remote: String, path: String = "") {
         scope.launch {
+            leaveSubfolders()
+            if (_state.value.currentRemote != remote) tagging.leave()
             _state.update {
                 it.copy(
                     activeTab = AppTab.EXPLORER,
@@ -648,6 +770,7 @@ class MainController(
                     currentPath = path,
                     // Or a tap would do something to files with the same names on the other remote.
                     entries = if (it.currentRemote == remote) it.entries else emptyList(),
+                    tags = if (it.currentRemote == remote) it.tags else it.tags.left(),
                     folderCacheStatus = null,
                     currentFolderCacheManifest = MediaCacheManifest(),
                     selectedPaths = emptySet(),
@@ -664,6 +787,7 @@ class MainController(
     fun navigateToPath(path: String) {
         val remote = _state.value.currentRemote
         scope.launch {
+            leaveSubfolders()
             _state.update {
                 it.copy(
                     currentPath = path,
@@ -688,7 +812,22 @@ class MainController(
 
     fun refreshCurrentDirectory() {
         val s = _state.value
-        scope.launch { loadDirectoryInternal(s.currentRemote, s.currentPath) }
+        if (s.subfolders != null) subfolderSearch.start() else scope.launch { loadDirectoryInternal(s.currentRemote, s.currentPath) }
+    }
+
+    /** Loads a folder again after a change, if its files are shown. [others] are folders that changed too. */
+    private suspend fun reload(
+        remote: String,
+        path: String,
+        others: List<String> = emptyList(),
+        skipAutoCacheSync: Boolean = false
+    ) {
+        val s = _state.value
+        when {
+            s.currentRemote != remote -> Unit
+            s.subfolders != null -> subfolderSearch.refresh(others + path)
+            else -> loadDirectoryInternal(remote, path, skipAutoCacheSync)
+        }
     }
 
     /** Loads the open folder again. Does nothing when another one was opened in the meantime. */
@@ -707,13 +846,17 @@ class MainController(
                     val fastManifest = mediaCacheManager?.loadExistingManifestFast(remote, path, items)
                         ?: MediaCacheManifest()
                     if (load != folderLoads || !isOpen()) return false
+                    val isOther = _state.value.shownFolder != remote to path
+                    if (isOther) tagging.leave()
                     _state.update {
                         it.copy(
                             entries = items,
                             shownFolder = remote to path,
+                            tags = if (isOther) it.tags.left() else it.tags,
                             isLoadingFiles = false
-                        ).withManifest(fastManifest)
+                        ).withManifest(path, fastManifest)
                     }
+                    tagging.load(path, items)
                     if (!skipAutoCacheSync) {
                         triggerFolderCacheSync(remote, path, items)
                     }
@@ -725,6 +868,7 @@ class MainController(
                         it.copy(
                             // Never the files of the folder before under the name of this one.
                             entries = if (it.shownFolder == remote to path) it.entries else emptyList(),
+                            tags = if (it.shownFolder == remote to path) it.tags else it.tags.left(),
                             isLoadingFiles = false,
                             errorMessage = err.message ?: "Failed to list $remote:$path"
                         )
@@ -757,7 +901,7 @@ class MainController(
         val targets = if (singleEntry != null) {
             listOf(singleEntry)
         } else {
-            s.entries.filter { it.path in s.selectedPaths }
+            s.selectedEntries
         }
         if (targets.isEmpty()) return
         _state.update {
@@ -782,20 +926,42 @@ class MainController(
         val op = if (cb.mode == ClipboardMode.COPY) "copy" else "move"
         val dstRemote = s.currentRemote
         val dstDir = s.currentPath
+        val isCut = cb.mode == ClipboardMode.CUT
+        val sources = if (isCut) cb.items.filter { it.remote == dstRemote }.map { RcloneConfigHelper.parentPath(it.entry.path) } else emptyList()
 
         val paths = cb.items.flatMap { item ->
             val target = dstRemote to RcloneConfigHelper.joinPath(dstDir, item.entry.name)
-            if (cb.mode == ClipboardMode.CUT) listOf(item.remote to item.entry.path, target) else listOf(target)
+            if (isCut) listOf(item.remote to item.entry.path, target) else listOf(target)
         }
-        /** Jobs, with the item they copy and where to. */
-        val jobs = mutableListOf<Triple<String, ClipboardEntry, String>>()
+        /** Jobs, with the item they copy, where to, and the tags of folders that they write over. */
+        class PasteJob(val id: String, val item: ClipboardEntry, val dstPath: String, val replaced: List<Pair<Place, TagTable>>)
+        val jobs = mutableListOf<PasteJob>()
         suspend fun startJobs() {
             var started = 0
             var firstError: String? = null
+            // Files from several folders can have the same name.
+            val names = HashSet<String>()
+            val needsNames = cb.items.any { it.entry.isDir } || cb.items.distinctBy { it.entry.name.lowercase() }.size < cb.items.size
+            val there = if (!needsNames) {
+                emptySet()
+            } else {
+                attempt { backend.list(dstRemote, dstDir) }.getOrDefault(emptyList()).mapTo(HashSet()) { it.name.lowercase() }
+            }
             for (item in cb.items) {
-                val dstPath = RcloneConfigHelper.joinPath(dstDir, item.entry.name)
+                var dstPath = RcloneConfigHelper.joinPath(dstDir, item.entry.name)
                 if (item.remote == dstRemote && item.entry.path == dstPath) {
+                    names += item.entry.name.lowercase()
                     continue
+                }
+                if (item.entry.name.lowercase() in names) {
+                    val free = RcloneConfigHelper.freeName(item.entry.name) { it.lowercase() in names || it.lowercase() in there }
+                    dstPath = RcloneConfigHelper.joinPath(dstDir, free)
+                }
+                names += dstPath.substringAfterLast('/').lowercase()
+                val replaced = if (item.entry.isDir && item.entry.name.lowercase() in there) {
+                    tagging.beforeOverwriting(Place(item.remote, item.entry.path), Place(dstRemote, dstPath))
+                } else {
+                    emptyList()
                 }
                 runCatching {
                     backend.startTransfer(
@@ -805,7 +971,7 @@ class MainController(
                         dstRemote = dstRemote,
                         dstPath = dstPath,
                         isDir = item.entry.isDir
-                    ).also { jobs += Triple(it.id, item, dstPath) }
+                    ).also { jobs += PasteJob(it.id, item, dstPath, replaced) }
                     started++
                 }.onFailure { err ->
                     if (firstError == null) firstError = err.message
@@ -813,7 +979,7 @@ class MainController(
             }
             _state.update {
                 it.copy(
-                    clipboard = if (cb.mode == ClipboardMode.CUT && firstError == null) null else it.clipboard,
+                    clipboard = if (isCut && firstError == null) null else it.clipboard,
                     statusMessage = if (started > 0) "Started $started background $op job(s)" else it.statusMessage,
                     errorMessage = firstError
                 )
@@ -821,34 +987,42 @@ class MainController(
             if (started > 0) {
                 _events.tryEmit(UiEvent.TransfersStarted(started))
                 refreshTransfersInternal()
-                loadDirectoryInternal(dstRemote, dstDir)
+                reload(dstRemote, dstDir, sources)
             }
         }
         scope.launch {
             var waited = false
+            val tagged = mutableListOf<FileMove>()
+            var tagProblem: String? = null
+            tagging.saveAll()
             changingFiles(paths) {
                 startJobs()
                 // The jobs run in the engine. The media cache stays away until they are done.
                 val scheduler = mediaCacheManager?.backgroundScheduler
-                for ((id, item, dstPath) in jobs) {
-                    var job = runCatching { backend.getTransfer(id) }.getOrNull()
+                for (paste in jobs) {
+                    val item = paste.item
+                    var job = runCatching { backend.getTransfer(paste.id) }.getOrNull()
                     while (job?.isUnfinished == true) {
                         waited = true
                         delay(TRANSFER_POLL_MS)
-                        job = runCatching { backend.getTransfer(id) }.getOrNull()
+                        job = runCatching { backend.getTransfer(paste.id) }.getOrNull()
+                    }
+                    tagging.restore(paste.replaced)
+                    val isDone = job?.status == "completed"
+                    if (isDone && !item.entry.isDir) {
+                        tagged += FileMove(Place(item.remote, item.entry.path), Place(dstRemote, paste.dstPath))
                     }
                     // Files that were moved are not here any more.
-                    val isStillHere = item.remote == MediaCacheConfig.LOCAL_REMOTE && cb.mode == ClipboardMode.COPY
-                    if (isStillHere && job?.status == "completed") {
-                        runCatching { scheduler?.addUploadedFromStorage(item.entry.path, dstRemote, dstPath) }
+                    val isStillHere = item.remote == MediaCacheConfig.LOCAL_REMOTE && !isCut
+                    if (isStillHere && isDone) {
+                        runCatching { scheduler?.addUploadedFromStorage(item.entry.path, dstRemote, paste.dstPath) }
                     }
                 }
+                tagProblem = tagging.carry(tagged, isCopy = !isCut)
                 scheduler?.finishUploads(dstRemote)
             }
-            val cur = _state.value
-            if (waited && cur.currentRemote == dstRemote && cur.currentPath == dstDir) {
-                loadDirectoryInternal(dstRemote, dstDir)
-            }
+            if (waited) reload(dstRemote, dstDir, sources)
+            tagProblem?.let(::postError)
         }
     }
 
@@ -864,7 +1038,7 @@ class MainController(
             runCatching { backend.mkdir(s.currentRemote, fullPath) }
                 .onSuccess {
                     _state.update { it.copy(statusMessage = "Created folder $trimmed") }
-                    loadDirectoryInternal(s.currentRemote, s.currentPath)
+                    reload(s.currentRemote, s.currentPath)
                 }
                 .onFailure { err -> _state.update { it.copy(errorMessage = err.message) } }
         }
@@ -944,7 +1118,7 @@ class MainController(
                             statusMessage = "Saved ${doc.fileName}"
                         )
                     }
-                    loadDirectoryInternal(_state.value.currentRemote, _state.value.currentPath)
+                    reload(_state.value.currentRemote, _state.value.currentPath)
                 }
                 .onFailure { err ->
                     _state.update {
@@ -967,11 +1141,16 @@ class MainController(
         val s = _state.value
         val newPath = RcloneConfigHelper.joinPath(RcloneConfigHelper.parentPath(entry.path), trimmed)
         scope.launch {
+            tagging.saveAll()
             changingFiles(listOf(s.currentRemote to entry.path, s.currentRemote to newPath)) {
                 runCatching { backend.rename(s.currentRemote, entry.path, newPath, entry.isDir) }
                     .onSuccess {
                         _state.update { it.copy(statusMessage = "Renamed to $trimmed") }
-                        loadDirectoryInternal(s.currentRemote, s.currentPath)
+                        val move = FileMove(Place(s.currentRemote, entry.path), Place(s.currentRemote, newPath))
+                        // The tags in a folder move with it.
+                        val tagProblem = if (entry.isDir) null else tagging.carry(listOf(move), isCopy = false)
+                        reload(s.currentRemote, s.currentPath, listOf(RcloneConfigHelper.parentPath(entry.path)))
+                        tagProblem?.let(::postError)
                     }
                     .onFailure { err -> _state.update { it.copy(errorMessage = err.message) } }
             }
@@ -984,12 +1163,19 @@ class MainController(
         scope.launch {
             var deleted = 0
             var firstError: String? = null
+            val gone = mutableListOf<Place>()
+            var tagProblem: String? = null
+            tagging.saveAll()
             changingFiles(entries.map { s.currentRemote to it.path }) {
                 for (entry in entries) {
                     runCatching { backend.delete(s.currentRemote, entry.path, entry.isDir) }
-                        .onSuccess { deleted++ }
+                        .onSuccess {
+                            deleted++
+                            if (!entry.isDir) gone += Place(s.currentRemote, entry.path)
+                        }
                         .onFailure { err -> if (firstError == null) firstError = err.message }
                 }
+                tagProblem = tagging.forget(gone)
             }
             _state.update {
                 it.copy(
@@ -998,7 +1184,8 @@ class MainController(
                     errorMessage = firstError
                 )
             }
-            loadDirectoryInternal(s.currentRemote, s.currentPath)
+            reload(s.currentRemote, s.currentPath, entries.map { RcloneConfigHelper.parentPath(it.path) })
+            tagProblem?.let(::postError)
         }
     }
 
@@ -1258,7 +1445,6 @@ class MainController(
             it.copy(
                 imageViewer = ImageViewerState(
                     remote = snap.currentRemote,
-                    folderPath = snap.currentPath,
                     entries = images,
                     currentIndex = idx,
                     preferCached = !forceOriginal && snap.mediaCacheConfig.prefersCopy(video = false)
@@ -1304,8 +1490,8 @@ class MainController(
             sourceLocalFile = sourceLocalFile
         ) { updatedManifest ->
             _state.update { cur ->
-                if (cur.currentRemote == remote && cur.currentPath == folderPath) {
-                    cur.withManifest(updatedManifest)
+                if (cur.currentRemote == remote && cur.listsFolder(folderPath)) {
+                    cur.withManifest(folderPath, updatedManifest)
                 } else {
                     cur
                 }
@@ -1462,12 +1648,14 @@ class MainController(
             }.onSuccess { remotes ->
                 val next = remotes.firstOrNull()?.name
                 val wasOpen = _state.value.currentRemote == name
+                if (wasOpen) leaveSubfolders()
                 _state.update {
                     it.copy(
                         remotes = remotes,
                         currentRemote = if (wasOpen) next ?: "local" else it.currentRemote,
                         currentPath = if (wasOpen) "" else it.currentPath,
                         entries = if (wasOpen) emptyList() else it.entries,
+                        tags = if (wasOpen) it.tags.left() else it.tags,
                         selectedPaths = if (wasOpen) emptySet() else it.selectedPaths,
                         statusMessage = "Removed remote $name"
                     )

@@ -182,6 +182,19 @@ class AndroidUploadSourceBridge(
         return copied
     }
 
+    override fun readFromSafTree(treeUriString: String, relativePath: String): ByteArray? {
+        val treeUri = Uri.parse(treeUriString)
+        val id = synchronized(treeLock) {
+            relativePath.split('/').filter { it.isNotBlank() }
+                .fold<String, String?>(DocumentsContract.getTreeDocumentId(treeUri)) { folder, name ->
+                    folder?.let { treeFolder(treeUri, it).documentIds[name] }
+                }
+        } ?: return null
+        val uri = DocumentsContract.buildDocumentUriUsingTree(treeUri, id)
+        val input = context.contentResolver.openInputStream(uri) ?: throw IllegalStateException("Unable to read $relativePath")
+        return input.use { it.readBytes() }
+    }
+
     private fun findOrCreateSafDir(treeUri: Uri, parentDocId: String, dirName: String): String {
         treeFolder(treeUri, parentDocId).documentIds[dirName]?.let { return it }
         val created = createInTree(treeUri, parentDocId, DocumentsContract.Document.MIME_TYPE_DIR, dirName)

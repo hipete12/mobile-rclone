@@ -141,8 +141,8 @@ fn render_subfolder_banner(ui: &mut egui::Ui, state: &mut DesktopAppState) {
     };
     let folders = count(view.folder_count(), "folder");
     let title = match running {
-        true => format!("Looking in subfolders: {files} in {folders} so far"),
-        false => format!("With subfolders: {files} in {folders}"),
+        true => format!("Searching: {files} in {folders}"),
+        false => format!("{files} in {folders}"),
     };
     let mut notes = Vec::new();
     if view.is_full {
