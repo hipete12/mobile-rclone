@@ -19,7 +19,15 @@ import com.mobilerclone.ui.EditorDocument
 import com.mobilerclone.ui.ExplorerViewMode
 import com.mobilerclone.ui.GridViewConfig
 import com.mobilerclone.ui.ImageViewerState
+import com.mobilerclone.tags.TagCondition
+import com.mobilerclone.tags.TagFilter
+import com.mobilerclone.tags.TagTable
+import com.mobilerclone.tags.TagTest
+import com.mobilerclone.ui.ListedTags
 import com.mobilerclone.ui.MainUiState
+import com.mobilerclone.ui.Mixed
+import com.mobilerclone.ui.SortOrder
+import com.mobilerclone.ui.SubfolderView
 import com.mobilerclone.ui.ProgressDetailTarget
 import com.mobilerclone.ui.VideoPlayerState
 
@@ -32,6 +40,34 @@ object Scenarios {
         currentFolderCacheManifest = DemoData.albumManifest,
         viewMode = if (grid) ExplorerViewMode.GRID else ExplorerViewMode.LIST
     )
+
+    private val demoTags = ListedTags(
+        tables = mapOf(
+            "Camera" to TagTable.parse(
+                "file,favorite,beach,blurry,家人 family\n" +
+                    "夏日旅行 上海外滩.jpg,1,0.9,,1\nsunset.png,1,1,0.1,\nharbour.jpg,,0.85,0.2,\nmarket.jpg,,,1,1\n" +
+                    "VID_20251209_101500.mp4,1,,,\nREADME.txt,,,1,\n"
+            )
+        ),
+        known = listOf("favorite", "beach", "Work", "to print", "2026")
+    )
+
+    private fun MainUiState.tagged(grid: Boolean = false, filter: TagFilter? = null) =
+        inAlbum(grid).copy(tags = demoTags.copy(filter = filter))
+
+    private fun MainUiState.withSubfolders(change: (SubfolderView) -> SubfolderView = { it }): MainUiState {
+        val edited = DemoData.album.filter { it.mimeType.startsWith("image/") }.take(4)
+            .map { it.copy(path = "Camera/Edited/2025/A longer name of a folder/${it.name}") }
+        return tagged(grid = true).copy(
+            entries = DemoData.album.filterNot { it.isDir || it.mimeType.startsWith("text/") } + edited,
+            subfolders = change(
+                SubfolderView(
+                    folders = setOf("Camera", "Camera/Edited", "Camera/Edited/2025", "Camera/Edited/2025/A longer name of a folder"),
+                    manifests = mapOf("Camera" to DemoData.albumManifest), isRunning = false
+                )
+            )
+        )
+    }
 
     private fun MainUiState.remotes() = copy(activeTab = AppTab.REMOTES)
 
@@ -59,7 +95,7 @@ object Scenarios {
 
     private fun viewer(index: Int): (MainUiState) -> MainUiState = {
         it.inAlbum().copy(
-            imageViewer = ImageViewerState("公司网盘", "Camera", images, index),
+            imageViewer = ImageViewerState("公司网盘", images, index),
             currentFolderCacheManifest = DemoData.albumManifest
         )
     }
@@ -210,6 +246,47 @@ object Scenarios {
         Scenario("39g_device_upload_picked", state = { it.inAlbum() }, act = {
             tap("Create or upload"); tap("Upload from this device…"); waitForImages(); tap("Camera"); waitForImages(); tap("Select all")
         }),
+
+        // Tags
+        Scenario("100_tags_list", state = { it.tagged() }, act = { waitForImages() }),
+        Scenario("101_tags_grid", state = { it.tagged(grid = true) }, act = { waitForImages() }),
+        Scenario("102_tags_menu", state = { it.tagged() }, act = { tap("Actions", 2) }),
+        Scenario("103_tags_dialog", state = { it.tagged() }, act = { tap("Actions", 1); tap("Tags…") }),
+        Scenario("104_tags_dialog_several", state = { s ->
+            s.tagged().copy(selectedPaths = DemoData.album.drop(1).take(4).map(FileEntry::path).toSet())
+        }, act = { tapMenu("Tags…") }),
+        Scenario("105_tags_filtered", state = { it.tagged(filter = TagFilter.has("beach")) }, act = { waitForImages() }),
+        Scenario("105b_tags_filtered_full_screen", state = {
+            it.tagged(grid = true, filter = TagFilter.has("beach")).copy(isGridFullScreen = true)
+        }, act = { waitForImages() }),
+        Scenario("106_tags_filter", state = { it.tagged(filter = TagFilter.has("beach")) }, act = { tapMenu("Filter by tags") }),
+        Scenario("107_tags_filter_values", state = {
+            it.tagged(
+                filter = TagFilter(listOf(TagCondition("beach", TagTest.Above(0.8)), TagCondition("blurry", TagTest.Below(0.3))))
+            )
+        }, act = { tapMenu("Filter by tags") }),
+        Scenario("107b_tags_filter_none", state = { it.inAlbum() }, act = { tapMenu("Filter by tags") }),
+        Scenario("107c_tags_no_match", state = { it.tagged(filter = TagFilter.has("nothing")) }),
+        Scenario("108_tags_sort", state = { s -> s.tagged().let { it.copy(tags = it.tags.copy(sortBy = "beach")) } }, act = { tap("More options") }),
+        Scenario("108b_tags_sort_end", state = { s -> s.tagged().let { it.copy(tags = it.tags.copy(sortBy = "beach")) } }, act = {
+            tap("More options"); scrollTo("Tag: 家人 family")
+        }),
+        Scenario("109_tags_damaged", state = { s ->
+            s.inAlbum().copy(tags = ListedTags(errors = mapOf("Camera" to "The tags of this folder can't be used: .tags.csv can't be read, its first column isn't called “file”")))
+        }),
+        Scenario("110_subfolders", state = { it.withSubfolders() }, act = { waitForImages() }),
+        Scenario("110b_subfolders_end", state = { it.withSubfolders() }, act = { waitForImages(); swipeUp(); waitForImages() }),
+        Scenario("111_subfolders_random", state = { it.withSubfolders().copy(sortOrder = SortOrder.RANDOM, mixed = Mixed(5)) }, act = { waitForImages() }),
+        Scenario("112_subfolders_searching", state = { it.withSubfolders { view -> view.copy(isRunning = true) } }, act = { waitForImages() }),
+        Scenario("113_subfolders_notes", state = {
+            it.withSubfolders { view -> view.copy(isFull = true, wasStopped = true, failed = mapOf("Camera/x" to "webdav: 403 Forbidden")) }
+        }, act = { waitForImages() }),
+        Scenario("114_subfolders_none", state = { it.withSubfolders().copy(entries = emptyList()) }),
+        Scenario("115_subfolders_full_screen", state = {
+            it.withSubfolders().copy(isGridFullScreen = true, gridConfig = GridViewConfig(4, 0))
+        }, act = { waitForImages() }),
+        Scenario("116_tags_viewer", state = { viewer(0)(it).copy(tags = demoTags) }, act = { waitForImages() }),
+        Scenario("117_tags_viewer_dialog", state = { viewer(0)(it).copy(tags = demoTags) }, act = { tapMenu("Tags…") }),
 
         // Remotes
         Scenario("40_remotes", state = { it.remotes() }),

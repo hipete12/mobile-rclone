@@ -9,6 +9,9 @@
 
 use super::tour_gallery::{self, Gallery};
 use super::{icons, DesktopApp};
+use crate::tags::{TagCondition, TagFilter, TagTest, FAVORITE};
+use crate::models::SortOrder;
+use crate::ui::tags::FilterDraft;
 use crate::duplicates::{
     CheckStep, Comparison, DuplicateGroup, DuplicatePair, DuplicateView, Side, SidePicture, Which,
 };
@@ -300,6 +303,60 @@ const STATE_STEPS: &[Step] = &[
         select_some(app, 4);
         true
     }),
+    Step::new("40_tags_in_list.png", |app| {
+        inject_tags(app);
+        select_some(app, 3);
+        true
+    }),
+    Step::new("41_tags_dialog.png", |app| {
+        inject_tags(app);
+        app.state.known_tags.extend(["concert".into(), "To print 打印".into()]);
+        let files = app.state.entries.iter().filter(|e| !e.is_dir).take(4).cloned().collect();
+        app.state.open_tag_dialog(files);
+        true
+    }),
+    Step::new("42_tag_filter_menu.png", |app| {
+        inject_tags(app);
+        true
+    })
+    .click(&["Tags", icons::TAG]),
+    Step::new("43_filtered.png", |app| {
+        inject_tags(app);
+        app.state.set_tag_filter(Some(TagFilter::has("beach")));
+        true
+    }),
+    Step::new("44_filter_dialog.png", |app| {
+        inject_tags(app);
+        let conditions = vec![
+            TagCondition { tag: "beach".into(), test: TagTest::Above(0.8) },
+            TagCondition { tag: "海边 seaside".into(), test: TagTest::HasNot },
+        ];
+        let filter = TagFilter { conditions, ..Default::default() };
+        let tags = app.state.listed_tags();
+        app.explorer_dialogs.tag_filter = Some(FilterDraft::new(Some(&filter), &tags));
+        true
+    }),
+    Step::new("45_grid_tags.png", |app| {
+        inject_tags(app);
+        app.state.enter_grid_view(GridViewConfig { columns: 4, ..TOUR_GRID }, false);
+        true
+    }),
+    Step::new("46_subfolders.png", |app| {
+        inject_tags(app);
+        app.state.enter_grid_view(GridViewConfig { columns: 5, ..TOUR_GRID }, false);
+        app.state.show_subfolders(true);
+        true
+    })
+    .frames(30)
+    .ready(found_all),
+    Step::new("47_subfolders_random.png", |app| {
+        app.state.enter_grid_view(GridViewConfig { columns: 5, ..TOUR_GRID }, false);
+        app.state.show_subfolders(true);
+        app.state.sort_by(SortOrder::Random);
+        true
+    })
+    .frames(30)
+    .ready(found_all),
     Step::new("37_loading_folder.png", |app| {
         app.state.entries.clear();
         app.state.is_loading_files = true;
@@ -756,6 +813,18 @@ fn show_duplicates(app: &mut DesktopApp, running: Option<CheckStep>) -> bool {
     true
 }
 
+fn found_all(app: &DesktopApp) -> bool {
+    settled(app) && app.state.subfolders.as_ref().is_some_and(|view| !view.is_running())
+}
+
+fn inject_tags(app: &mut DesktopApp) {
+    let files: Vec<FileEntry> = app.state.entries.iter().filter(|e| !e.is_dir).cloned().collect();
+    for (tag, every) in [(FAVORITE, 3), ("beach", 2), ("blurry", 5), ("海边 seaside", 4)] {
+        let some: Vec<FileEntry> = files.iter().step_by(every).cloned().collect();
+        app.state.set_tag(&some, tag, true);
+    }
+}
+
 /// The pictures of the open folder, next to made up smaller copies.
 fn compare_demo(app: &mut DesktopApp) -> bool {
     show_duplicates(app, None);
@@ -781,7 +850,7 @@ fn compare_demo(app: &mut DesktopApp) -> bool {
         if scale == 1 {
             entries.push(FileEntry { is_dir: true, ..file("Edited") });
         }
-        Side { path: path.into(), pictures, unchecked: scale as usize - 1, entries }
+        Side { has_tags: scale > 1, path: path.into(), pictures, unchecked: scale as usize - 1, entries }
     };
     let left = side("Pictures/2019/Oslo", 1, 0);
     let right = side("Backups/Old laptop 2019/Users/me/Documents/My pictures/Oslo (copy)", 3, 1);
@@ -1095,7 +1164,11 @@ fn reset(app: &mut DesktopApp, baseline: &Baseline) {
     s.close_editor();
     s.close_image_viewer();
     s.close_video_player();
+    s.close_subfolders();
     s.exit_grid_view();
+    s.tag_dialog = None;
+    s.leave_tags();
+    s.sort_by(SortOrder::NameAsc);
     s.active_tab = AppTab::Explorer;
     s.view_mode = ExplorerViewMode::List;
     s.current_remote = baseline.remote.clone();

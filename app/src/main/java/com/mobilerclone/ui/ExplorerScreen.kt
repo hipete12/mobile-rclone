@@ -19,6 +19,7 @@ import androidx.compose.material.icons.outlined.DriveFolderUpload
 import androidx.compose.material.icons.outlined.EditNote
 import androidx.compose.material.icons.outlined.FileUpload
 import androidx.compose.material.icons.outlined.FullscreenExit
+import androidx.compose.material.icons.outlined.Shuffle
 import androidx.compose.material.icons.outlined.Sync
 import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material3.FloatingActionButton
@@ -45,6 +46,8 @@ import com.mobilerclone.ui.components.AppIconButton
 import com.mobilerclone.ui.components.AppIcons
 import com.mobilerclone.ui.components.AppMenu
 import com.mobilerclone.ui.components.AppMenuItem
+import com.mobilerclone.ui.components.Banner
+import com.mobilerclone.ui.components.Tone
 import com.mobilerclone.ui.explorer.ActivityBanners
 import com.mobilerclone.ui.explorer.ClipboardBar
 import com.mobilerclone.ui.explorer.DeleteDialog
@@ -61,9 +64,15 @@ import com.mobilerclone.ui.explorer.LoadingBar
 import com.mobilerclone.ui.explorer.LoadingFolder
 import com.mobilerclone.ui.explorer.NameDialog
 import com.mobilerclone.ui.explorer.NoMatches
+import com.mobilerclone.ui.explorer.NoPictures
+import com.mobilerclone.ui.explorer.NoTaggedFiles
 import com.mobilerclone.ui.explorer.PermissionBanner
 import com.mobilerclone.ui.explorer.PermissionNeeded
 import com.mobilerclone.ui.explorer.SelectionTopBar
+import com.mobilerclone.ui.explorer.SubfolderBanner
+import com.mobilerclone.ui.explorer.TagDialog
+import com.mobilerclone.ui.explorer.TagFilterBanner
+import com.mobilerclone.ui.explorer.TagFilterDialog
 import com.mobilerclone.ui.explorer.rememberLoadError
 import com.mobilerclone.ui.theme.Dimens
 import com.mobilerclone.ui.theme.appColors
@@ -92,6 +101,9 @@ fun ExplorerScreen(
     var deleteTargets by remember { mutableStateOf<List<FileEntry>?>(null) }
     var showSearch by remember { mutableStateOf(state.searchQuery.isNotEmpty()) }
 
+    var tagTargets by remember { mutableStateOf<List<FileEntry>?>(null) }
+    var showTagFilter by remember { mutableStateOf(false) }
+
     val selecting = state.selectedPaths.isNotEmpty()
     val isGrid = state.viewMode == ExplorerViewMode.GRID
     val fullScreen = isGrid && state.isGridFullScreen
@@ -101,7 +113,20 @@ fun ExplorerScreen(
     val clipboard = state.clipboard.takeUnless { fullScreen }
     val snackbarSpace = LocalSnackbarSpace.current
 
-    fun selectedEntries() = state.entries.filter { it.path in state.selectedPaths }
+    val visible = remember(
+        state.entries,
+        state.searchQuery,
+        state.sortOrder,
+        state.mixed,
+        state.viewMode,
+        state.tags,
+        state.subfolders != null,
+        state.mediaCacheConfig.showHiddenCacheFolders
+    ) {
+        state.visibleEntries
+    }
+    // Never what is hidden by a filter.
+    val selected = remember(visible, state.selectedPaths) { visible.filter { it.path in state.selectedPaths } }
 
     Scaffold(
         contentWindowInsets = WindowInsets(0, 0, 0, 0),
@@ -112,8 +137,10 @@ fun ExplorerScreen(
                     state, controller, wide,
                     showPath = !fullScreen,
                     showSearch = showSearch,
-                    onDownload = { selectedEntries().let { if (it.isNotEmpty()) onPickDownloadFolder(it) } },
-                    onDelete = { deleteTargets = selectedEntries() }
+                    selected = selected,
+                    onDownload = { if (selected.isNotEmpty()) onPickDownloadFolder(selected) },
+                    onTags = { tagTargets = selected.filterNot { it.isDir } },
+                    onDelete = { if (selected.isNotEmpty()) deleteTargets = selected }
                 )
             } else if (!fullScreen) {
                 ExplorerTopBar(
@@ -122,6 +149,7 @@ fun ExplorerScreen(
                         showSearch = !showSearch
                         if (!showSearch) controller.setSearchQuery("")
                     },
+                    onOpenTagFilter = { showTagFilter = true },
                     onOpenGridLayout = { showGridLayout = true },
                     onOpenMediaCache = { showMediaCache = true }
                 )
@@ -145,27 +173,35 @@ fun ExplorerScreen(
             }
         }
     ) { innerPadding ->
-        val visible = remember(
-            state.entries,
-            state.searchQuery,
-            state.sortOrder,
-            state.viewMode,
-            state.mediaCacheConfig.showHiddenCacheFolders
-        ) {
-            state.visibleEntries
-        }
         val actions = FileActions(
             onRename = { renameTarget = it },
             onDelete = { deleteTargets = listOf(it) },
-            onDownload = { onPickDownloadFolder(listOf(it)) }
+            onDownload = { onPickDownloadFolder(listOf(it)) },
+            onTags = { tagTargets = listOf(it) }
         )
+        val mix = {
+            controller.setSortOrder(SortOrder.RANDOM)
+            scroll.grid.requestScrollToItem(0)
+        }
         val banners = @Composable { padding: PaddingValues ->
             if (permissionMissing && visible.isNotEmpty()) PermissionBanner(onRequestStoragePermission, padding)
+            state.tags.errors.values.firstOrNull()?.let {
+                Banner("Tags can't be used here", Tone.WARN, Modifier.padding(padding), message = it)
+            }
+            SubfolderBanner(state, controller, mix, padding)
             ActivityBanners(state, controller, onOpenMediaCache = { showMediaCache = true }, padding)
         }
         val bannerPadding = PaddingValues(start = Dimens.gutter, end = Dimens.gutter, top = 8.dp, bottom = 4.dp)
         Column(Modifier.fillMaxSize().padding(innerPadding)) {
-            val showsEntries = visible.isNotEmpty() && loadError == null
+            // The search below a folder has errors of its own.
+            val subfolders = state.subfolders
+            val listError = if (subfolders == null) loadError else subfolders.failed[state.currentPath]?.takeIf { state.entries.isEmpty() }
+            val showsEntries = visible.isNotEmpty() && listError == null
+            // Does not scroll away, and is there on the full screen too.
+            TagFilterBanner(
+                state, visible.count { !it.isDir }, controller, onChange = { showTagFilter = true },
+                Modifier.padding(start = Dimens.gutter, end = Dimens.gutter, top = 8.dp, bottom = 4.dp)
+            )
             if (!fullScreen && !showsEntries) banners(bannerPadding)
             Box(Modifier.weight(1f)) {
                 when {
@@ -173,8 +209,11 @@ fun ExplorerScreen(
                         when {
                             state.isLoadingFiles -> LoadingFolder()
                             permissionMissing -> PermissionNeeded(onRequestStoragePermission)
-                            loadError != null -> FolderError(loadError) { controller.refreshCurrentDirectory() }
+                            listError != null -> FolderError(listError) { controller.refreshCurrentDirectory() }
+                            subfolders?.isRunning == true -> LoadingFolder("Looking for pictures and videos…")
+                            state.tags.filter != null -> NoTaggedFiles { controller.tagging.setFilter(null) }
                             state.searchQuery.isNotBlank() -> NoMatches(state.searchQuery) { controller.setSearchQuery("") }
+                            subfolders != null -> NoPictures { controller.showSubfolders(false) }
                             else -> EmptyFolder(onPickUploadFiles)
                         }
                     }
@@ -192,6 +231,7 @@ fun ExplorerScreen(
                                 visible = controls.visible || !scroll.grid.canScrollForward,
                                 canGoUp = state.currentPath.isNotEmpty(),
                                 onUp = { controller.navigateUp() },
+                                onMix = if (state.subfolders != null) mix else null,
                                 onGridLayout = { showGridLayout = true },
                                 onExit = { controller.setGridFullScreen(false) },
                                 modifier = Modifier.align(Alignment.BottomCenter)
@@ -231,6 +271,15 @@ fun ExplorerScreen(
             },
             onClearCurrentFolder = { controller.clearCurrentFolderCache() }
         )
+    }
+
+    tagTargets?.let { TagDialog(it, state.tags, controller, onDismiss = { tagTargets = null }) }
+
+    if (showTagFilter) {
+        TagFilterDialog(state.tags, onDismiss = { showTagFilter = false }, onApply = {
+            showTagFilter = false
+            controller.tagging.setFilter(it)
+        })
     }
 
     if (showGridLayout) {
@@ -377,6 +426,7 @@ private fun FullScreenControls(
     visible: Boolean,
     canGoUp: Boolean,
     onUp: () -> Unit,
+    onMix: (() -> Unit)?,
     onGridLayout: () -> Unit,
     onExit: () -> Unit,
     modifier: Modifier
@@ -389,6 +439,7 @@ private fun FullScreenControls(
         ) {
             Row(Modifier.padding(horizontal = 4.dp)) {
                 if (canGoUp) AppIconButton(Icons.AutoMirrored.Outlined.ArrowBack, "Up", onUp)
+                if (onMix != null) AppIconButton(Icons.Outlined.Shuffle, "Random order", onMix)
                 AppIconButton(Icons.Outlined.Tune, "Grid layout", onGridLayout)
                 AppIconButton(Icons.Outlined.FullscreenExit, "Exit full screen", onExit)
             }

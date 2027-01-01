@@ -78,8 +78,8 @@ private fun FileRow(
     actions: FileActions
 ) {
     val selected = entry.path in state.selectedPaths
-    val manifest = state.currentFolderCacheManifest
-    val cached = hasCachedVersion(manifest, entry)
+    val cached = hasCachedVersion(state.manifestOf(entry), entry)
+    val tags = if (entry.isDir) emptyList() else state.tags.otherTags(entry)
     val date = entryDate(entry)
     var menu by remember { mutableStateOf(false) }
     val density = LocalDensity.current
@@ -88,8 +88,8 @@ private fun FileRow(
         headline = entry.name,
         headlineMaxLines = if (density.fontScale >= 1.2f) 2 else 1,
         supporting = when {
-            columns -> if (cached) "Cached copy" else null
-            else -> listOfNotNull(entrySize(entry), date.ifEmpty { null }, if (cached) "cached" else null).joinToString(", ")
+            columns -> (listOfNotNull(if (cached) "Cached copy" else null) + tags).joinToString(", ")
+            else -> (listOfNotNull(entrySize(entry), date.ifEmpty { null }, if (cached) "cached" else null) + tags).joinToString(", ")
         },
         supportingStyle = MaterialTheme.typography.bodySmall.tabular(),
         selected = selected,
@@ -98,13 +98,21 @@ private fun FileRow(
         },
         onLongClick = { controller.toggleSelection(entry) },
         leading = {
-            EntryTile(entry, selected, thumbnailCache, state.currentRemote, cachedThumbPath(manifest, state.currentPath, entry))
+            EntryTile(entry, selected, thumbnailCache, state.currentRemote, state.thumbPath(entry))
         },
         trailing = {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 if (columns) {
                     ValueColumn(entrySize(entry), with(density) { 80.sp.toDp() })
                     ValueColumn(date, with(density) { 120.sp.toDp() })
+                }
+                if (!entry.isDir) {
+                    val isFavorite = state.tags.isFavorite(entry)
+                    if (state.selectedPaths.isEmpty()) {
+                        FavoriteButton(isFavorite) { controller.tagging.toggleFavorite(entry) }
+                    } else if (isFavorite) {
+                        FavoriteMark()
+                    }
                 }
                 Box {
                     AppIconButton(Icons.Outlined.MoreVert, "Actions", { menu = true })

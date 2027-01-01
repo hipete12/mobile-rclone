@@ -26,10 +26,12 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.staggeredgrid.LazyVerticalStaggeredGrid
 import androidx.compose.foundation.lazy.staggeredgrid.StaggeredGridCells
 import androidx.compose.foundation.lazy.staggeredgrid.StaggeredGridItemSpan
+import androidx.compose.foundation.lazy.staggeredgrid.items
 import androidx.compose.foundation.lazy.staggeredgrid.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.MoreVert
 import androidx.compose.material.icons.filled.PlayArrow
@@ -91,16 +93,17 @@ internal fun FileGrid(
     header: @Composable () -> Unit
 ) {
     val config = state.gridConfig
-    val manifest = state.currentFolderCacheManifest
-    val (media, others) = remember(entries, manifest, state.currentPath) {
+    val (media, others) = remember(entries, state.currentFolderCacheManifest, state.subfolders != null) {
         entries.partition {
-            RcloneConfigHelper.isImageEntry(it) ||
-                (RcloneConfigHelper.isVideoEntry(it) && cachedThumbPath(manifest, state.currentPath, it) != null)
+            state.subfolders != null || RcloneConfigHelper.isImageEntry(it) ||
+                (RcloneConfigHelper.isVideoEntry(it) && state.thumbPath(it) != null)
         }
     }
+    val withHeadings = state.subfolders != null && !state.isMixed
+    val cells = remember(media, withHeadings) { gridCells(media, withHeadings) }
     // Before it is drawn for the first time. The header is the first item, if there is one.
     DisposableEffect(scroll) {
-        scroll.showViewedInGrid(media, first = if (fullScreen) 0 else 1)
+        scroll.showViewedInGrid(cells.map { (it as? GridCell.Media)?.entry?.path }, first = if (fullScreen) 0 else 1)
         onDispose {}
     }
     val spacing = config.spacingDp.dp
@@ -112,7 +115,6 @@ internal fun FileGrid(
         val otherGap = maxOf(spacing, 8.dp)
         val otherColumns = ((width + otherGap) / (140.dp + otherGap)).toInt().coerceAtLeast(1)
         val otherRows = remember(others, otherColumns) { others.chunked(otherColumns) }
-        val mediaKeys = remember(media) { uniqueKeys(media) }
         val otherKeys = remember(others) { uniqueKeys(others) }
 
         LazyVerticalStaggeredGrid(
@@ -130,12 +132,20 @@ internal fun FileGrid(
                     Column(Modifier.fillMaxWidth().heightIn(min = (8.dp - spacing).coerceAtLeast(1.dp))) { header() }
                 }
             }
-            itemsIndexed(
-                media,
-                key = { i, _ -> "${state.currentRemote}:${mediaKeys[i]}" },
-                contentType = { _, _ -> "media" }
-            ) { _, entry ->
-                MediaTile(state, entry, config, tileWidth, scroll.tileRatios, thumbnailCache, controller, actions)
+            items(
+                cells,
+                key = { "${state.currentRemote}:${it.key}" },
+                contentType = { if (it is GridCell.Media) "media" else "folder" },
+                span = { if (it is GridCell.Media) StaggeredGridItemSpan.SingleLane else StaggeredGridItemSpan.FullLine }
+            ) { cell ->
+                when (cell) {
+                    is GridCell.Media ->
+                        MediaTile(state, cell.entry, config, tileWidth, scroll.tileRatios, thumbnailCache, controller, actions)
+                    is GridCell.Folder -> FolderHeading(
+                        state, cell.path, cell.count, controller,
+                        Modifier.padding(top = (8.dp - spacing).coerceAtLeast(0.dp), start = if (fullScreen) 4.dp else 0.dp)
+                    )
+                }
             }
             if (media.isNotEmpty() && others.isNotEmpty()) {
                 item(span = StaggeredGridItemSpan.FullLine, key = "others_header") {
@@ -174,6 +184,29 @@ internal fun FileGrid(
     }
 }
 
+private sealed interface GridCell {
+    val key: String
+
+    class Media(val entry: FileEntry, override val key: String) : GridCell
+
+    class Folder(val path: String, val count: Int) : GridCell {
+        override val key get() = "folder://$path"
+    }
+}
+
+/** [media], with a heading before the first one of every folder if [withHeadings]. */
+private fun gridCells(media: List<FileEntry>, withHeadings: Boolean): List<GridCell> {
+    val keys = uniqueKeys(media)
+    val tiles = media.mapIndexed { i, entry -> GridCell.Media(entry, keys[i]) }
+    if (!withHeadings) return tiles
+    return tiles.groupBy { RcloneConfigHelper.parentPath(it.entry.path) }
+        .flatMap { (folder, inside) -> listOf(GridCell.Folder(folder, inside.size)) + inside }
+}
+
+/** "3.0 MB, beach, sunset". */
+private fun details(state: MainUiState, entry: FileEntry): String =
+    if (entry.isDir) entrySize(entry) else (listOf(entrySize(entry)) + state.tags.otherTags(entry)).joinToString(", ")
+
 private fun open(state: MainUiState, controller: MainController, entry: FileEntry) =
     if (state.selectedPaths.isNotEmpty()) controller.toggleSelection(entry) else controller.openFile(entry)
 
@@ -188,8 +221,7 @@ private fun EntryCard(
     modifier: Modifier
 ) {
     val selected = entry.path in state.selectedPaths
-    val manifest = state.currentFolderCacheManifest
-    val cached = state.mediaCacheConfig.enabled && hasCachedVersion(manifest, entry)
+    val cached = state.mediaCacheConfig.enabled && hasCachedVersion(state.manifestOf(entry), entry)
     AppCard(
         modifier = modifier.semantics { if (selected) this.selected = true },
         onClick = { open(state, controller, entry) },
@@ -198,8 +230,9 @@ private fun EntryCard(
         contentPadding = PaddingValues(start = 12.dp, top = 8.dp, bottom = 12.dp)
     ) {
         Row(Modifier.fillMaxWidth().height(Dimens.touchTarget), verticalAlignment = Alignment.CenterVertically) {
-            EntryTile(entry, selected, thumbnailCache, state.currentRemote, cachedThumbPath(manifest, state.currentPath, entry))
+            EntryTile(entry, selected, thumbnailCache, state.currentRemote, state.thumbPath(entry))
             Spacer(Modifier.weight(1f))
+            if (state.tags.isFavorite(entry)) FavoriteMark(if (state.selectedPaths.isEmpty()) Modifier else Modifier.padding(end = 12.dp))
             if (state.selectedPaths.isEmpty()) {
                 TileMenu(entry, cached, controller, actions) { onOpen ->
                     AppIconButton(Icons.Outlined.MoreVert, "Actions", onOpen)
@@ -215,10 +248,12 @@ private fun EntryCard(
             modifier = Modifier.padding(top = 4.dp, end = 12.dp)
         )
         Text(
-            entrySize(entry),
+            details(state, entry),
             style = MaterialTheme.typography.labelMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
-            maxLines = 1
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.padding(end = 12.dp)
         )
     }
 }
@@ -289,10 +324,9 @@ private fun MediaTile(
     actions: FileActions
 ) {
     val scheme = MaterialTheme.colorScheme
-    val manifest = state.currentFolderCacheManifest
     val selected = entry.path in state.selectedPaths
     val selecting = state.selectedPaths.isNotEmpty()
-    val cached = state.mediaCacheConfig.enabled && hasCachedVersion(manifest, entry)
+    val cached = state.mediaCacheConfig.enabled && hasCachedVersion(state.manifestOf(entry), entry)
     val targetPx = when (config.columns) {
         1 -> 1280
         2 -> 720
@@ -301,7 +335,7 @@ private fun MediaTile(
         else -> 280
     }
     val thumbnail = tileThumbnail(
-        thumbnailCache, state.currentRemote, entry, targetPx, cachedThumbPath(manifest, state.currentPath, entry)
+        thumbnailCache, state.currentRemote, entry, targetPx, state.thumbPath(entry)
     )
     val bitmap = (thumbnail as? ThumbnailState.Loaded)?.bitmap
     val ratio = bitmap?.let { (it.width.coerceAtLeast(1).toFloat() / it.height.coerceAtLeast(1)).coerceIn(0.25f, 4f) }
@@ -364,6 +398,14 @@ private fun MediaTile(
                     contentAlignment = Alignment.Center
                 ) { Icon(Icons.Outlined.Check, "Selected", Modifier.size(16.dp), tint = appColors.onAccentFill) }
             }
+            if (state.tags.isFavorite(entry)) {
+                OverImage(
+                    Icons.Filled.Star, "Favorite", if (width < 80.dp) 20.dp else 24.dp,
+                    Modifier.align(Alignment.BottomEnd).padding(if (width < 80.dp) 3.dp else 6.dp),
+                    // The disc is dark in both themes.
+                    tint = Color(0xFFF5B94A)
+                )
+            }
             if (!fullCaption && !selecting && (config.columns <= 4 || width >= 72.dp)) {
                 TileMenu(entry, cached, controller, actions, Modifier.align(Alignment.TopEnd)) { onOpen ->
                     Box(
@@ -384,10 +426,11 @@ private fun MediaTile(
                 Column(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 6.dp)) {
                     TileName(entry, MaterialTheme.typography.bodySmall)
                     Text(
-                        entrySize(entry),
+                        details(state, entry),
                         style = MaterialTheme.typography.labelMedium,
                         color = scheme.onSurfaceVariant,
                         maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.padding(end = 20.dp)
                     )
                 }
@@ -414,8 +457,10 @@ private fun TileName(entry: FileEntry, style: androidx.compose.ui.text.TextStyle
 
 /** White glyph on a dark disc, readable on any picture. */
 @Composable
-private fun OverImage(icon: ImageVector, contentDescription: String, size: Dp, modifier: Modifier = Modifier) {
-    Surface(modifier.size(size), shape = CircleShape, color = MaterialTheme.colorScheme.scrim.copy(alpha = 0.55f), contentColor = Color.White) {
+private fun OverImage(
+    icon: ImageVector, contentDescription: String, size: Dp, modifier: Modifier = Modifier, tint: Color = Color.White
+) {
+    Surface(modifier.size(size), shape = CircleShape, color = MaterialTheme.colorScheme.scrim.copy(alpha = 0.55f), contentColor = tint) {
         Box(contentAlignment = Alignment.Center) { Icon(icon, contentDescription, Modifier.size(size * 0.65f)) }
     }
 }

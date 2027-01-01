@@ -27,6 +27,12 @@ A fast, native Android file explorer powered by an embedded **Go `rclone`** core
   - Keeps small copies of pictures and videos in `.img` next to them on the remote, so that all your devices share them. Files on the device never get one.
   - Pictures that are uploaded get their copy from the file on the device, while the upload is still running. They are not downloaded again for it.
   - Devices that work on the same folder at the same time look every 20 seconds which copies the others have made, and take other files.
+- **Tags and Favorites (Android & Desktop)**
+  - Any file can get tags, and a star makes it a favorite. A folder can be filtered by one tag or by several with values (`beach` above 0.8 and `blurry` below 0.3), and sorted by a tag.
+  - The tags of a folder are in the hidden file `.tags.csv` in it, which only exists while something is tagged: one row per file, one column per tag, with values from 0 to 1. Spreadsheets and scripts can read and write it. The apps write 0 and 1.
+  - Tags go along when files are renamed, moved, copied, uploaded or downloaded with these apps. Before saving, the file is read again and only the own changes are made to it, so devices don't undo each other. A file that can't be read is never overwritten.
+- **Pictures from Subfolders (Android & Desktop)**
+  - The grid can show the pictures and videos of a folder and everything below it, by folder or in random order, up to 10,000. Together with a filter it shows, for example, all favorites of a whole tree.
 - **Duplicate Folders (Desktop)**
   - Finds folders on the same remote with the same pictures, at any depth, also when they are smaller copies or in another format. Shows both folders next to each other, match by match, and deletes the matching pictures or the whole folder on one side.
   - Compares fingerprints of about 200 bytes per picture, which both apps make together with the small copies and keep in `.img/fingerprints/`. Only new pictures are ever read, and only folders with small copies take part.

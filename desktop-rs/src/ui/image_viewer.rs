@@ -1,4 +1,4 @@
-use crate::helpers::{format_bytes, join_path, media_cache_dir_path};
+use crate::helpers::format_bytes;
 use crate::models::{FileEntry, ImageViewerState, MediaKind};
 use crate::state::DesktopAppState;
 use crate::theme::{
@@ -6,6 +6,7 @@ use crate::theme::{
     SPACE_MD, SPACE_SM,
 };
 use crate::ui::icons;
+use crate::ui::tags::bar_star;
 use crate::ui::widgets::{
     copy_switch, elided_galley, empty_state, icon_button, paint_icon, split_row, two_line_label,
     use_media_style, Btn,
@@ -55,14 +56,17 @@ pub fn render_image_viewer(
         return;
     };
 
-    if ctx.input(|i| i.key_pressed(Key::Escape)) {
+    // The window for tags has the keys while it is open.
+    let has_keys = state.tag_dialog.is_none();
+    if has_keys && ctx.input(|i| i.key_pressed(Key::Escape)) {
         state.close_image_viewer();
         return;
     }
-    if ctx.input(|i| i.key_pressed(Key::ArrowLeft)) && viewer_snap.current_index > 0 {
+    if has_keys && ctx.input(|i| i.key_pressed(Key::ArrowLeft)) && viewer_snap.current_index > 0 {
         state.set_image_viewer_index(viewer_snap.current_index - 1);
     }
-    if ctx.input(|i| i.key_pressed(Key::ArrowRight))
+    if has_keys
+        && ctx.input(|i| i.key_pressed(Key::ArrowRight))
         && viewer_snap.current_index + 1 < viewer_snap.entries.len()
     {
         state.set_image_viewer_index(viewer_snap.current_index + 1);
@@ -76,11 +80,7 @@ pub fn render_image_viewer(
         return;
     };
 
-    let cached_path = state.viewer_cached_media_path_for(
-        &viewer.folder_path,
-        &current,
-        viewer.prefer_cached,
-    );
+    let cached_path = state.viewer_cached_media_path_for(&current, viewer.prefer_cached);
     let viewer_key = state.viewer_image_key(&viewer.remote, &current, cached_path.as_deref());
     let stage = match viewer_textures.get(&viewer_key) {
         Some((tex, aspect)) => Stage::Picture(tex, *aspect),
@@ -278,11 +278,9 @@ fn render_top_bar(
     is_showing_cached: bool,
 ) {
     // Shown for every picture of a folder that has copies, so it stays in its place.
-    let has_copies = state
-        .current_folder_cache_manifest
-        .entries
-        .values()
-        .any(|m| m.media_kind == MediaKind::Image && !m.cached_file_name.is_empty());
+    let has_copies = state.manifest_of(current).is_some_and(|manifest| {
+        manifest.entries.values().any(|m| m.media_kind == MediaKind::Image && !m.cached_file_name.is_empty())
+    });
     let quality = match (is_showing_cached, has_copies && viewer.prefer_cached) {
         (true, _) => "small copy",
         (false, true) => "original, no small copy",
@@ -294,6 +292,7 @@ fn render_top_bar(
         viewer.entries.len(),
         format_bytes(current.size)
     );
+    let is_favorite = state.is_favorite(current);
     let mut bar_ui = bar(ui, rect, "viewer_top_bar", GUTTER);
     let (back, action) = split_row(
         &mut bar_ui,
@@ -308,6 +307,12 @@ fn render_top_bar(
         },
         |ui| {
             let mut action = None;
+            if bar_star(ui, is_favorite).clicked() {
+                action = Some(TopAction::Favorite);
+            }
+            if icon_button(ui, icons::TAG, "Tags of this picture").clicked() {
+                action = Some(TopAction::Tags);
+            }
             let mut small = viewer.prefer_cached;
             if has_copies && copy_switch(ui, &mut small) {
                 action = Some(TopAction::ShowCopies(small));
@@ -324,6 +329,8 @@ fn render_top_bar(
     }
     match action {
         Some(TopAction::ShowCopies(small)) => state.switch_viewer_copies(small),
+        Some(TopAction::Favorite) => state.toggle_favorite(current),
+        Some(TopAction::Tags) => state.open_tag_dialog(vec![current.clone()]),
         Some(TopAction::OpenExternally) => open_externally(state, viewer, current),
         None => {}
     }
@@ -331,6 +338,8 @@ fn render_top_bar(
 
 #[derive(Clone, Copy)]
 enum TopAction {
+    Favorite,
+    Tags,
     ShowCopies(bool),
     OpenExternally,
 }
@@ -384,9 +393,9 @@ fn render_strip(
 
     // Follow the current picture, but leave the strip alone while the user scrolls it.
     let shown_id = Id::new("viewer_strip_shown");
-    let marker = (viewer.folder_path.clone(), viewer.current_index);
+    let marker = (viewer.entries.as_ptr() as usize, viewer.current_index);
     let follow =
-        bar_ui.data(|d| d.get_temp::<(String, usize)>(shown_id)).as_ref() != Some(&marker);
+        bar_ui.data(|d| d.get_temp::<(usize, usize)>(shown_id)).as_ref() != Some(&marker);
     bar_ui.data_mut(|d| d.insert_temp(shown_id, marker));
 
     egui::ScrollArea::horizontal()
@@ -428,12 +437,7 @@ fn thumbnail(
         resp.scroll_to_me(Some(Align::Center));
     }
     if ui.is_rect_visible(rect) {
-        let cached = state
-            .current_folder_cache_manifest
-            .entries
-            .get(&item.name)
-            .filter(|m| !m.cached_file_name.is_empty())
-            .map(|m| join_path(&media_cache_dir_path(&viewer.folder_path), &m.cached_file_name));
+        let cached = state.viewer_cached_media_path_for(item, true);
         let (key, _) = state.prepare_thumbnail_key(&viewer.remote, item, 180, cached.as_deref());
         state.thumb_used.insert(key.clone(), state.frame);
         // The current picture gets a ring with a gap, the others step back a little.

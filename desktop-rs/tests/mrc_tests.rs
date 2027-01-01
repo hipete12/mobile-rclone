@@ -305,3 +305,24 @@ async fn duplicates_are_shared_between_computers() {
     assert!(again.view().groups.is_empty());
     assert!(again.view().checked_by.is_some());
 }
+
+/// Tags are put together with those that are there, and not replaced like other files.
+#[tokio::test(flavor = "multi_thread")]
+async fn tags_go_along_with_folders() {
+    let tmp = TempDir::new().unwrap();
+    let cloud = WebDav::start(&tmp.path().join("cloud")).await;
+    put(&cloud, "Trip/a.png", 1);
+    std::fs::write(cloud.root.join("Trip/.tags.csv"), "file,beach\na.png,1\n").unwrap();
+    let pc = Computer::with_remote("cloud", &cloud);
+    let here = tmp.path().join("here");
+    pc.ok(&["download", "cloud:Trip", "--to", here.to_str().unwrap()]);
+    let tags = here.join("Trip/.tags.csv");
+    assert!(std::fs::read_to_string(&tags).unwrap().contains("a.png,1"));
+    assert!(!pc.ok(&["ls", "cloud:Trip"]).contains(".tags.csv"));
+
+    std::fs::write(here.join("Trip/b.png"), encoded(2, 96, "x.png")).unwrap();
+    std::fs::write(&tags, "file,beach,favorite\na.png,0,\nb.png,1,1\n").unwrap();
+    pc.ok(&["upload", "--replace", here.join("Trip").to_str().unwrap(), "cloud:"]);
+    let there = std::fs::read_to_string(cloud.root.join("Trip/.tags.csv")).unwrap();
+    assert!(there.ends_with("file,beach,favorite\na.png,1,\nb.png,1,1\n"), "{there}");
+}

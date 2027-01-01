@@ -346,14 +346,16 @@ pub enum SortOrder {
     NameDesc,
     SizeDesc,
     ModifiedDesc,
+    Random,
 }
 
 impl SortOrder {
-    pub const ALL: [SortOrder; 4] = [
+    pub const ALL: [SortOrder; 5] = [
         SortOrder::NameAsc,
         SortOrder::NameDesc,
         SortOrder::SizeDesc,
         SortOrder::ModifiedDesc,
+        SortOrder::Random,
     ];
 
     pub fn label(&self) -> &'static str {
@@ -362,6 +364,7 @@ impl SortOrder {
             SortOrder::NameDesc => "Name (Z to A)",
             SortOrder::SizeDesc => "Largest first",
             SortOrder::ModifiedDesc => "Newest first",
+            SortOrder::Random => "Random",
         }
     }
 }
@@ -1186,7 +1189,6 @@ impl DesktopTransferBatch {
 #[derive(Debug, Clone)]
 pub struct ImageViewerState {
     pub remote: String,
-    pub folder_path: String,
     pub entries: Arc<Vec<FileEntry>>,
     pub current_index: usize,
     /// Shows the small copies, where there are some.
@@ -1287,6 +1289,9 @@ pub struct DesktopSettings {
     /// How often the background service of `mrc` looks for new files.
     #[serde(default = "default_scan_minutes")]
     pub scan_every_minutes: u32,
+    /// Tags seen so far, to offer them in other folders too.
+    #[serde(default)]
+    pub known_tags: Vec<String>,
 }
 
 pub const DEFAULT_SCAN_MINUTES: u32 = 6 * 60;
@@ -1310,6 +1315,7 @@ impl Default for DesktopSettings {
             parallel_downloads: DEFAULT_PARALLEL_FILES,
             duplicates: DuplicateConfig::default(),
             scan_every_minutes: DEFAULT_SCAN_MINUTES,
+            known_tags: Vec::new(),
         }
     }
 }

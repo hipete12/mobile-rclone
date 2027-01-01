@@ -7,6 +7,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.OpenInNew
+import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.ContentCut
@@ -19,6 +20,7 @@ import androidx.compose.material.icons.outlined.FileOpen
 import androidx.compose.material.icons.outlined.HighQuality
 import androidx.compose.material.icons.outlined.Podcasts
 import androidx.compose.material.icons.outlined.Refresh
+import androidx.compose.material.icons.outlined.StarBorder
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
@@ -36,6 +38,7 @@ import com.mobilerclone.rclone.OpenStrategy
 import com.mobilerclone.rclone.RcloneConfigHelper
 import com.mobilerclone.ui.ImageThumbnailCache
 import com.mobilerclone.ui.MainController
+import com.mobilerclone.ui.MainUiState
 import com.mobilerclone.ui.components.AppIcons
 import com.mobilerclone.ui.components.AppMenuItem
 import com.mobilerclone.ui.components.IconTile
@@ -51,7 +54,8 @@ import java.util.Locale
 internal class FileActions(
     val onRename: (FileEntry) -> Unit,
     val onDelete: (FileEntry) -> Unit,
-    val onDownload: (FileEntry) -> Unit
+    val onDownload: (FileEntry) -> Unit,
+    val onTags: (FileEntry) -> Unit
 )
 
 private val dateFormat = DateTimeFormatter.ofPattern("d MMM yyyy", Locale.ENGLISH)
@@ -72,6 +76,10 @@ internal fun cachedThumbPath(manifest: MediaCacheManifest, folder: String, entry
     manifest.entries[entry.name]?.preferredThumbnailFileName()?.takeIf { it.isNotBlank() }?.let {
         RcloneConfigHelper.joinPath(RcloneConfigHelper.mediaCacheDirPath(folder), it)
     }
+
+/** Path of the small copy of [entry] in the cache of its folder, if there is one. */
+internal fun MainUiState.thumbPath(entry: FileEntry): String? =
+    cachedThumbPath(manifestOf(entry), RcloneConfigHelper.parentPath(entry.path), entry)
 
 internal fun hasCachedVersion(manifest: MediaCacheManifest, entry: FileEntry): Boolean =
     manifest.entries[entry.name]?.cachedFileName?.isNotBlank() == true
@@ -179,6 +187,14 @@ internal fun ColumnScope.FileMenuItems(
             { close(); controller.openFile(entry, OpenStrategy.IN_APP_TEXT_EDITOR) },
             icon = Icons.Outlined.EditNote
         )
+        HorizontalDivider(Modifier.padding(vertical = 4.dp))
+        val isFavorite = controller.state.value.tags.isFavorite(entry)
+        AppMenuItem(
+            favoriteLabel(isFavorite),
+            { close(); controller.tagging.toggleFavorite(entry) },
+            icon = if (isFavorite) Icons.Filled.Star else Icons.Outlined.StarBorder
+        )
+        AppMenuItem("Tags…", { close(); actions.onTags(entry) }, icon = TagIcon)
         HorizontalDivider(Modifier.padding(vertical = 4.dp))
     }
     AppMenuItem(

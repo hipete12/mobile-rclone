@@ -278,7 +278,11 @@ impl RcloneBackend for FakeBackend {
             (rest.is_empty() || rest.starts_with('/')).then(|| format!("{to}{rest}"))
         };
         let files = std::mem::take(&mut st.files);
-        st.files = files.into_iter().map(|(k, v)| (moved(&k).unwrap_or(k), v)).collect();
+        let (gone, mut files): (HashMap<_, _>, HashMap<_, _>) =
+            files.into_iter().partition(|(k, _)| moved(k).is_some());
+        // Moved files replace those that are there.
+        files.extend(gone.into_iter().filter_map(|(k, v)| Some((moved(&k)?, v))));
+        st.files = files;
         let dirs = std::mem::take(&mut st.dirs);
         st.dirs = dirs.into_iter().map(|k| moved(&k).unwrap_or(k)).collect();
         Ok(())
@@ -355,11 +359,34 @@ impl RcloneBackend for FakeBackend {
     async fn close_handle(&self, _: i64) -> BackendResult<()> {
         Ok(())
     }
-    async fn start_transfer(&self, _: &str, _: &str, _: &str, _: &str, _: &str, _: bool) -> BackendResult<TransferJob> {
-        Ok(TransferJob::default())
+    async fn start_transfer(
+        &self,
+        op: &str,
+        remote: &str,
+        src: &str,
+        dst_remote: &str,
+        dst: &str,
+        is_dir: bool,
+    ) -> BackendResult<TransferJob> {
+        if op == "move" {
+            self.move_item(remote, src, dst_remote, dst, is_dir).await?;
+        } else {
+            let mut st = self.state.lock().unwrap();
+            let from = InMemoryRemote::key(remote, src);
+            let copies: Vec<_> = st
+                .files
+                .iter()
+                .filter_map(|(key, file)| Some((key.strip_prefix(&from)?.to_string(), file.clone())))
+                .filter(|(rest, _)| rest.is_empty() || rest.starts_with('/'))
+                .collect();
+            for (rest, (bytes, time)) in copies {
+                st.put_file(dst_remote, &format!("{dst}{rest}"), bytes, time);
+            }
+        }
+        Ok(TransferJob { status: "completed".to_string(), ..Default::default() })
     }
     async fn get_transfer(&self, _: &str) -> BackendResult<TransferJob> {
-        Ok(TransferJob::default())
+        Ok(TransferJob { status: "completed".to_string(), ..Default::default() })
     }
     async fn list_transfers(&self) -> BackendResult<Vec<TransferJob>> {
         Ok(vec![])

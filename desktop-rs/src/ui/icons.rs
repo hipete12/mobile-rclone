@@ -101,6 +101,8 @@ icons! {
     /// Test the connection to a remote.
     TEST = PLUGS_CONNECTED;
     GENERATE = SHUFFLE;
+    /// Another random order.
+    MIX = SHUFFLE;
     /// The per-folder media cache.
     CACHE = IMAGES;
     /// Folders with the same pictures.
@@ -117,6 +119,12 @@ icons! {
     THEME_LIGHT = SUN;
     THEME_DARK = MOON;
     EMPTY = TRAY;
+
+    // Tags
+    STAR = STAR;
+    TAG = TAG;
+    FILTER = FUNNEL;
+    SUBFOLDERS = FOLDERS;
 }
 
 /// What a file is, as far as its icon is concerned.

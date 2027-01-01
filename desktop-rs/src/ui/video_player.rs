@@ -6,6 +6,7 @@ use crate::models::OpenStrategy;
 use crate::state::{DesktopAppState, OpenVideo};
 use crate::theme::{medium, regular, with_alpha, ThemePalette, FONT_ROW_TITLE, FONT_SMALL, GUTTER, SPACE_MD, SPACE_SM};
 use crate::ui::icons;
+use crate::ui::tags::bar_star;
 use crate::ui::widgets::{
     copy_switch, empty_state, icon_button, paint_icon, split_row, two_line_label, use_media_style, Btn,
 };
@@ -58,6 +59,8 @@ enum Action {
     ShowCopy(bool),
     FullScreen,
     Retry,
+    Favorite,
+    Tags,
 }
 
 pub fn render_video_player(
@@ -66,6 +69,9 @@ pub fn render_video_player(
     screen: &mut VideoScreen,
 ) {
     let prefers_copy = state.media_cache_config.prefers_copy(true);
+    let is_favorite = state.video.as_ref().is_some_and(|video| state.is_favorite(&video.entry));
+    // The window for tags has the keys while it is open.
+    let has_keys = state.tag_dialog.is_none();
     let Some(video) = &mut state.video else {
         *screen = VideoScreen::default();
         return;
@@ -87,10 +93,20 @@ pub fn render_video_player(
         .frame(egui::Frame::new().fill(ThemePalette::DARK.media_bg).inner_margin(0.0))
         .show(ctx, |ui| {
             use_media_style(ui);
-            action = render(ui, video, screen, prefers_copy);
+            action = render(ui, video, screen, prefers_copy, is_favorite, has_keys);
         });
 
     match action {
+        Some(Action::Favorite) => {
+            if let Some(entry) = state.video.as_ref().map(|video| video.entry.clone()) {
+                state.toggle_favorite(&entry);
+            }
+        }
+        Some(Action::Tags) => {
+            if let Some(entry) = state.video.as_ref().map(|video| video.entry.clone()) {
+                state.open_tag_dialog(vec![entry]);
+            }
+        }
         Some(Action::Close) => state.close_video_player(),
         Some(Action::ShowCopy(small)) => state.switch_video_copy(small),
         Some(Action::FullScreen) => {
@@ -119,10 +135,12 @@ fn render(
     video: &mut OpenVideo,
     screen: &mut VideoScreen,
     prefers_copy: bool,
+    is_favorite: bool,
+    has_keys: bool,
 ) -> Option<Action> {
     let ctx = ui.ctx().clone();
     let full = ui.max_rect();
-    let mut action = handle_keys(&ctx, video, screen);
+    let mut action = if has_keys { handle_keys(&ctx, video, screen) } else { None };
 
     if let Some(player) = &mut video.player {
         let scale = ctx.pixels_per_point();
@@ -221,7 +239,7 @@ fn render(
     if opacity > 0.0 {
         ui.scope(|ui| {
             ui.multiply_opacity(opacity);
-            action = top_bar(ui, top, video, prefers_copy).or(action.take());
+            action = top_bar(ui, top, video, prefers_copy, is_favorite).or(action.take());
             if error.is_none() {
                 action = bottom_bar(ui, bottom, video, screen).or(action.take());
             }
@@ -346,7 +364,7 @@ fn bar(ui: &mut Ui, rect: Rect, id: &str) -> Ui {
     )
 }
 
-fn top_bar(ui: &mut Ui, rect: Rect, video: &OpenVideo, prefers_copy: bool) -> Option<Action> {
+fn top_bar(ui: &mut Ui, rect: Rect, video: &OpenVideo, prefers_copy: bool, is_favorite: bool) -> Option<Action> {
     let source = video.source();
     let kind = if video.show_copy {
         "Small copy"
@@ -376,6 +394,12 @@ fn top_bar(ui: &mut Ui, rect: Rect, video: &OpenVideo, prefers_copy: bool) -> Op
         },
         |ui| {
             let mut action = None;
+            if bar_star(ui, is_favorite).clicked() {
+                action = Some(Action::Favorite);
+            }
+            if icon_button(ui, icons::TAG, "Tags of this video").clicked() {
+                action = Some(Action::Tags);
+            }
             let mut small = video.show_copy;
             if video.copy.is_some() && copy_switch(ui, &mut small) {
                 action = Some(Action::ShowCopy(small));

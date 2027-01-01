@@ -22,7 +22,9 @@ import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.ContentCut
 import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.FileDownload
+import androidx.compose.material.icons.outlined.FilterAlt
 import androidx.compose.material.icons.outlined.Folder
+import androidx.compose.material.icons.outlined.FolderCopy
 import androidx.compose.material.icons.outlined.Fullscreen
 import androidx.compose.material.icons.outlined.GridView
 import androidx.compose.material.icons.outlined.PhotoLibrary
@@ -57,11 +59,15 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.mobilerclone.rclone.ClipboardMode
+import com.mobilerclone.rclone.FileEntry
 import com.mobilerclone.rclone.RcloneConfigHelper
+import com.mobilerclone.tags.FAVORITE
+import com.mobilerclone.tags.sameTag
 import com.mobilerclone.ui.ExplorerViewMode
 import com.mobilerclone.ui.MainController
 import com.mobilerclone.ui.MainUiState
 import com.mobilerclone.ui.SortOrder
+import com.mobilerclone.ui.TagShare
 import com.mobilerclone.ui.components.AppIconButton
 import com.mobilerclone.ui.components.AppMenu
 import com.mobilerclone.ui.components.AppMenuItem
@@ -84,6 +90,7 @@ internal fun ExplorerTopBar(
     wide: Boolean,
     showSearch: Boolean,
     onToggleSearch: () -> Unit,
+    onOpenTagFilter: () -> Unit,
     onOpenGridLayout: () -> Unit,
     onOpenMediaCache: () -> Unit
 ) {
@@ -100,6 +107,11 @@ internal fun ExplorerTopBar(
                     { controller.enterGridView(state.gridConfig, fullScreen = false) }
                 )
             )
+        }
+        add(BarAction(Icons.Outlined.FilterAlt, "Filter by tags", onOpenTagFilter, selected = state.tags.filter != null))
+        if (isGrid) {
+            val isOn = state.subfolders != null
+            add(BarAction(Icons.Outlined.FolderCopy, "Include subfolders", { controller.showSubfolders(!isOn) }, selected = isOn))
         }
         if (isGrid && wide) add(BarAction(Icons.Outlined.Tune, "Grid layout", onOpenGridLayout))
     }
@@ -147,17 +159,29 @@ internal fun SelectionTopBar(
     wide: Boolean,
     showPath: Boolean,
     showSearch: Boolean,
+    selected: List<FileEntry>,
     onDownload: () -> Unit,
+    onTags: () -> Unit,
     onDelete: () -> Unit
 ) {
+    val files = selected.filterNot { it.isDir }
+    val tagActions = if (files.isEmpty()) {
+        emptyList()
+    } else {
+        listOf(
+            favoriteAction(state.tags.share(files, FAVORITE) == TagShare.ALL) { controller.tagging.toggleFavorite(files) },
+            BarAction(TagIcon, "Tags…", onTags)
+        )
+    }
     Surface(color = MaterialTheme.colorScheme.surface) {
         Column {
             AppTopBar(
-                title = "${state.selectedPaths.size} selected",
+                title = "${selected.size} selected",
                 navigationIcon = { CloseButton({ controller.clearSelection() }, contentDescription = "Clear selection") },
                 actions = listOf(
                     BarAction(Icons.Outlined.ContentCopy, "Copy", { controller.copySelectionToClipboard(ClipboardMode.COPY) }),
-                    BarAction(Icons.Outlined.Delete, "Delete", onDelete, danger = true),
+                    BarAction(Icons.Outlined.Delete, "Delete", onDelete, danger = true)
+                ) + tagActions + listOf(
                     BarAction(Icons.Outlined.ContentCut, "Cut", { controller.copySelectionToClipboard(ClipboardMode.CUT) }),
                     BarAction(Icons.Outlined.FileDownload, "Download…", onDownload),
                     BarAction(Icons.Outlined.SelectAll, "Select all", { controller.selectAllVisible() })
@@ -254,9 +278,17 @@ private fun ColumnScope.FolderMenu(
                 SortOrder.NAME_DESC -> "Name (Z to A)"
                 SortOrder.SIZE_DESC -> "Largest first"
                 SortOrder.MODIFIED_DESC -> "Newest first"
+                SortOrder.RANDOM -> "Random"
             },
             { close(); controller.setSortOrder(order) },
-            selected = state.sortOrder == order
+            selected = state.sortOrder == order && state.tags.sortBy == null
+        )
+    }
+    state.tags.listed.forEach { tag ->
+        AppMenuItem(
+            "Tag: ${tagLabel(tag)}",
+            { close(); controller.tagging.sortBy(tag) },
+            selected = state.tags.sortBy?.let { sameTag(it, tag) } == true
         )
     }
 }

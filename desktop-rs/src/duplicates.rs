@@ -7,7 +7,7 @@
 use crate::backend::RcloneBackend;
 use crate::fingerprint::{Fingerprint, PrintRecord, MAX_COARSE};
 use crate::helpers::{
-    is_hidden_app_folder, is_hidden_media_cache_folder, is_image_entry, is_video_entry, join_path, media_cache_dir_path,
+    is_hidden_app_entry, is_hidden_media_cache_folder, is_image_entry, is_video_entry, join_path, media_cache_dir_path,
     should_background_crawl_dir,
 };
 use crate::media_cache::{
@@ -479,6 +479,8 @@ pub struct Side {
     pub path: String,
     pub pictures: Vec<SidePicture>,
     pub unchecked: usize,
+    /// The folder has a file with tags, which is deleted with it.
+    pub has_tags: bool,
     /// Everything in the folder but the media cache.
     pub(crate) entries: Vec<FileEntry>,
 }
@@ -591,7 +593,7 @@ pub enum CompareError {
 fn listing(entries: &[FileEntry]) -> BTreeSet<(&str, i64, i64, bool)> {
     entries
         .iter()
-        .filter(|e| !is_hidden_app_folder(e))
+        .filter(|e| !is_hidden_app_entry(e))
         .map(|e| if e.is_dir { (e.name.as_str(), 0, 0, true) } else { (e.name.as_str(), e.size, e.mod_time_millis, false) })
         .collect()
 }
@@ -1064,8 +1066,9 @@ impl Shared {
                 st.touched.insert((remote.to_string(), path.to_string()));
             }
         }
-        let entries = entries.into_iter().filter(|e| !is_hidden_app_folder(e)).collect();
-        Ok(Side { path: path.to_string(), pictures, unchecked, entries })
+        let has_tags = entries.iter().any(crate::tags::is_tags_file);
+        let entries = entries.into_iter().filter(|e| !is_hidden_app_entry(e)).collect();
+        Ok(Side { has_tags, path: path.to_string(), pictures, unchecked, entries })
     }
 }
 

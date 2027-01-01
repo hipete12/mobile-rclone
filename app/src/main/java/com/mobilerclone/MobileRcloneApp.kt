@@ -11,6 +11,7 @@ import com.mobilerclone.rclone.SecuritySummary
 import com.mobilerclone.rclone.TransferLimits
 import com.mobilerclone.security.KeystoreSeedStore
 import com.mobilerclone.service.TransferAndStreamService
+import com.mobilerclone.tags.TagKeeper
 import com.mobilerclone.ui.ImageThumbnailCache
 import com.mobilerclone.upload.AndroidUploadSourceBridge
 import com.mobilerclone.upload.UploadCopies
@@ -18,6 +19,9 @@ import com.mobilerclone.upload.UploadListener
 import com.mobilerclone.upload.UploadQueueManager
 import java.io.File
 import kotlin.concurrent.thread
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -42,6 +46,7 @@ class MobileRcloneApp : Application() {
             localStorageRoot = runCatching { Environment.getExternalStorageDirectory() }.getOrNull()
         )
     }
+    val tagKeeper: TagKeeper by lazy { TagKeeper(backend, CoroutineScope(SupervisorJob() + Dispatchers.IO)) }
     val uploadQueueManager: UploadQueueManager by lazy {
         UploadQueueManager(
             backend = backend,
@@ -61,7 +66,8 @@ class MobileRcloneApp : Application() {
 
                 override fun onUploadsFinished(remote: String) = scheduler.finishUploads(remote)
             },
-            copies = mediaCacheManager.backgroundScheduler.run { UploadCopies(currentConfig, isCachingUploads, manifestUpdates) }
+            copies = mediaCacheManager.backgroundScheduler.run { UploadCopies(currentConfig, isCachingUploads, manifestUpdates) },
+            tagKeeper = tagKeeper
         ).also { it.setTransferLimits(transferLimits) }
     }
 
