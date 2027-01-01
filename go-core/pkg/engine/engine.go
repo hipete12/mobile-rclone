@@ -246,6 +246,7 @@ func (e *Engine) isLocalStorage(name string, seen []string) bool {
 
 // ListRemotes returns all configured remotes, with the default local remote listed first.
 func (e *Engine) ListRemotes() []RemoteInfo {
+	e.storage.refresh()
 	sections := e.storage.GetSectionList()
 	out := make([]RemoteInfo, 0, len(sections))
 	for _, name := range sections {
@@ -289,6 +290,7 @@ func (e *Engine) ListRemotes() []RemoteInfo {
 // GetRemoteConfig returns a remote's key-value pairs. When redactSecrets is true,
 // password/token/secret fields are replaced with "***".
 func (e *Engine) GetRemoteConfig(name string, redactSecrets bool) (map[string]string, error) {
+	e.storage.refresh()
 	if !e.storage.HasSection(name) {
 		return nil, fmt.Errorf("engine: remote %q not found", name)
 	}
@@ -455,8 +457,16 @@ func (e *Engine) DeleteRemote(name string) error {
 func (e *Engine) ImportRcloneConf(confText string, merge bool) (int, error) {
 	count := 0
 	err := e.storage.change(func() (err error) {
+		// A backup of another device has the place of the files there.
+		own, _ := e.storage.section(DefaultLocalRemoteName)
 		if count, err = e.storage.ImportINI(confText, merge); err != nil {
 			return err
+		}
+		if e.defaultLocalRoot != "" {
+			e.storage.DeleteSection(DefaultLocalRemoteName)
+			for key, value := range own {
+				e.storage.SetValue(DefaultLocalRemoteName, key, value)
+			}
 		}
 		return e.ensureDefaultLocalRemote()
 	})
@@ -499,6 +509,16 @@ func (e *Engine) ImportPQVault(passphrase, vaultB64 string, merge bool) (int, er
 	}
 	defer clear(plain)
 	return e.ImportRcloneConf(string(plain), merge)
+}
+
+// TopIsBuckets reports whether the folders at the top of a remote are buckets, where no file can be.
+func (e *Engine) TopIsBuckets(ctx context.Context, remote string) (bool, error) {
+	f, err := e.getFs(ctx, remote)
+	if err != nil {
+		return false, err
+	}
+	base := fs.UnWrapFs(f)
+	return base.Features().BucketBased && strings.Trim(base.Root(), "/") == "", nil
 }
 
 // TestRemoteConnection checks if a configured remote can be opened and listed.
@@ -1072,6 +1092,10 @@ func (e *Engine) getFs(ctx context.Context, remote string) (fs.Fs, error) {
 	remote = strings.TrimSuffix(strings.TrimSpace(remote), ":")
 	if remote == "" {
 		return nil, errors.New("engine: remote name is required")
+	}
+	e.storage.refresh()
+	if e.storage.changedOutside.Swap(false) {
+		cache.Clear()
 	}
 	if !e.storage.HasSection(remote) {
 		return nil, fmt.Errorf("engine: remote %q is not configured (available: %v)", remote, e.storage.GetSectionList())
