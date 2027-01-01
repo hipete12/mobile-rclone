@@ -72,16 +72,18 @@ class ReturnToFolderTest {
         ?.let { it.boundsInRoot.height == it.size.height.toFloat() } == true
 
     /** Tiles of the grid get their height from the picture. */
-    private fun waitForTiles() {
-        fun isLoading() = rule.onAllNodes(hasProgressBarRangeInfo(ProgressBarRangeInfo.Indeterminate))
-            .fetchSemanticsNodes().isNotEmpty()
+    private fun waitForTiles() = waitUntil("the pictures are loaded") {
+        rule.onAllNodes(hasProgressBarRangeInfo(ProgressBarRangeInfo.Indeterminate)).fetchSemanticsNodes().isEmpty()
+    }
+
+    private fun waitUntil(what: String, isSo: () -> Boolean) {
         repeat(100) { round ->
-            if (!isLoading()) return
-            robot.settle()
-            // On a busy computer a tile sometimes isn't drawn again here after its picture has arrived.
+            if (isSo()) return
+            robot.settle(2)
+            // On a busy computer a change sometimes isn't drawn here until something else changes too.
             if (round % 10 == 9) robot.setState { it.copy(transferLimits = TransferLimits(4, 5 + round)) }
         }
-        check(!isLoading()) { "The pictures are still loading" }
+        check(isSo()) { "Waited too long until $what" }
     }
 
     private fun back() {
@@ -101,6 +103,7 @@ class ReturnToFolderTest {
         robot.thumbnails.clearMemoryCache()
         robot.activity.onBackPressedDispatcher.onBackPressed()
         robot.settle(2)
+        waitUntil("the folder is on the screen again") { place(name) != null }
         assertEquals("while the pictures are loading", before, place(name))
         waitForTiles()
         assertEquals(before, place(name))

@@ -94,6 +94,7 @@ android {
             isReturnDefaultValues = true
             all { test ->
                 test.maxHeapSize = "2g"
+                test.testLogging.exceptionFormat = org.gradle.api.tasks.testing.logging.TestExceptionFormat.FULL
                 test.dependsOn(robolectricSdkDir)
                 test.systemProperty("robolectric.offline", "true")
                 test.systemProperty("robolectric.dependency.dir", robolectricSdkDir.get().destinationDir.path)
