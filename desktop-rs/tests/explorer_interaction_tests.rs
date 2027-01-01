@@ -1363,6 +1363,8 @@ fn a_click_on_the_star_and_the_filter_button() {
     let out = h.step(vec![], Modifiers::NONE, 0.05);
     h.click_at(find_text_center(&out, "Favorites").unwrap(), Modifiers::NONE);
     let out = h.step(vec![], Modifiers::NONE, 0.05);
+    h.click_at(find_text_center(&out, "Filter").unwrap(), Modifiers::NONE);
+    let out = h.step(vec![], Modifiers::NONE, 0.05);
     assert!(find_text_center(&out, "notes.txt").is_some() && find_text_center(&out, "README.md").is_none());
     assert!(find_text_center(&out, "Filtered by favorite: 1 of 2 files").is_some());
     h.click_at(find_text_center(&out, "Show all files").unwrap(), Modifiers::NONE);
@@ -1373,4 +1375,42 @@ fn a_click_on_the_star_and_the_filter_button() {
     let keeper = Arc::clone(&h.state.tag_keeper);
     h.rt.block_on(keeper.save_all());
     assert!(h.backend.has_file(".tags.csv"));
+}
+
+#[test]
+fn several_tags_are_picked_in_the_open_menu() {
+    let mut h = Harness::new();
+    let file = |h: &Harness, name: &str| h.state.entries.iter().find(|e| e.name == name).unwrap().clone();
+    let (notes, readme) = (file(&h, "notes.txt"), file(&h, "README.md"));
+    h.state.set_tag(&[notes.clone(), readme], "beach", true);
+    h.state.set_tag(&[notes], "night", true);
+    h.step(vec![], Modifiers::NONE, 1.0);
+
+    let click = |h: &mut Harness, text: &str| {
+        let out = h.step(vec![], Modifiers::NONE, 0.05);
+        let at = find_all_text_centers(&out, text);
+        h.click_at(*at.last().unwrap_or_else(|| panic!("no {text}")), Modifiers::NONE);
+    };
+    let shown = |h: &mut Harness, text: &str| {
+        let out = h.step(vec![], Modifiers::NONE, 0.05);
+        find_text_center(&out, text).is_some()
+    };
+
+    click(&mut h, "Tags");
+    click(&mut h, "beach");
+    assert!(!shown(&mut h, "All of them"), "one tag needs no choice");
+    click(&mut h, "night");
+    assert!(shown(&mut h, "All of them"), "the menu stays open");
+    assert!(h.state.tags.filter.is_none());
+    click(&mut h, "Filter");
+    let filter = h.state.tags.filter.clone().unwrap();
+    assert_eq!((filter.conditions.len(), filter.any), (2, false));
+    assert!(shown(&mut h, "notes.txt") && !shown(&mut h, "README.md"));
+
+    // The menu starts with what is filtered by.
+    click(&mut h, "Tags");
+    click(&mut h, "Any of them");
+    click(&mut h, "Filter");
+    assert!(h.state.tags.filter.as_ref().unwrap().any);
+    assert!(shown(&mut h, "notes.txt") && shown(&mut h, "README.md"));
 }

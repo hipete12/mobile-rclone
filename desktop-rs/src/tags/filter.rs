@@ -30,12 +30,16 @@ impl TagFilter {
         Self { conditions: vec![condition], ..Default::default() }
     }
 
-    /// The tag, when that is all the filter asks for.
-    pub fn single_tag(&self) -> Option<&str> {
-        match self.conditions.as_slice() {
-            [TagCondition { tag, test: TagTest::Has }] => Some(tag),
-            _ => None,
-        }
+    /// Files with all of these tags, or with any of them.
+    pub fn has_tags(tags: &[String], any: bool) -> Self {
+        let conditions = tags.iter().map(|tag| TagCondition { tag: tag.clone(), test: TagTest::Has }).collect();
+        Self { conditions, any: any && tags.len() > 1, only_known: false }
+    }
+
+    /// The tags, when having them is all the filter asks for.
+    pub fn plain_tags(&self) -> Option<Vec<String>> {
+        let tag = |c: &TagCondition| (c.test == TagTest::Has).then(|| c.tag.clone());
+        self.conditions.iter().map(tag).collect()
     }
 
     /// `table` is the one of the folder the file is in.
@@ -93,8 +97,13 @@ mod tests {
         filter.only_known = true;
         assert_eq!(found(&filter), "abd");
         let not = TagFilter { conditions: vec![condition("beach", TagTest::HasNot)], ..Default::default() };
-        assert_eq!((found(&not).as_str(), not.single_tag()), ("dn", None));
+        assert_eq!((found(&not).as_str(), not.plain_tags()), ("dn", None));
         assert!(not.matches(None, "x") && !TagFilter::has("beach").matches(None, "x"));
-        assert_eq!(TagFilter::has("beach").single_tag(), Some("beach"));
+        let both = ["beach".to_string(), "blurry".to_string()];
+        let all = TagFilter::has_tags(&both, false);
+        assert_eq!((found(&all).as_str(), all.label().as_str(), all.plain_tags()), ("ab", "beach and blurry", Some(both.to_vec())));
+        let any = TagFilter::has_tags(&both, true);
+        assert_eq!((found(&any).as_str(), any.label().as_str()), ("abc", "beach or blurry"));
+        assert_eq!(TagFilter::has_tags(&both[..1], true), TagFilter::has("beach"));
     }
 }

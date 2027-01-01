@@ -92,6 +92,7 @@ type Engine struct {
 	streamSrv *StreamServer
 	handles   *HandleRegistry
 	transfers *TransferManager
+	searches  folderSearches
 }
 
 // NewEngine initializes the embedded rclone engine with post-quantum encrypted config storage.

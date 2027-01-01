@@ -20,6 +20,7 @@ use crate::ui::dialogs::{
 use crate::ui::icons::{self, FileKind};
 use crate::ui::tags::{
     entry_star, paint_tags, render_filter_banner, render_sort_items, render_tag_filter_button, render_tag_filter_dialog,
+    FilterDraft,
 };
 use crate::ui::widgets::{
     progress_banner,
@@ -128,23 +129,30 @@ fn render_what_is_listed(ui: &mut egui::Ui, state: &mut DesktopAppState, dialogs
         if let Some(problem) = problem {
             banner(ui, "tag_problem", Tone::Danger, icons::TAG, &problem, None, |_| {});
         }
-        render_subfolder_banner(ui, state);
+        render_subfolder_banner(ui, state, &mut dialogs.tag_filter);
     });
 }
 
-fn render_subfolder_banner(ui: &mut egui::Ui, state: &mut DesktopAppState) {
+fn render_subfolder_banner(ui: &mut egui::Ui, state: &mut DesktopAppState, draft: &mut Option<FilterDraft>) {
     let Some(view) = &state.subfolders else { return };
     let running = view.is_running();
-    let files = match state.entries.len() {
-        1 => "1 file".to_string(),
+    let filter = state.tags.filter.clone();
+    let shown = if filter.is_some() { state.visible_entries().len() } else { state.entries.len() };
+    let files = match shown {
+        1 => "1 picture or video".to_string(),
         n => format!("{n} pictures and videos"),
     };
     let folders = count(view.folder_count(), "folder");
-    let title = match running {
-        true => format!("Searching: {files} in {folders}"),
-        false => format!("{files} in {folders}"),
+    let title = match (&filter, running) {
+        (Some(filter), _) => format!("Filtered by {}", filter.label()),
+        (None, true) => format!("Searching: {files} in {folders}"),
+        (None, false) => format!("{files} in {folders}"),
     };
     let mut notes = Vec::new();
+    if filter.is_some() {
+        let searched = if running { "searched so far" } else { "searched" };
+        notes.push(format!("{files}, {folders} {searched}"));
+    }
     if view.is_full {
         notes.push(format!("Only the first {MAX_SUBFOLDER_FILES} are shown"));
     } else if view.was_stopped {
@@ -159,8 +167,12 @@ fn render_subfolder_banner(ui: &mut egui::Ui, state: &mut DesktopAppState) {
     }
     let detail = (!notes.is_empty()).then(|| notes.join(". "));
     let tone = if notes.is_empty() { Tone::Neutral } else { Tone::Warn };
-    banner(ui, "subfolders", tone, icons::SUBFOLDERS, &title, detail.as_deref(), |ui| {
+    let icon = if filter.is_some() { icons::FILTER } else { icons::SUBFOLDERS };
+    banner(ui, "subfolders", tone, icon, &title, detail.as_deref(), |ui| {
         ui.spacing_mut().item_spacing.x = SPACE_XS;
+        if filter.is_some() && Btn::ghost("Change…").small().show(ui).clicked() {
+            *draft = Some(FilterDraft::new(filter.as_ref(), &state.tags_to_filter_by(true), true));
+        }
         if running && Btn::ghost("Stop").small().show(ui).clicked() {
             state.stop_subfolder_search();
         }
@@ -196,7 +208,13 @@ fn render_nothing_to_list(
         paint_text(
             ui,
             Rect::from_center_size(center + vec2(0.0, 36.0), vec2(rect.width(), 24.0)),
-            if is_searching { "Looking for pictures…" } else { "Loading folder…" },
+            if is_searching && state.tags.filter.is_some() {
+                "Looking for files with these tags…"
+            } else if is_searching {
+                "Looking for pictures…"
+            } else {
+                "Loading folder…"
+            },
             regular(FONT_BODY),
             p.text_muted,
             Align::Center,
@@ -227,8 +245,15 @@ fn render_nothing_to_list(
             }
         });
     } else if state.subfolders.is_some() {
-        let text = "There are none in this folder and the folders below it.";
-        empty_state(ui, icons::SUBFOLDERS, "No pictures or videos", text, |_| {});
+        let (title, text) = match &state.tags.filter {
+            Some(filter) => ("No file fits the filter", format!("No picture or video in this folder and the folders below it fits “{}”.", filter.label())),
+            None => ("No pictures or videos", "There are none in this folder and the folders below it.".to_string()),
+        };
+        empty_state(ui, icons::SUBFOLDERS, title, &text, |ui| {
+            if Btn::tonal("Show only this folder").show(ui).clicked() {
+                state.show_subfolders(false);
+            }
+        });
     } else if state.error_message.is_some() {
         empty_state(
             ui,

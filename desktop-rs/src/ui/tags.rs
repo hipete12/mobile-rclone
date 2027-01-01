@@ -244,6 +244,34 @@ fn tag_row(ui: &mut egui::Ui, state: &DesktopAppState, files: &[FileEntry], tag:
     change
 }
 
+/// The tags that are chosen in the open menu, until they are applied.
+#[derive(Clone, Default)]
+struct TagPick {
+    tags: Vec<String>,
+    any: bool,
+    /// When the menu was last drawn. One that was closed in between starts again with the filter.
+    drawn: u64,
+}
+
+impl TagPick {
+    const ID: &str = "picked_filter_tags";
+
+    fn of_open_menu(ui: &egui::Ui, filter: Option<&TagFilter>) -> Self {
+        let now = ui.ctx().cumulative_pass_nr();
+        let kept = ui.data(|data| data.get_temp::<Self>(Id::new(Self::ID)));
+        kept.filter(|pick| now <= pick.drawn + 1).unwrap_or_else(|| Self {
+            tags: filter.and_then(TagFilter::plain_tags).unwrap_or_default(),
+            any: filter.is_some_and(|f| f.any),
+            drawn: now,
+        })
+    }
+
+    fn keep(mut self, ui: &egui::Ui) {
+        self.drawn = ui.ctx().cumulative_pass_nr();
+        ui.data_mut(|data| data.insert_temp(Id::new(Self::ID), self));
+    }
+}
+
 /// The button in the toolbar for showing only files with a tag.
 pub fn render_tag_filter_button(
     ui: &mut egui::Ui,
@@ -258,25 +286,54 @@ pub fn render_tag_filter_button(
         Btn::icon_only(BtnKind::Tonal, icons::TAG, "Show only files with a tag")
     };
     button.active(active).menu(ui, |ui| {
-        let tags = state.listed_tags();
-        if tags.is_empty() {
+        let mut below = state.filters_subfolders();
+        if state.has_subfolders() {
+            if MenuItem::choice(below, "Also search subfolders").icon(icons::SUBFOLDERS).show(ui).clicked() {
+                below = !below;
+                state.tags.in_subfolders = Some(below);
+            }
+            menu_separator(ui);
+        }
+        let tags = state.tags_to_filter_by(below);
+        if tags.is_empty() && !below {
             let text = egui::RichText::new("No file here has a tag yet").color(ThemePalette::of(ui).text_muted);
             ui.add_space(SPACE_XS);
             ui.label(text);
             ui.add_space(SPACE_XS);
             return;
         }
-        let shown = state.tags.filter.as_ref().and_then(|f| f.single_tag().map(str::to_string));
+        let mut pick = TagPick::of_open_menu(ui, state.tags.filter.as_ref());
         for tag in &tags {
-            let is_shown = shown.as_ref().is_some_and(|shown| same_tag(shown, tag));
-            if MenuItem::choice(is_shown, tag_label(tag)).icon(tag_icon(tag)).show(ui).clicked() {
-                state.set_tag_filter((!is_shown).then(|| TagFilter::has(tag)));
-                ui.close_menu();
+            let at = pick.tags.iter().position(|picked| same_tag(picked, tag));
+            if MenuItem::choice(at.is_some(), tag_label(tag)).icon(tag_icon(tag)).show(ui).clicked() {
+                match at {
+                    Some(at) => drop(pick.tags.remove(at)),
+                    None => pick.tags.push(tag.clone()),
+                }
             }
         }
-        menu_separator(ui);
-        if MenuItem::new(icons::ADJUST, "Several tags or values…").show(ui).clicked() {
-            *draft = Some(FilterDraft::new(state.tags.filter.as_ref(), &tags));
+        if !tags.is_empty() {
+            ui.add_space(SPACE_XS);
+            if pick.tags.len() > 1 {
+                segmented_fill(ui, &mut pick.any, &[(false, "All of them"), (true, "Any of them")]);
+                ui.add_space(SPACE_XS);
+            }
+            let can_apply = !pick.tags.is_empty() || active;
+            if ui.add_enabled(can_apply, Btn::primary("Filter").fill_width()).clicked() {
+                let filter = (!pick.tags.is_empty()).then(|| TagFilter::has_tags(&pick.tags, pick.any));
+                state.filter_by_tags(filter, below);
+                ui.close_menu();
+            }
+            menu_separator(ui);
+        }
+        pick.keep(ui);
+        // This device may not know it yet.
+        if below && MenuItem::new(icons::EDIT, "Another tag…").show(ui).clicked() {
+            *draft = Some(FilterDraft::typed(below));
+            ui.close_menu();
+        }
+        if !tags.is_empty() && MenuItem::new(icons::ADJUST, "More conditions…").show(ui).clicked() {
+            *draft = Some(FilterDraft::new(state.tags.filter.as_ref(), &tags, below));
             ui.close_menu();
         }
         if active && MenuItem::new(icons::CLOSE, "Show all files").show(ui).clicked() {
@@ -313,14 +370,14 @@ pub fn render_sort_items(ui: &mut egui::Ui, state: &mut DesktopAppState) {
 
 /// Says that not everything is shown, and how to see it again.
 pub fn render_filter_banner(ui: &mut egui::Ui, state: &mut DesktopAppState, draft: &mut Option<FilterDraft>) {
-    let Some(filter) = state.tags.filter.clone() else { return };
+    let Some(filter) = state.tags.filter.clone().filter(|_| state.subfolders.is_none()) else { return };
     let shown = state.visible_entries().len();
     let all = state.files_without_tag_filter();
     let title = format!("Filtered by {}: {shown} of {}", filter.label(), count(all, "file"));
     banner(ui, "tag_filter", Tone::Warn, icons::FILTER, &title, None, |ui| {
         ui.spacing_mut().item_spacing.x = SPACE_XS;
         if Btn::ghost("Change…").small().show(ui).clicked() {
-            *draft = Some(FilterDraft::new(Some(&filter), &state.listed_tags()));
+            *draft = Some(FilterDraft::new(Some(&filter), &state.listed_tags(), false));
         }
         if Btn::tonal("Show all files").icon(icons::CLOSE).small().show(ui).clicked() {
             state.set_tag_filter(None);
@@ -354,16 +411,38 @@ impl Kind {
     }
 }
 
+#[derive(Debug, Clone)]
+struct DraftCondition {
+    tag: String,
+    /// The tag is not chosen from a list.
+    is_typed: bool,
+    kind: Kind,
+    value: String,
+}
+
+impl DraftCondition {
+    fn of(tag: &str) -> Self {
+        Self { tag: tag.to_string(), is_typed: false, kind: Kind::Has, value: "0.5".to_string() }
+    }
+}
+
 /// The filter while it is being put together.
 #[derive(Debug)]
 pub struct FilterDraft {
-    conditions: Vec<(String, Kind, String)>,
+    in_subfolders: bool,
+    conditions: Vec<DraftCondition>,
     any: bool,
     only_known: bool,
 }
 
 impl FilterDraft {
-    pub fn new(filter: Option<&TagFilter>, tags: &[String]) -> Self {
+    /// For a tag that has to be typed.
+    pub fn typed(in_subfolders: bool) -> Self {
+        let condition = DraftCondition { is_typed: true, ..DraftCondition::of("") };
+        Self { in_subfolders, conditions: vec![condition], any: false, only_known: false }
+    }
+
+    pub fn new(filter: Option<&TagFilter>, tags: &[String], in_subfolders: bool) -> Self {
         let condition = |c: &TagCondition| {
             let (kind, value) = match c.test {
                 TagTest::Has => (Kind::Has, 0.5),
@@ -371,19 +450,20 @@ impl FilterDraft {
                 TagTest::Above(value) => (Kind::Above, value),
                 TagTest::Below(value) => (Kind::Below, value),
             };
-            (c.tag.clone(), kind, value.to_string())
+            let is_typed = !tags.iter().any(|tag| same_tag(tag, &c.tag));
+            DraftCondition { tag: c.tag.clone(), is_typed, kind, value: value.to_string() }
         };
         let mut conditions: Vec<_> = filter.into_iter().flat_map(|f| f.conditions.iter().map(condition)).collect();
         if conditions.is_empty() {
-            conditions.extend(tags.first().map(|tag| (tag.clone(), Kind::Has, "0.5".to_string())));
+            conditions.extend(tags.first().map(|tag| DraftCondition::of(tag)));
         }
         let (any, only_known) = filter.map_or((false, false), |f| (f.any, f.only_known));
-        Self { conditions, any, only_known }
+        Self { in_subfolders, conditions, any, only_known }
     }
 
-    /// `None` while a value is no number from 0 to 1.
+    /// `None` while a tag has no name or a value is no number from 0 to 1.
     fn filter(&self) -> Option<TagFilter> {
-        let condition = |(tag, kind, value): &(String, Kind, String)| {
+        let condition = |DraftCondition { tag, kind, value, .. }: &DraftCondition| {
             let value = value.trim().replace(',', ".").parse::<f64>().ok().filter(|v| (0.0..=1.0).contains(v));
             let test = match kind {
                 Kind::Has => TagTest::Has,
@@ -391,7 +471,7 @@ impl FilterDraft {
                 Kind::Above => TagTest::Above(value?),
                 Kind::Below => TagTest::Below(value?),
             };
-            Some(TagCondition { tag: tag.clone(), test })
+            Some(TagCondition { tag: clean_tag(tag).ok()?, test })
         };
         let conditions = self.conditions.iter().map(condition).collect::<Option<Vec<_>>>()?;
         Some(TagFilter { conditions, any: self.any, only_known: self.only_known })
@@ -400,7 +480,8 @@ impl FilterDraft {
 
 pub fn render_tag_filter_dialog(ctx: &egui::Context, state: &mut DesktopAppState, draft: &mut Option<FilterDraft>) {
     let Some(mut now) = draft.take() else { return };
-    let tags = state.listed_tags();
+    let tags = state.tags_to_filter_by(now.in_subfolders);
+    let has_subfolders = state.has_subfolders();
     let (mut apply, mut close) = (false, ctx.input(|i| i.key_pressed(egui::Key::Escape)));
     let out = dialog_with(
         ctx,
@@ -411,17 +492,26 @@ pub fn render_tag_filter_dialog(ctx: &egui::Context, state: &mut DesktopAppState
         |ui, now| {
             let mut removed = None;
             let several = now.conditions.len() > 1;
-            for (i, (tag, kind, value)) in now.conditions.iter_mut().enumerate() {
+            for (i, DraftCondition { tag, is_typed, kind, value }) in now.conditions.iter_mut().enumerate() {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = SPACE_SM;
-                    let shown = tag_label(tag).to_string();
-                    select(ui, ("filter_tag", i), &shown, 180.0, |ui| {
-                        for known in &tags {
-                            if MenuItem::choice(same_tag(known, tag), tag_label(known)).show(ui).clicked() {
-                                *tag = known.clone();
+                    if *is_typed {
+                        ui.allocate_ui(vec2(180.0, CONTROL_H), |ui| TextInput::new(tag).hint("Name of the tag").show(ui));
+                    } else {
+                        let shown = tag_label(tag).to_string();
+                        select(ui, ("filter_tag", i), &shown, 180.0, |ui| {
+                            for known in &tags {
+                                if MenuItem::choice(same_tag(known, tag), tag_label(known)).show(ui).clicked() {
+                                    *tag = known.clone();
+                                }
                             }
-                        }
-                    });
+                            menu_separator(ui);
+                            if MenuItem::new(icons::EDIT, "Another tag…").show(ui).clicked() {
+                                *is_typed = true;
+                                tag.clear();
+                            }
+                        });
+                    }
                     select(ui, ("filter_kind", i), kind.label(), 116.0, |ui| {
                         for other in Kind::ALL {
                             if MenuItem::choice(*kind == other, other.label()).show(ui).clicked() {
@@ -445,20 +535,27 @@ pub fn render_tag_filter_dialog(ctx: &egui::Context, state: &mut DesktopAppState
                 now.conditions.remove(i);
             }
             if Btn::ghost("Add a condition").icon(icons::ADD).show(ui).clicked() {
-                let used = |tag: &&String| !now.conditions.iter().any(|(other, ..)| same_tag(other, tag));
+                let used = |tag: &&String| !now.conditions.iter().any(|c| same_tag(&c.tag, tag));
                 let tag = tags.iter().find(used).or(tags.first()).cloned().unwrap_or_else(|| FAVORITE.to_string());
-                now.conditions.push((tag, Kind::Has, "0.5".to_string()));
+                now.conditions.push(DraftCondition::of(&tag));
             }
             if several {
                 ui.add_space(SPACE_XS);
                 segmented_fill(ui, &mut now.any, &[(false, "All must fit"), (true, "One is enough")]);
             }
-            if now.conditions.iter().any(|(_, kind, _)| matches!(kind, Kind::HasNot | Kind::Below)) {
+            if now.conditions.iter().any(|c| matches!(c.kind, Kind::HasNot | Kind::Below)) {
                 ui.add_space(SPACE_XS);
                 let help = "A file that was never given a value counts as 0. This leaves such files out.";
                 switch_row(ui, &mut now.only_known, "Only files with a value", Some(help));
             }
-            if now.filter().is_none() {
+            if has_subfolders {
+                ui.add_space(SPACE_XS);
+                let help = "Shows the pictures and videos that fit from all folders below this one.";
+                switch_row(ui, &mut now.in_subfolders, "Also search subfolders", Some(help));
+            }
+            if now.conditions.iter().any(|c| clean_tag(&c.tag).is_err()) {
+                note(ui, Tone::Neutral, "Type the name of a tag");
+            } else if now.filter().is_none() {
                 note(ui, Tone::Danger, "Type a number from 0 to 1, for example 0.8");
             }
         },
@@ -468,9 +565,9 @@ pub fn render_tag_filter_dialog(ctx: &egui::Context, state: &mut DesktopAppState
         },
     );
     if apply {
-        let needs_known = now.conditions.iter().any(|(_, kind, _)| matches!(kind, Kind::HasNot | Kind::Below));
+        let needs_known = now.conditions.iter().any(|c| matches!(c.kind, Kind::HasNot | Kind::Below));
         now.only_known &= needs_known;
-        state.set_tag_filter(now.filter());
+        state.filter_by_tags(now.filter(), now.in_subfolders && has_subfolders);
     } else if !close && !out.close {
         *draft = Some(now);
     }

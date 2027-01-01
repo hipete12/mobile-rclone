@@ -320,6 +320,12 @@ const STATE_STEPS: &[Step] = &[
         true
     })
     .click(&["Tags", icons::TAG]),
+    Step::new("42b_several_tags_menu.png", |app| {
+        inject_tags(app);
+        app.state.set_tag_filter(Some(TagFilter::has_tags(&["beach".into(), "blurry".into()], true)));
+        true
+    })
+    .click(&["Tags", icons::TAG]),
     Step::new("43_filtered.png", |app| {
         inject_tags(app);
         app.state.set_tag_filter(Some(TagFilter::has("beach")));
@@ -333,7 +339,7 @@ const STATE_STEPS: &[Step] = &[
         ];
         let filter = TagFilter { conditions, ..Default::default() };
         let tags = app.state.listed_tags();
-        app.explorer_dialogs.tag_filter = Some(FilterDraft::new(Some(&filter), &tags));
+        app.explorer_dialogs.tag_filter = Some(FilterDraft::new(Some(&filter), &tags, true));
         true
     }),
     Step::new("45_grid_tags.png", |app| {
@@ -353,6 +359,14 @@ const STATE_STEPS: &[Step] = &[
         app.state.enter_grid_view(GridViewConfig { columns: 5, ..TOUR_GRID }, false);
         app.state.show_subfolders(true);
         app.state.sort_by(SortOrder::Random);
+        true
+    })
+    .frames(30)
+    .ready(found_all),
+    Step::new("48_tag_search.png", |app| {
+        inject_tags(app);
+        app.state.enter_grid_view(GridViewConfig { columns: 5, ..TOUR_GRID }, false);
+        app.state.filter_by_tags(Some(TagFilter::has("beach")), true);
         true
     })
     .frames(30)

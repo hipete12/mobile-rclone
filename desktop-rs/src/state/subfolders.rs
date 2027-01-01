@@ -3,7 +3,7 @@
 use super::{AppMessage, DesktopAppState};
 use crate::helpers::{is_hidden_app_entry, is_image_entry, is_video_entry, parent_path};
 use crate::models::{ExplorerViewMode, FileEntry, MediaCacheManifest, SortOrder};
-use crate::tags::{is_tags_file, TagTable};
+use crate::tags::{is_tags_file, TagFilter, TagTable, TAGS_FILE_NAME};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -17,6 +17,12 @@ const FOLDERS_AT_ONCE: usize = 6;
 pub struct SubfolderView {
     /// Tells its messages from those of a view that was closed.
     id: u64,
+    /// Only files that fit were collected. Another filter needs another search.
+    pub filter: Option<TagFilter>,
+    /// How many folders the storage has told about while it looks for those with tags.
+    seen: Arc<AtomicUsize>,
+    /// Set when only the folders with tags were read, to how many there are in all.
+    looked_in: Option<usize>,
     /// Folders that were read, also those without pictures.
     folders: HashSet<String>,
     pub(super) manifests: HashMap<String, MediaCacheManifest>,
@@ -39,8 +45,14 @@ impl SubfolderView {
         self.running > 0
     }
 
+    /// How many folders were looked at, also those that the storage has answered for at once.
     pub fn folder_count(&self) -> usize {
-        self.folders.len()
+        self.looked_in.unwrap_or(0).max(self.seen.load(Ordering::Relaxed)).max(self.folders.len())
+    }
+
+    /// Everything that is there was collected, so that a filter only has to choose from it.
+    fn has_all(&self) -> bool {
+        self.filter.is_none() && self.is_complete && !self.is_running() && !self.is_full && !self.was_stopped
     }
 }
 
@@ -68,15 +80,36 @@ impl DesktopAppState {
             return;
         }
         self.close_subfolders();
+        self.tags.in_subfolders = None;
         if on {
             if self.view_mode != ExplorerViewMode::Grid {
                 self.enter_grid_view(self.grid_config.clone(), false);
             }
             self.search_subfolders();
         } else {
+            self.tags.filter = None;
             self.set_entries(Vec::new());
             self.refresh_current_directory();
         }
+    }
+
+    /// Shows only files that fit, in the open folder or also in everything below it.
+    pub fn filter_by_tags(&mut self, filter: Option<TagFilter>, in_subfolders: bool) {
+        if in_subfolders && self.subfolders.is_none() && filter.is_some() {
+            // Known before the search, so that it only collects these.
+            self.tags.filter = filter;
+            self.show_subfolders(true);
+            return;
+        }
+        if !in_subfolders {
+            self.show_subfolders(false);
+        }
+        self.set_tag_filter(filter);
+    }
+
+    /// Whether another filter needs another search, because not everything was collected.
+    pub(super) fn needs_search_for(&self, filter: &Option<TagFilter>) -> bool {
+        self.subfolders.as_ref().is_some_and(|view| !view.has_all() && view.filter != *filter)
     }
 
     /// Ends the search and the view. The list has to be filled again afterwards.
@@ -95,7 +128,7 @@ impl DesktopAppState {
         }
     }
 
-    /// Reads all folders, from the open one down.
+    /// Reads all folders, from the open one down. With a filter for tags, only what fits is collected.
     pub(super) fn search_subfolders(&mut self) {
         if let Some(old) = self.subfolders.take() {
             old.stop.store(true, Ordering::SeqCst);
@@ -108,6 +141,9 @@ impl DesktopAppState {
         self.tags.start_over();
         self.subfolders = Some(SubfolderView {
             id: self.folder_loads,
+            filter: self.tags.filter.clone(),
+            seen: Arc::default(),
+            looked_in: None,
             folders: HashSet::new(),
             manifests: HashMap::new(),
             failed: Vec::new(),
@@ -132,8 +168,11 @@ impl DesktopAppState {
     /// Reads the open folder again and those that were changed from here, and not all the others.
     pub(super) fn refresh_touched_subfolders(&mut self) {
         let Some(view) = &self.subfolders else { return };
-        let mut start: Vec<String> =
-            view.touched.iter().filter(|path| view.folders.contains(*path)).cloned().collect();
+        // Of a folder that had no tags before, only its name is not known yet.
+        let is_here = |path: &String| {
+            view.folders.contains(path) || view.looked_in.is_some() && (self.current_path.is_empty() || is_inside(path, &self.current_path))
+        };
+        let mut start: Vec<String> = view.touched.iter().filter(|path| is_here(path)).cloned().collect();
         if view.folders.contains(&self.current_path) && !start.contains(&self.current_path) {
             start.push(self.current_path.clone());
         }
@@ -149,6 +188,11 @@ impl DesktopAppState {
         view.running += 1;
         let (stop, found) = (Arc::clone(&view.stop), Arc::clone(&view.found));
         let search = view.id;
+        let (filter, seen) = (view.filter.clone(), Arc::clone(&view.seen));
+        // When only the folders with tags are read, nobody knows those below them.
+        let mut goes_down = view.looked_in.is_none();
+        let can_ask_at_once = known.is_empty() && filter.as_ref().is_some_and(|f| !f.matches(None, ""));
+        let mut start = start;
         let remote = self.current_remote.clone();
         let backend = Arc::clone(&self.backend);
         let media_cache = Arc::clone(&self.media_cache_manager);
@@ -157,17 +201,36 @@ impl DesktopAppState {
         let turns = Arc::new(Semaphore::new(FOLDERS_AT_ONCE));
 
         self.rt.spawn(async move {
+            if filter.is_some() {
+                // What waits to be saved is found too.
+                keeper.save_all().await;
+            }
+            if can_ask_at_once {
+                let root = start[0].clone();
+                let found = tokio::select! {
+                    found = backend.find_folders(&remote, &root, TAGS_FILE_NAME, &seen) => found.ok().flatten(),
+                    () = stopped(&stop) => None,
+                };
+                if let Some(folders) = found {
+                    start = folders;
+                    // The last one is the next.
+                    start.sort_by_cached_key(|folder| std::cmp::Reverse(folder_order(folder)));
+                    goes_down = false;
+                    let looked_in = seen.load(Ordering::Relaxed);
+                    DesktopAppState::emit_from(&tx, &notify, AppMessage::SubfoldersFound { search, looked_in });
+                }
+            }
             let look = |path: String| {
                 let (backend, media_cache, keeper) =
                     (Arc::clone(&backend), Arc::clone(&media_cache), Arc::clone(&keeper));
                 let (remote, turns, stop) = (remote.clone(), Arc::clone(&turns), Arc::clone(&stop));
+                let filter = filter.clone();
                 tokio::spawn(async move {
                     let _turn = turns.acquire_owned().await;
                     if stop.load(Ordering::SeqCst) {
                         return Err(String::new());
                     }
-                    let entries = backend.list(&remote, &path).await.map_err(|e| e.to_string())?;
-                    let manifest = media_cache.load_existing_manifest_fast(&remote, &path, &entries).await;
+                    let mut entries = backend.list(&remote, &path).await.map_err(|e| e.to_string())?;
                     let tags = match entries.iter().find(|e| is_tags_file(e)) {
                         Some(file) => Some((
                             keeper.read(&remote, &path).await,
@@ -175,6 +238,14 @@ impl DesktopAppState {
                         )),
                         None => None,
                     };
+                    let mut manifest = MediaCacheManifest::default();
+                    if let Some(filter) = &filter {
+                        let table = tags.as_ref().and_then(|(table, _)| table.as_ref().ok());
+                        entries.retain(|e| e.is_dir || filter.matches(table, &e.name));
+                    }
+                    if filter.is_none() || entries.iter().any(|e| is_image_entry(e) || is_video_entry(e)) {
+                        manifest = media_cache.load_existing_manifest_fast(&remote, &path, &entries).await;
+                    }
                     Ok((entries, manifest, tags))
                 })
             };
@@ -206,7 +277,7 @@ impl DesktopAppState {
                         if !known.contains(&path) {
                             let before = found.fetch_add(entries.len(), Ordering::SeqCst);
                             let room = MAX_SUBFOLDER_FILES.saturating_sub(before);
-                            is_full = entries.len() > room || entries.len() == room && !dirs.is_empty();
+                            is_full = entries.len() > room || entries.len() == room && goes_down && !dirs.is_empty();
                             entries.truncate(room);
                         }
                         (Ok(ListedFolder { media: entries, manifest, tags }), dirs)
@@ -214,7 +285,7 @@ impl DesktopAppState {
                     Err(why) => (Err(why), Vec::new()),
                 };
                 let mut next: Vec<String> =
-                    dirs.iter().filter(|dir| !known.contains(*dir)).cloned().collect();
+                    dirs.iter().filter(|dir| goes_down && !known.contains(*dir)).cloned().collect();
                 let message = AppMessage::SubfolderRead { search, path, result: result.map(Box::new), dirs };
                 DesktopAppState::emit_from(&tx, &notify, message);
                 if is_full {
@@ -287,6 +358,12 @@ impl DesktopAppState {
         self.forget_visible_entries();
     }
 
+    pub(super) fn on_subfolders_found(&mut self, search: u64, looked_in: usize) {
+        if let Some(view) = self.view_of(search) {
+            view.looked_in = Some(looked_in);
+        }
+    }
+
     pub(super) fn on_subfolders_done(&mut self, search: u64, is_full: bool) {
         let Some(view) = self.view_of(search) else { return };
         view.running = view.running.saturating_sub(1);
@@ -311,6 +388,12 @@ impl DesktopAppState {
             Some(view) => view.manifests.get(&parent_path(&entry.path)),
             None => Some(&self.current_folder_cache_manifest),
         }
+    }
+}
+
+async fn stopped(stop: &AtomicBool) {
+    while !stop.load(Ordering::SeqCst) {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
 }
 

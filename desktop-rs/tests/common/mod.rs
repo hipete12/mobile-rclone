@@ -16,7 +16,7 @@ use mobile_rclone_desktop::models::{
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 #[derive(Default)]
@@ -127,6 +127,10 @@ pub struct FakeBackend {
     pub linked: Mutex<Option<(&'static str, &'static str)>>,
     /// Reading a path that ends like this fails, as with a bad connection.
     pub unreachable: Mutex<Option<&'static str>>,
+    /// The folders that were listed.
+    pub listed: Mutex<Vec<String>>,
+    /// Tells about a whole tree at once, as S3 does.
+    pub lists_trees: AtomicBool,
 }
 
 impl FakeBackend {
@@ -136,6 +140,8 @@ impl FakeBackend {
             uploads: Mutex::new((0, 0)),
             linked: Mutex::new(None),
             unreachable: Mutex::new(None),
+            listed: Mutex::default(),
+            lists_trees: AtomicBool::new(false),
         }
     }
 
@@ -197,8 +203,27 @@ impl RcloneBackend for FakeBackend {
         Ok(0)
     }
     async fn list(&self, remote: &str, path: &str) -> BackendResult<Vec<FileEntry>> {
+        self.listed.lock().unwrap().push(path.to_string());
         self.reach(path)?;
         Ok(self.state.lock().unwrap().list_entries(remote, path))
+    }
+    async fn find_folders(
+        &self,
+        remote: &str,
+        path: &str,
+        name: &str,
+        seen: &AtomicUsize,
+    ) -> BackendResult<Option<Vec<String>>> {
+        if !self.lists_trees.load(Ordering::SeqCst) {
+            return Ok(None);
+        }
+        self.reach(path)?;
+        let root = InMemoryRemote::key(remote, path);
+        let state = self.state.lock().unwrap();
+        let is_below = |folder: &str| folder == root || folder.starts_with(&format!("{root}/"));
+        seen.store(state.dirs.iter().filter(|dir| is_below(dir)).count(), Ordering::SeqCst);
+        let folders = state.files.keys().filter_map(|file| file.strip_suffix(&format!("/{name}")));
+        Ok(Some(folders.filter(|f| is_below(f)).map(|f| f[remote.len() + 2..].to_string()).collect()))
     }
     async fn stat(&self, remote: &str, path: &str) -> BackendResult<FileEntry> {
         let st = self.state.lock().unwrap();

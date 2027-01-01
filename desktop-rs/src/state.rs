@@ -63,6 +63,11 @@ pub enum AppMessage {
         /// The folders in it.
         dirs: Vec<String>,
     },
+    /// The folders with tags are known, and nothing else has to be read.
+    SubfoldersFound {
+        search: u64,
+        looked_in: usize,
+    },
     SubfoldersDone {
         search: u64,
         is_full: bool,
@@ -1113,6 +1118,7 @@ impl DesktopAppState {
                 AppMessage::SubfolderRead { search, path, result, dirs } => {
                     self.on_subfolder_read(search, path, result, dirs)
                 }
+                AppMessage::SubfoldersFound { search, looked_in } => self.on_subfolders_found(search, looked_in),
                 AppMessage::SubfoldersDone { search, is_full } => self.on_subfolders_done(search, is_full),
                 AppMessage::DirectoryFailed { error, load } => {
                     if load == self.folder_loads {

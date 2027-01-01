@@ -24,6 +24,8 @@ pub struct ListedTags {
     pub errors: BTreeMap<String, String>,
     pub filter: Option<TagFilter>,
     pub sort_by: Option<String>,
+    /// Whether the next filter is also for subfolders, once that was chosen.
+    pub in_subfolders: Option<bool>,
     /// Grows with every change, for everything that depends on tags.
     pub(super) version: u64,
 }
@@ -92,6 +94,26 @@ impl DesktopAppState {
         let mut known = sorted(self.known_tags.iter());
         known.retain(|tag| !listed.iter().any(|other| same_tag(tag, other)));
         known
+    }
+
+    /// Whether there is anything below the open folder that a filter could be for.
+    pub fn has_subfolders(&self) -> bool {
+        self.subfolders.is_some() || self.entries.iter().any(|e| e.is_dir && self.is_shown(e))
+    }
+
+    /// Whether the next filter is also for subfolders. Without tags here, it can only be for them.
+    pub fn filters_subfolders(&self) -> bool {
+        let usual = || self.subfolders.is_some() || self.listed_tags().is_empty();
+        self.has_subfolders() && self.tags.in_subfolders.unwrap_or_else(usual)
+    }
+
+    /// The tags that a filter can be for.
+    pub fn tags_to_filter_by(&self, in_subfolders: bool) -> Vec<String> {
+        let mut tags = self.listed_tags();
+        if in_subfolders {
+            tags.extend(self.suggested_tags());
+        }
+        tags
     }
 
     /// No longer offers a tag in folders that don't have it.
@@ -164,7 +186,13 @@ impl DesktopAppState {
     }
 
     pub fn set_tag_filter(&mut self, filter: Option<TagFilter>) {
-        self.tags.filter = filter.filter(|f| !f.conditions.is_empty());
+        let filter = filter.filter(|f| !f.conditions.is_empty());
+        let needs_search = self.needs_search_for(&filter);
+        self.tags.filter = filter;
+        if needs_search {
+            self.selected_paths.clear();
+            self.search_subfolders();
+        }
         self.tags_changed();
     }
 
@@ -188,6 +216,7 @@ impl DesktopAppState {
     /// Another folder is opened. The filter ends with the folder.
     pub(crate) fn leave_tags(&mut self) {
         self.tags.filter = None;
+        self.tags.in_subfolders = None;
         self.tags.start_over();
     }
 
