@@ -21,8 +21,8 @@ android {
         applicationId = "com.mobilerclone"
         minSdk = 26
         targetSdk = 35
-        versionCode = 26
-        versionName = "0.4.2"
+        versionCode = 27
+        versionName = "0.4.3"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -94,6 +94,7 @@ android {
             isReturnDefaultValues = true
             all { test ->
                 test.maxHeapSize = "2g"
+                test.testLogging.exceptionFormat = org.gradle.api.tasks.testing.logging.TestExceptionFormat.FULL
                 test.dependsOn(robolectricSdkDir)
                 test.systemProperty("robolectric.offline", "true")
                 test.systemProperty("robolectric.dependency.dir", robolectricSdkDir.get().destinationDir.path)

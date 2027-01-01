@@ -36,6 +36,17 @@ func TestStreamStatusTellsWhenThePlayerIsGone(t *testing.T) {
 		return target.usage
 	}
 	in := func(d time.Duration) bool { return usage().status(time.Now().Add(d)).Ended }
+	// The server notices a moment after the player that a request is over.
+	waitForEnd := func() {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for eng.StreamStatus(reg.Token).ActiveRequests != 0 {
+			if time.Now().After(deadline) {
+				t.Fatal("request did not end")
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
 	if in(time.Minute) {
 		t.Fatal("a stream that was just registered must wait for its player")
 	}
@@ -54,13 +65,7 @@ func TestStreamStatusTellsWhenThePlayerIsGone(t *testing.T) {
 
 	// Closing the player cuts the request off.
 	_ = resp.Body.Close()
-	deadline := time.Now().Add(5 * time.Second)
-	for eng.StreamStatus(reg.Token).ActiveRequests != 0 {
-		if time.Now().After(deadline) {
-			t.Fatal("request did not end")
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+	waitForEnd()
 	if in(time.Minute) || !in(3*time.Minute) {
 		t.Fatal("a cut request must end the stream after some wait for the next one")
 	}
@@ -72,7 +77,7 @@ func TestStreamStatusTellsWhenThePlayerIsGone(t *testing.T) {
 	}
 	_, _ = io.Copy(io.Discard, resp.Body)
 	_ = resp.Body.Close()
-	time.Sleep(50 * time.Millisecond)
+	waitForEnd()
 	if in(5*time.Minute) || !in(11*time.Minute) {
 		t.Fatal("a complete answer must keep the stream for some minutes")
 	}

@@ -246,7 +246,7 @@ class PriorityMediaCacheScheduler(
                     total += files
                     if (current.opened) stopRunning { !it.opened }
                     val isWatched = current.opened || task.refreshBefore != null
-                    val plan = if (isWatched) planned.plan else planned.plan.mixed()
+                    val plan = if (isWatched) planned.plan else planned.plan.beginAnywhere()
                     ready += current.copy(counted = files, entries = null) to plan
                 }
             }

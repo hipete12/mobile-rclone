@@ -14,6 +14,7 @@ import androidx.compose.material.icons.outlined.MoreVert
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -40,6 +41,7 @@ import com.mobilerclone.ui.theme.tabular
 internal fun FileList(
     state: MainUiState,
     entries: List<FileEntry>,
+    scroll: FolderScroll,
     thumbnailCache: ImageThumbnailCache,
     controller: MainController,
     actions: FileActions,
@@ -47,7 +49,12 @@ internal fun FileList(
     header: @Composable () -> Unit
 ) {
     val columns = LocalConfiguration.current.screenWidthDp >= 840
-    LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = bottomPadding)) {
+    // Before it is drawn for the first time. The header is the first item.
+    DisposableEffect(scroll) {
+        scroll.showViewedInList(entries, first = 1)
+        onDispose {}
+    }
+    LazyColumn(Modifier.fillMaxSize(), scroll.list, contentPadding = PaddingValues(bottom = bottomPadding)) {
         // Always there, even without banners: a new one then appears in view instead of above the first row.
         item(key = "header", contentType = "header") { Column(Modifier.heightIn(min = 1.dp)) { header() } }
         items(

@@ -101,6 +101,8 @@ class Robot(private val rule: ComposeTestRule, val device: Device) {
     /** The player on the screen, or the last one. */
     var playback: FakePlayback? = null
         private set
+    lateinit var thumbnails: ImageThumbnailCache
+        private set
     private var writeObserver: ObserverHandle? = null
 
     fun setState(block: (MainUiState) -> MainUiState) {
@@ -214,7 +216,7 @@ class Robot(private val rule: ComposeTestRule, val device: Device) {
         backend = DemoBackend().apply(scenario.backend)
         controller = MainController(backend, initialThemeMode = theme)
         if (!scenario.initializing) controller.start()
-        val thumbs = ImageThumbnailCache(backend, File(app.cacheDir, "ui-${System.nanoTime()}"))
+        thumbnails = ImageThumbnailCache(backend, File(app.cacheDir, "ui-${System.nanoTime()}"))
         activity = Robolectric.buildActivity(ComponentActivity::class.java).setup().get()
         WindowCompat.setDecorFitsSystemWindows(activity.window, false)
         activity.setContent {
@@ -226,7 +228,7 @@ class Robot(private val rule: ComposeTestRule, val device: Device) {
                 ) {
                     MobileRcloneRoot(
                         controller = controller,
-                        thumbnailCache = thumbs,
+                        thumbnailCache = thumbnails,
                         hasAllFilesPermission = { scenario.storagePermission },
                         requestAllFilesPermission = {},
                         onOpenExternalStream = { _, _, _, _, _ -> },

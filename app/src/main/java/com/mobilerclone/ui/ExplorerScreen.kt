@@ -10,7 +10,6 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.lazy.staggeredgrid.rememberLazyStaggeredGridState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
@@ -57,6 +56,7 @@ import com.mobilerclone.ui.explorer.FileGrid
 import com.mobilerclone.ui.explorer.FileList
 import com.mobilerclone.ui.explorer.FolderError
 import com.mobilerclone.ui.explorer.GridLayoutDialog
+import com.mobilerclone.ui.explorer.FolderScroll
 import com.mobilerclone.ui.explorer.LoadingBar
 import com.mobilerclone.ui.explorer.LoadingFolder
 import com.mobilerclone.ui.explorer.NameDialog
@@ -74,6 +74,7 @@ fun ExplorerScreen(
     state: MainUiState,
     controller: MainController,
     thumbnailCache: ImageThumbnailCache,
+    scroll: FolderScroll,
     needsStoragePermission: Boolean,
     onRequestStoragePermission: () -> Unit,
     onPickUploadFiles: () -> Unit,
@@ -178,18 +179,17 @@ fun ExplorerScreen(
                         }
                     }
                     isGrid -> {
-                        val gridState = rememberLazyStaggeredGridState()
                         val controls = remember { ScrollHidden() }
                         Box(if (fullScreen) Modifier.nestedScroll(controls) else Modifier) {
                             FileGrid(
-                                state, visible, gridState, fullScreen, thumbnailCache, controller, actions,
+                                state, visible, scroll, fullScreen, thumbnailCache, controller, actions,
                                 bottomPadding = if (fullScreen) FULL_SCREEN_CONTROLS_SPACE else FAB_SPACE,
                                 header = { banners(PaddingValues(top = 8.dp, bottom = 4.dp)) }
                             )
                         }
                         if (fullScreen && !selecting) {
                             FullScreenControls(
-                                visible = controls.visible || !gridState.canScrollForward,
+                                visible = controls.visible || !scroll.grid.canScrollForward,
                                 canGoUp = state.currentPath.isNotEmpty(),
                                 onUp = { controller.navigateUp() },
                                 onGridLayout = { showGridLayout = true },
@@ -198,7 +198,7 @@ fun ExplorerScreen(
                             )
                         }
                     }
-                    else -> FileList(state, visible, thumbnailCache, controller, actions, bottomPadding = FAB_SPACE) {
+                    else -> FileList(state, visible, scroll, thumbnailCache, controller, actions, bottomPadding = FAB_SPACE) {
                         banners(bannerPadding)
                     }
                 }

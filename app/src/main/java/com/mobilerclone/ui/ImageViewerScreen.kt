@@ -48,6 +48,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -76,6 +77,7 @@ import com.mobilerclone.ui.components.EmptyState
 import com.mobilerclone.ui.theme.Dimens
 import com.mobilerclone.ui.theme.MobileRcloneTheme
 import kotlin.math.abs
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
 /** Shows the pictures of a folder on black, in the dark colours whatever the theme of the app is. */
@@ -87,6 +89,9 @@ fun ImageViewerScreen(
     thumbnailCache: ImageThumbnailCache,
     onClose: () -> Unit
 ) = MobileRcloneTheme(darkTheme = true) { ViewerContent(viewer, state, controller, thumbnailCache, onClose) }
+
+/** Thumbnails are loaded for this many pictures on each side of the current one. */
+private const val STRIP_REACH = 30
 
 @Composable
 private fun ViewerContent(
@@ -138,16 +143,23 @@ private fun ViewerContent(
     // into `.img` at the same time when `.img` caching is enabled.
     LaunchedEffect(viewer.remote, viewer.folderPath, entries, state.mediaCacheConfig.enabled) {
         val loaded = HashSet<String>()
-        while (loaded.size < entries.size) {
+        fun focus(): Int {
             val active = pagerState.currentPage.coerceIn(0, entries.lastIndex)
             val strip = stripState.layoutInfo
             val stripCentre = (strip.viewportStartOffset + strip.viewportEndOffset) / 2
             val centred = strip.visibleItemsInfo.minByOrNull { abs(it.offset + it.size / 2 - stripCentre) }?.index ?: active
-            val focusIdx = if (abs(centred - active) > 4) centred else active
-            val nextIdx = (0 until entries.size)
-                .filter { entries[it].path !in loaded }
+            return if (abs(centred - active) > 4) centred else active
+        }
+        while (true) {
+            val focusIdx = focus()
+            val nextIdx = (focusIdx - STRIP_REACH..focusIdx + STRIP_REACH)
+                .filter { it in entries.indices && entries[it].path !in loaded }
                 .minByOrNull { abs(it - focusIdx) }
-                ?: break
+            if (nextIdx == null) {
+                // Everything around is there. Further ones would only push each other out again.
+                snapshotFlow { focus() }.first { it != focusIdx }
+                continue
+            }
 
             val item = entries[nextIdx]
             loaded += item.path
@@ -192,10 +204,10 @@ private fun ViewerContent(
             }
 
             // Keep strip thumbnail map bounded to a sliding window around focusIdx
-            if (stripThumbnails.size > 64) {
+            if (stripThumbnails.size > 2 * STRIP_REACH + 4) {
                 val toEvict = stripThumbnails.keys.filter { p ->
                     val idx = pathToIndex[p] ?: -1
-                    idx < 0 || abs(idx - focusIdx) > 30
+                    idx < 0 || abs(idx - focusIdx) > STRIP_REACH
                 }
                 toEvict.forEach { p ->
                     stripThumbnails.remove(p)

@@ -1063,6 +1063,8 @@ async fn copies_made_with_other_settings_stay_until_a_refresh_of_all_subfolders(
     assert_eq!(rig.files(), first, "nothing is deleted or added");
 
     // Refreshing makes everything again, in all levels, and removes the old format.
+    // Copies from the same millisecond would count as new.
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     rig.scheduler.update_config(jpeg);
     rig.scheduler.refresh_folder("cloud", "a");
     rig.wait("refresh", |r| r.files().iter().filter(|f| f.ends_with(".jpg.jpg")).count() == 5).await;
@@ -1312,6 +1314,41 @@ async fn two_clients_at_the_same_speed_notice_each_other() {
     let made: Vec<usize> = clients.iter().map(|c| c.1.calls.load(Ordering::SeqCst)).collect();
     assert!(made[0] + made[1] <= 100, "{made:?}");
     assert_eq!((a.cached_item_count, b.cached_item_count), (60, 60));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_clients_that_start_together_hardly_make_copies_twice() {
+    let rig = CacheRig::new(&numbered("trip", 120), 1, caching());
+    let entries = rig.backend.state.lock().unwrap().list_entries("cloud", "trip");
+    // Every picture takes equally long, and it is over before they look because of the time.
+    let runs = (0..8).map(|_| async {
+        let rig = CacheRig::new(&numbered("trip", 120), 1, caching());
+        let meeting = Arc::new(tokio::sync::Barrier::new(2));
+        let clients = [(); 2].map(|()| {
+            let meeting = Some(Arc::clone(&meeting));
+            let engine = Arc::new(SlowCompressor { meeting, millis: 3, ..Default::default() });
+            let work = TempDir::new().unwrap();
+            let manager = FolderMediaCacheManager::new(
+                Arc::clone(&rig.backend) as Arc<dyn RcloneBackend>,
+                Arc::clone(&engine) as Arc<dyn MediaCompressionEngine>,
+                work.path(),
+                None,
+            );
+            manager.set_parallel_jobs(1);
+            (manager, engine, work)
+        });
+        let cfg = MediaCacheConfig { parallel_jobs: 1, ..caching() };
+        let stop = || Arc::new(AtomicBool::new(false));
+        let run = |i: usize| {
+            clients[i].0.sync_folder("cloud", "trip", &entries, &cfg, false, stop(), |_| {}, |_| {})
+        };
+        let (a, b) = tokio::join!(run(0), run(1));
+        assert_eq!((a.cached_item_count, b.cached_item_count), (120, 120));
+        clients.iter().map(|c| c.1.calls.load(Ordering::SeqCst)).sum::<usize>()
+    });
+    let made = futures_util::future::join_all(runs).await;
+    // 120 is the least. It was about 152 when they only took the files in a mixed order.
+    assert!(made.iter().sum::<usize>() / made.len() <= 138, "{made:?}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

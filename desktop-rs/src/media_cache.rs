@@ -14,7 +14,7 @@ use crate::thumbnail_cache::resolve_safe_local_file;
 use async_trait::async_trait;
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -25,8 +25,10 @@ use tokio::sync::{Mutex as AsyncMutex, Notify, OnceCell, RwLock, RwLockReadGuard
 use uuid::Uuid;
 
 mod prints;
+mod work_queue;
 
 pub use prints::FolderPrints;
+use work_queue::{WorkQueue, PICK_ANY_EVERY};
 pub use crate::cache_scheduler::PriorityMediaCacheScheduler;
 
 #[derive(Debug, Clone)]
@@ -469,6 +471,7 @@ pub struct FolderPlan {
     diff: FolderCacheDiff,
     refresh_before: Option<i64>,
     made: Instant,
+    anywhere: bool,
 }
 
 impl FolderPlan {
@@ -476,10 +479,17 @@ impl FolderPlan {
         self.diff.to_process.len()
     }
 
-    /// For folders that nobody looks at. Another client that works on the same folder then rarely
-    /// takes the same files.
-    pub fn shuffle(&mut self) {
-        shuffle(&mut self.diff.to_process, is_image_entry);
+    /// For folders that nobody looks at. It doesn't begin at the top then, so that another client
+    /// that works on the same folder rarely takes the same files.
+    pub fn begin_anywhere(&mut self) {
+        self.anywhere = true;
+    }
+
+    /// Whether a file got its copy after the plan was made, here or from another client.
+    fn is_news(&self, entry: &FileEntry, record: &CachedMediaEntry) -> bool {
+        record.describes(entry)
+            && self.known.get(&entry.name) != Some(record)
+            && self.refresh_before.is_none_or(|t| record.updated_at_millis >= t)
     }
 }
 
@@ -488,9 +498,17 @@ pub(crate) fn is_media_file(file: &Path) -> bool {
     is_cacheable_media_entry(&FileEntry { name, size: 1, ..Default::default() })
 }
 
-/// Mixes the files, pictures stay in front of videos.
-fn shuffle<T>(files: &mut [T], is_image: impl Fn(&T) -> bool) {
-    files.sort_by_cached_key(|file| (!is_image(file), Uuid::new_v4()));
+/// After how many new copies the manifest is saved.
+fn save_after(saves: usize, is_shared: bool, waiting: usize) -> usize {
+    if is_shared {
+        // The fewer are left, the easier it is that two clients take the same one.
+        (waiting / 8).clamp(1, SAVE_EVERY)
+    } else if saves == 0 {
+        // Soon, to find out whether somebody else is here. The last one of these is any file.
+        PICK_ANY_EVERY
+    } else {
+        SAVE_EVERY
+    }
 }
 
 #[derive(Default)]
@@ -1033,6 +1051,7 @@ impl FolderMediaCacheManager {
             diff,
             refresh_before,
             made: Instant::now(),
+            anywhere: false,
         })
     }
 
@@ -1088,24 +1107,48 @@ impl FolderMediaCacheManager {
         };
         on_progress(status(0, true, None));
 
-        let mut waiting: VecDeque<&FileEntry> = plan.diff.to_process.iter().collect();
+        let mut waiting = WorkQueue::new(&plan.diff.to_process, plan.anywhere);
         let mut running = FuturesUnordered::new();
         let look_every = self.look_every();
         let mut saved_at = Instant::now();
         // The plan may have waited for a long time.
         let mut looked_at = plan.made;
-        let mut in_order = true;
+        // Also after saving the manifest: every time if somebody else is here, and less and less often
+        // if not. Of two manifests that are saved at the same time only one remains, so the manifest
+        // alone doesn't tell what the others did.
+        let mut saves = 0_usize;
+        let mut has_saved = false;
+        // What other clients did may be known now.
+        let mut has_news = false;
         loop {
-            if !waiting.is_empty() && looked_at.elapsed() >= look_every {
+            let is_shared = folder.shared.load(Ordering::Relaxed);
+            let look_now = std::mem::take(&mut has_saved) && (is_shared || saves.is_power_of_two());
+            if !waiting.is_empty() && (look_now || looked_at.elapsed() >= look_every) {
                 self.take_over(&folder, plan, &cfg, on_manifest).await;
                 looked_at = Instant::now();
+                has_news = true;
             }
-            if in_order && folder.shared.load(Ordering::Relaxed) {
-                in_order = false;
-                shuffle(waiting.make_contiguous(), |entry| is_image_entry(entry));
+            let is_shared = folder.shared.load(Ordering::Relaxed);
+            if std::mem::take(&mut has_news) && (is_shared || plan.anywhere) {
+                waiting.spread();
+                let done = {
+                    let manifests = self.manifests.lock().unwrap();
+                    let records = manifests.get(&key).map(|manifest| &manifest.entries);
+                    waiting.drop_done(|entry| {
+                        let record = records.and_then(|records| records.get(&entry.name));
+                        record.is_some_and(|record| plan.is_news(entry, record))
+                    })
+                };
+                for _ in 0..done {
+                    processed += 1;
+                    on_file();
+                }
+                if done > 0 {
+                    on_progress(status(processed, true, None));
+                }
             }
             while running.len() < self.jobs.limit() {
-                let Some(entry) = waiting.pop_front() else { break };
+                let Some(entry) = waiting.take() else { break };
                 let (folder, cfg, run) = (&folder, &cfg, &run);
                 running.push(async move {
                     let _slot = self.jobs.acquire().await;
@@ -1113,12 +1156,8 @@ impl FolderMediaCacheManager {
                         return (entry, None);
                     }
                     // The image viewer may have cached this file in the meantime.
-                    let newer = self.get_cached_entry(remote, path, &entry.name).filter(|record| {
-                        record.describes(entry)
-                            && plan.known.get(&entry.name) != Some(record)
-                            && plan.refresh_before.is_none_or(|t| record.updated_at_millis >= t)
-                    });
-                    if newer.is_some() {
+                    let record = self.get_cached_entry(remote, path, &entry.name);
+                    if record.is_some_and(|record| plan.is_news(entry, &record)) {
                         return (entry, Some(Ok(None)));
                     }
                     (entry, Some(self.process_entry(folder, entry, cfg, None).await))
@@ -1151,10 +1190,13 @@ impl FolderMediaCacheManager {
             processed += 1;
             on_file();
             on_progress(status(processed, true, None));
-            if unsaved >= SAVE_EVERY || unsaved > 0 && saved_at.elapsed() >= look_every {
+            let save_after = save_after(saves, folder.shared.load(Ordering::Relaxed), waiting.len());
+            if unsaved >= save_after || unsaved > 0 && saved_at.elapsed() >= look_every {
                 self.save_manifest(&folder, &key, &plan.diff.removed_source_names, witness.as_ref()).await;
                 unsaved = 0;
                 saved_at = Instant::now();
+                (has_saved, has_news) = (true, true);
+                saves += 1;
             }
         }
         drop(running);
@@ -1290,7 +1332,7 @@ impl FolderMediaCacheManager {
         if plan.diff.to_process.is_empty() {
             return true;
         }
-        plan.shuffle();
+        plan.begin_anywhere();
         self.run_plan(&plan, config, stop, on_manifest, &mut |_| {}, &|| {}).await.left == 0
     }
 

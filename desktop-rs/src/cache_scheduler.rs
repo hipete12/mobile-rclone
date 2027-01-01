@@ -360,7 +360,7 @@ impl Shared {
                 }
                 if let Planned::Work(mut plan) = planned {
                     if !current.opened && task.refresh_before.is_none() {
-                        plan.shuffle();
+                        plan.begin_anywhere();
                     }
                     st.total += plan.files();
                     let task =
