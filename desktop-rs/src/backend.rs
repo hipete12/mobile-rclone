@@ -4,6 +4,7 @@ use crate::models::{
     StreamRegistration, StreamStatus, TransferJob, ValidationResult,
 };
 use async_trait::async_trait;
+#[cfg(not(feature = "static-bridge"))]
 use libloading::{Library, Symbol};
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
@@ -75,6 +76,10 @@ pub trait RcloneBackend: Send + Sync {
     async fn setup_crypt(&self, request: &CryptSetupRequest) -> BackendResult<()>;
     async fn delete_remote(&self, name: &str) -> BackendResult<()>;
     async fn test_remote(&self, name: &str) -> BackendResult<()>;
+    /// Whether the folders at the top of the remote are buckets, where no file can be.
+    async fn top_is_buckets(&self, _name: &str) -> BackendResult<bool> {
+        Ok(false)
+    }
 
     async fn import_conf(&self, content: &str, merge: bool) -> BackendResult<usize>;
     async fn export_conf(&self) -> BackendResult<String>;
@@ -227,6 +232,18 @@ type GoCallJsonFn = unsafe extern "C" fn(*const c_char, *const c_char) -> *mut c
 type GoReadHandleBytesFn = unsafe extern "C" fn(i64, i64, i32, *mut i32) -> *mut c_void;
 type GoFreeFn = unsafe extern "C" fn(*mut c_void);
 
+/// The Go core when it is a part of this program.
+#[cfg(feature = "static-bridge")]
+mod built_in {
+    use std::ffi::{c_char, c_void};
+
+    extern "C" {
+        pub fn GoCallJson(method: *const c_char, payload: *const c_char) -> *mut c_char;
+        pub fn GoReadHandleBytes(id: i64, offset: i64, length: i32, read: *mut i32) -> *mut c_void;
+        pub fn GoFree(ptr: *mut c_void);
+    }
+}
+
 struct NativeBridge {
     call_json: GoCallJsonFn,
     read_handle_bytes: GoReadHandleBytesFn,
@@ -245,6 +262,23 @@ impl NativeBridge {
         if let Some(existing) = LOADED_BRIDGE.get() {
             return Ok(Arc::clone(existing));
         }
+        #[cfg(feature = "static-bridge")]
+        {
+            let _ = explicit_path;
+            let bridge = Arc::new(Self {
+                call_json: built_in::GoCallJson,
+                read_handle_bytes: built_in::GoReadHandleBytes,
+                free_ptr: built_in::GoFree,
+                started: StartedCalls::default(),
+            });
+            return Ok(Arc::clone(LOADED_BRIDGE.get_or_init(|| bridge)));
+        }
+        #[cfg(not(feature = "static-bridge"))]
+        Self::load_library(explicit_path)
+    }
+
+    #[cfg(not(feature = "static-bridge"))]
+    fn load_library(explicit_path: Option<&Path>) -> BackendResult<Arc<Self>> {
         let candidates = resolve_library_candidates(explicit_path);
         let mut last_err = String::from("No bridge library candidates found");
         for path in &candidates {
@@ -562,6 +596,11 @@ impl RcloneBackend for FfiRcloneBackend {
         self.call_raw("delete_remote", json!({ "name": name }))
             .await?;
         Ok(())
+    }
+
+    async fn top_is_buckets(&self, name: &str) -> BackendResult<bool> {
+        let val = self.call_raw("top_is_buckets", json!({ "name": name })).await?;
+        Ok(val.get("buckets").and_then(Value::as_bool).unwrap_or(false))
     }
 
     async fn test_remote(&self, name: &str) -> BackendResult<()> {

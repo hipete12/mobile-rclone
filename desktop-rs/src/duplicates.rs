@@ -7,14 +7,14 @@
 use crate::backend::RcloneBackend;
 use crate::fingerprint::{Fingerprint, PrintRecord, MAX_COARSE};
 use crate::helpers::{
-    is_hidden_media_cache_folder, is_image_entry, is_video_entry, join_path, media_cache_dir_path,
+    is_hidden_app_folder, is_hidden_media_cache_folder, is_image_entry, is_video_entry, join_path, media_cache_dir_path,
     should_background_crawl_dir,
 };
 use crate::media_cache::{
     is_missing_error, is_same_or_below, now_millis, FolderMediaCacheManager, FolderPrints,
     PriorityMediaCacheScheduler,
 };
-use crate::models::{DuplicateConfig, FileEntry, MediaCacheConfig, LOCAL_REMOTE};
+use crate::models::{CacheLocation, DuplicateConfig, FileEntry, MediaCacheConfig};
 use crate::vault_seed::replace_private_file;
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use serde::{Deserialize, Serialize};
@@ -26,6 +26,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::runtime::Handle;
 use tokio::sync::{Mutex as AsyncMutex, OnceCell};
+
+mod sharing;
+
+pub use sharing::device_name;
+use sharing::{Choice, Sharing};
 
 /// Folders that are looked at, and files that are deleted, at the same time.
 const FOLDERS_AT_ONCE: usize = 8;
@@ -377,6 +382,42 @@ struct Found {
     not_cached: usize,
     /// The settings are different now, so more could be found.
     outdated: bool,
+    /// By remote. Older versions only have `last_checked`, which counts for all of them.
+    checks: BTreeMap<String, RemoteCheck>,
+    /// What the user has decided about folders, by remote. The other devices get to know it.
+    choices: BTreeMap<String, Vec<Choice>>,
+    /// The folders that were left out when the settings were seen last.
+    left_out: Vec<CacheLocation>,
+    /// When the results of another device that were taken over were made.
+    adopted: BTreeMap<String, i64>,
+}
+
+/// The last check of a remote.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+struct RemoteCheck {
+    at: i64,
+    /// The device that did it, `None` for this one.
+    by: Option<String>,
+    checked: usize,
+    not_cached: usize,
+}
+
+impl Found {
+    fn checked_at(&self, remote: &str) -> Option<i64> {
+        match self.checks.get(remote) {
+            Some(check) => Some(check.at),
+            None if self.checks.is_empty() => self.last_checked,
+            None => None,
+        }
+    }
+
+    /// Adds up the remotes.
+    fn sum_up(&mut self) {
+        self.last_checked = self.checks.values().map(|c| c.at).max();
+        self.checked = self.checks.values().map(|c| c.checked).sum();
+        self.not_cached = self.checks.values().map(|c| c.not_cached).sum();
+    }
 }
 
 /// Which part of a check is being done.
@@ -394,6 +435,8 @@ pub struct DuplicateView {
     pub groups: Vec<DuplicateGroup>,
     pub running: Option<CheckStep>,
     pub last_checked: Option<i64>,
+    /// Another device that did the last check.
+    pub checked_by: Option<String>,
     pub checked: usize,
     pub not_cached: usize,
     pub outdated: bool,
@@ -548,7 +591,7 @@ pub enum CompareError {
 fn listing(entries: &[FileEntry]) -> BTreeSet<(&str, i64, i64, bool)> {
     entries
         .iter()
-        .filter(|e| !is_hidden_media_cache_folder(e))
+        .filter(|e| !is_hidden_app_folder(e))
         .map(|e| if e.is_dir { (e.name.as_str(), 0, 0, true) } else { (e.name.as_str(), e.size, e.mod_time_millis, false) })
         .collect()
 }
@@ -588,32 +631,25 @@ struct State {
 impl State {
     /// Whole remotes or folders to look through.
     fn places(&self) -> BTreeMap<String, Vec<String>> {
-        let mut places: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        if !self.cache.enabled {
-            return places;
+        let online = self.remotes.as_deref().unwrap_or_default();
+        let mut places = self.cache.places(online);
+        for (remote, paths) in &mut places {
+            paths.retain(|p| !self.config.excludes(remote, p));
         }
-        for remote in self.remotes.iter().flatten().filter(|r| *r != LOCAL_REMOTE) {
-            let paths = if self.cache.all_remotes {
-                vec![String::new()]
-            } else {
-                let chosen = self.cache.locations.iter().filter(|l| l.remote == *remote);
-                let mut paths: Vec<String> = chosen.map(|l| l.path.clone()).collect();
-                paths.sort_by_key(|p| p.len());
-                let mut outer: Vec<String> = Vec::new();
-                for path in paths {
-                    if !outer.iter().any(|o| is_same_or_below(&path, o)) {
-                        outer.push(path);
-                    }
-                }
-                outer
-            };
-            let paths: Vec<_> =
-                paths.into_iter().filter(|p| !self.config.excludes(remote, p)).collect();
-            if !paths.is_empty() {
-                places.insert(remote.clone(), paths);
-            }
-        }
+        places.retain(|_, paths| !paths.is_empty());
         places
+    }
+
+    /// Chosen remotes that nobody has checked for a day.
+    fn due(&self) -> HashSet<String> {
+        let is_old = |t: i64| !(0..DAY_MILLIS).contains(&(now_millis() - t));
+        if self.tried.is_some_and(|t| !is_old(t)) {
+            return HashSet::new();
+        }
+        let is_due = |remote: &String| {
+            self.found.outdated || self.found.checked_at(remote).is_none_or(is_old)
+        };
+        self.places().into_keys().filter(is_due).collect()
     }
 
     fn is_listed(&self, pair: &DuplicatePair) -> bool {
@@ -627,9 +663,20 @@ impl State {
 
     fn forget(&mut self, remote: &str, path: &str) {
         self.found.pairs.retain(|p| !p.is_below(remote, path));
-        self.found.kept.retain(|k| {
-            k.remote != remote || !is_same_or_below(&k.left, path) && !is_same_or_below(&k.right, path)
-        });
+        if path.is_empty() {
+            // The remote was removed from this device only, so the others don't get to know this.
+            self.found.kept.retain(|k| k.remote != remote);
+            self.found.choices.remove(remote);
+            self.found.checks.remove(remote);
+        } else {
+            let all = std::mem::take(&mut self.found.kept).into_iter();
+            let (gone, kept): (Vec<KeptPair>, Vec<KeptPair>) = all.partition(|k| {
+                k.remote == remote
+                    && (is_same_or_below(&k.left, path) || is_same_or_below(&k.right, path))
+            });
+            self.found.kept = kept.into_iter().collect();
+            self.found.choose_pairs(&gone, false);
+        }
         if let Some(folders) = self.index.get_mut(remote) {
             folders.retain(|p, _| !is_same_or_below(p, path));
         }
@@ -645,6 +692,7 @@ impl State {
             groups: group(&listed),
             running: self.running.as_ref().map(|(step, _)| *step),
             last_checked: self.found.last_checked,
+            checked_by: self.found.checks.values().max_by_key(|c| c.at).and_then(|c| c.by.clone()),
             checked: self.found.checked,
             not_cached: self.found.not_cached,
             outdated: self.found.outdated,
@@ -663,6 +711,7 @@ struct Shared {
     /// Files are written one after the other.
     saving: AsyncMutex<()>,
     on_change: Box<dyn Fn() + Send + Sync>,
+    sharing: Arc<Sharing>,
 }
 
 /// What a look at one folder gave.
@@ -807,14 +856,17 @@ impl Shared {
         Some(visit)
     }
 
-    async fn check(self: Arc<Self>, stop: Arc<AtomicBool>) {
+    async fn check(self: Arc<Self>, only: Option<HashSet<String>>, stop: Arc<AtomicBool>) {
         self.load_index().await;
-        let (places, config) = {
+        let (all_places, config) = {
             let st = self.state.lock().unwrap();
             (st.places(), st.config.clone())
         };
+        let mut places = all_places.clone();
+        places.retain(|remote, _| only.as_ref().is_none_or(|only| only.contains(remote)));
         let mut known: usize = places.values().map(Vec::len).sum();
-        let (mut done, mut not_cached) = (0, 0);
+        let mut done = 0;
+        let mut without_copies: BTreeMap<&String, usize> = BTreeMap::new();
         for (remote, roots) in &places {
             let mut waiting: VecDeque<String> = roots.iter().cloned().collect();
             let mut running = FuturesUnordered::new();
@@ -829,7 +881,7 @@ impl Shared {
                 let Some(visit) = visit else { continue };
                 done += 1;
                 known += visit.folders.len();
-                not_cached += usize::from(visit.not_cached);
+                *without_copies.entry(remote).or_default() += usize::from(visit.not_cached);
                 waiting.extend(visit.folders);
                 if visit.failed {
                     failed.push(visit.path);
@@ -866,7 +918,7 @@ impl Shared {
         let stopped = stop.load(Ordering::SeqCst);
         if !stopped {
             self.set_step(CheckStep::Comparing);
-            self.state.lock().unwrap().index.retain(|remote, _| places.contains_key(remote));
+            self.state.lock().unwrap().index.retain(|remote, _| all_places.contains_key(remote));
             let mut pairs = Vec::new();
             for remote in places.keys() {
                 pairs.extend(self.find(remote, None, &stop).await);
@@ -884,12 +936,24 @@ impl Shared {
                 // These were compared on their own in the meantime.
                 let again = |p: &DuplicatePair| changed.iter().any(|(r, path)| p.involves(r, path));
                 pairs.retain(|p| !again(p));
-                pairs.extend(st.found.pairs.iter().filter(|p| again(p)).cloned());
+                // Another device has looked at the remotes that were not read now.
+                let other = |p: &DuplicatePair| {
+                    !places.contains_key(&p.remote) && all_places.contains_key(&p.remote)
+                };
+                pairs.extend(st.found.pairs.iter().filter(|p| again(p) || other(p)).cloned());
                 st.found.pairs = pairs;
-                st.found.last_checked = Some(now_millis());
+                st.found.checks.retain(|remote, _| all_places.contains_key(remote));
+                for remote in places.keys() {
+                    let check = RemoteCheck {
+                        at: now_millis(),
+                        by: None,
+                        checked: st.index.get(remote).map_or(0, BTreeMap::len),
+                        not_cached: without_copies.get(remote).copied().unwrap_or_default(),
+                    };
+                    st.found.checks.insert(remote.clone(), check);
+                }
+                st.found.sum_up();
                 st.found.outdated = is_outdated(st);
-                st.found.not_cached = not_cached;
-                st.found.checked = st.index.values().map(BTreeMap::len).sum();
             });
             // Done means that it is there after a restart too.
             self.save_found().await;
@@ -897,6 +961,7 @@ impl Shared {
                 st.found.outdated |= is_outdated(st);
                 st.running = None;
             });
+            self.sharing.changed.notify_one();
         } else {
             self.update(|st| {
                 st.running = None;
@@ -944,7 +1009,12 @@ impl Shared {
         let only: HashSet<String> = folders.iter().map(|f| f.to_string()).collect();
         let pairs = self.find(remote, Some(only), &Arc::new(AtomicBool::new(false))).await;
         self.update(|st| {
-            st.found.pairs.retain(|p| !folders.iter().any(|f| p.involves(remote, f)));
+            // Folders that only another device has looked at can't be compared here.
+            let index = st.index.get(remote);
+            let is_known = |path: &String| index.is_some_and(|folders| folders.contains_key(path));
+            st.found.pairs.retain(|p| {
+                !folders.iter().any(|f| p.involves(remote, f)) || !is_known(&p.left) || !is_known(&p.right)
+            });
             st.found.pairs.extend(pairs);
         });
     }
@@ -994,9 +1064,16 @@ impl Shared {
                 st.touched.insert((remote.to_string(), path.to_string()));
             }
         }
-        let entries = entries.into_iter().filter(|e| !is_hidden_media_cache_folder(e)).collect();
+        let entries = entries.into_iter().filter(|e| !is_hidden_app_folder(e)).collect();
         Ok(Side { path: path.to_string(), pictures, unchecked, entries })
     }
+}
+
+/// What was found last, as it is saved in `dir`.
+pub fn list_found(dir: &std::path::Path, config: &DuplicateConfig) -> DuplicateView {
+    let raw = std::fs::read(dir.join("found.json")).unwrap_or_default();
+    let found = serde_json::from_slice(&raw).unwrap_or_default();
+    State { config: config.normalized(), found, ..Default::default() }.make_view()
 }
 
 /// Looks for folders with the same pictures and remembers what it found.
@@ -1021,6 +1098,9 @@ impl DuplicateFinder {
         {
             state.found = found;
         }
+        state.found.add_old_choices();
+        state.found.see_left_out(&state.config.excluded);
+        state.config.excluded = state.found.chosen_left_out(&state.config.excluded);
         state.view = Arc::new(state.make_view());
         let shared = Arc::new(Shared {
             backend: manager.backend(),
@@ -1031,6 +1111,7 @@ impl DuplicateFinder {
             loaded: OnceCell::new(),
             saving: AsyncMutex::new(()),
             on_change: Box::new(on_change),
+            sharing: Arc::default(),
         });
         Self { shared, rt }
     }
@@ -1040,6 +1121,7 @@ impl DuplicateFinder {
     }
 
     /// Shows this until something changes. For the screenshots.
+    #[cfg(feature = "gui")]
     pub(crate) fn show(&self, view: DuplicateView) {
         self.shared.state.lock().unwrap().view = Arc::new(view);
     }
@@ -1052,23 +1134,21 @@ impl DuplicateFinder {
             loop {
                 tokio::time::sleep(look_every).await;
                 let Some(shared) = shared.upgrade() else { return };
-                let is_due = {
+                let due = {
                     let st = shared.state.lock().unwrap();
-                    let last = st.found.last_checked.filter(|_| !st.found.outdated).max(st.tried);
-                    st.config.background
-                        && !st.paused
-                        && !st.cache_busy
-                        && !st.places().is_empty()
-                        && last.is_none_or(|t| !(0..DAY_MILLIS).contains(&(now_millis() - t)))
+                    // What another device has found may make the check needless.
+                    let waits = st.paused || st.cache_busy || shared.sharing.is_reading();
+                    if waits || !st.config.background { HashSet::new() } else { st.due() }
                 };
-                if is_due {
-                    Self::start(&shared, &rt);
+                if !due.is_empty() {
+                    Self::start(&shared, &rt, Some(due));
                 }
             }
         });
     }
 
-    fn start(shared: &Arc<Shared>, rt: &Handle) {
+    /// Checks these remotes, or all of them.
+    fn start(shared: &Arc<Shared>, rt: &Handle, only: Option<HashSet<String>>) {
         let stop = Arc::new(AtomicBool::new(false));
         let started = shared.update(|st| {
             if st.running.is_some() {
@@ -1081,12 +1161,12 @@ impl DuplicateFinder {
             true
         });
         if started {
-            rt.spawn(Arc::clone(shared).check(stop));
+            rt.spawn(Arc::clone(shared).check(only, stop));
         }
     }
 
     pub fn check_now(&self) {
-        Self::start(&self.shared, &self.rt);
+        Self::start(&self.shared, &self.rt, None);
     }
 
     pub fn stop(&self) {
@@ -1099,7 +1179,14 @@ impl DuplicateFinder {
     /// changes nothing.
     pub fn set_remotes(&self, remotes: Vec<String>) {
         if !remotes.is_empty() {
-            self.shared.update(|st| st.remotes = Some(remotes));
+            let is_new = self.shared.update(|st| {
+                let is_new = st.remotes.as_ref() != Some(&remotes);
+                st.remotes = Some(remotes);
+                is_new
+            });
+            if is_new {
+                self.shared.sharing.changed.notify_one();
+            }
         }
     }
 
@@ -1118,6 +1205,7 @@ impl DuplicateFinder {
         let config = config.normalized();
         let again = self.shared.update(|st| {
             let old = std::mem::replace(&mut st.config, config.clone());
+            st.found.see_left_out(&config.excluded);
             let more = config.min_images < old.min_images
                 || old.excluded.iter().any(|l| !config.excludes(&l.remote, &l.path));
             st.found.outdated |= more && st.found.last_checked.is_some();
@@ -1135,40 +1223,64 @@ impl DuplicateFinder {
                 }
                 shared.update(|st| {
                     if st.running.is_none() && st.config == config {
-                        st.found.pairs = pairs;
+                        // Folders that only another device has looked at can't be compared here.
+                        let index = &st.index;
+                        let is_known = |remote: &String, path: &String| {
+                            index.get(remote).is_some_and(|folders| folders.contains_key(path))
+                        };
+                        st.found.pairs.retain(|p| {
+                            !is_known(&p.remote, &p.left) || !is_known(&p.remote, &p.right)
+                        });
+                        st.found.pairs.extend(pairs);
                     }
                 });
             }
             shared.save_found().await;
+            shared.sharing.changed.notify_one();
         });
+    }
+
+    /// The folders that are left out, also when another device has chosen them.
+    pub fn left_out(&self) -> Vec<CacheLocation> {
+        self.shared.state.lock().unwrap().config.excluded.clone()
     }
 
     /// Never lists these pairs again, even when the folders change.
     pub fn keep(&self, pairs: &[DuplicatePair]) {
-        self.shared.update(|st| st.found.kept.extend(pairs.iter().map(DuplicatePair::key)));
-        self.save();
+        self.keep_pairs(pairs.iter().map(DuplicatePair::key).collect());
     }
 
     /// Every pair in a group, also those that are not shown because others connect the folders.
     pub fn keep_group(&self, group: &DuplicateGroup) {
+        let mut pairs = Vec::new();
+        for (i, a) in group.folders.iter().enumerate() {
+            pairs.extend(group.folders[i + 1..].iter().map(|b| KeptPair::new(&group.remote, a, b)));
+        }
+        self.keep_pairs(pairs);
+    }
+
+    fn keep_pairs(&self, pairs: Vec<KeptPair>) {
         self.shared.update(|st| {
-            for (i, a) in group.folders.iter().enumerate() {
-                for b in &group.folders[i + 1..] {
-                    st.found.kept.insert(KeptPair::new(&group.remote, a, b));
-                }
-            }
+            st.found.choose_pairs(&pairs, true);
+            st.found.kept.extend(pairs);
         });
         self.save();
     }
 
     pub fn list_kept_again(&self) {
-        self.shared.update(|st| st.found.kept.clear());
+        self.shared.update(|st| {
+            let kept: Vec<KeptPair> = std::mem::take(&mut st.found.kept).into_iter().collect();
+            st.found.choose_pairs(&kept, false);
+        });
         self.save();
     }
 
     fn save(&self) {
         let shared = Arc::clone(&self.shared);
-        self.rt.spawn(async move { shared.save_found().await });
+        self.rt.spawn(async move {
+            shared.save_found().await;
+            shared.sharing.changed.notify_one();
+        });
     }
 
     /// Call this with folders that were deleted, moved or renamed. Whether it worked is looked up.

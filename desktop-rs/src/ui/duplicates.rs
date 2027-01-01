@@ -126,7 +126,10 @@ fn render_list(ui: &mut Ui, state: &mut DesktopAppState) {
     let view = state.duplicates.view();
     let last = view.last_checked.and_then(|t| Local.timestamp_millis_opt(t).single());
     let subtitle = match last {
-        Some(at) => format!("Checked {}", at.format("%Y-%m-%d %H:%M")),
+        Some(at) => match &view.checked_by {
+            Some(device) => format!("Checked {} by {device}", at.format("%Y-%m-%d %H:%M")),
+            None => format!("Checked {}", at.format("%Y-%m-%d %H:%M")),
+        },
         None => "Folders on the same remote with the same pictures".to_string(),
     };
     let has_online = state.remotes.iter().any(|r| r.name != LOCAL_REMOTE && !state.is_local_storage(&r.name));

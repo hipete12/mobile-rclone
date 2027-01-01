@@ -1,6 +1,6 @@
 [package]
 name = "mobile-rclone-desktop"
-version = "0.4.1"
+version = "0.4.2"
 edition = "2021"
 description = "Cross-platform Rust desktop client for mobile-rclone with Post-Quantum vault encryption, uncropped masonry Grid Viewer, and per-folder .img media caching"
 license = "MIT"
@@ -12,12 +12,24 @@ path = "src/lib.rs"
 [[bin]]
 name = "mobile-rclone-desktop"
 path = "src/main.rs"
+required-features = ["gui"]
+
+# The version for the terminal. `cargo build --bin mrc --no-default-features` leaves out the GUI.
+[[bin]]
+name = "mrc"
+path = "src/bin/mrc.rs"
+
+[features]
+default = ["gui"]
+gui = ["dep:eframe", "dep:egui", "dep:ab_glyph", "dep:egui-phosphor", "dep:open", "dep:rfd", "dep:cpal"]
+# Puts the Go core into the program (native/librclonebridge.a) instead of loading it at the start.
+static-bridge = []
 
 [dependencies]
-eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
-egui = "0.31"
-ab_glyph = "0.2"
-egui-phosphor = "0.9"
+eframe = { version = "0.31", optional = true, default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
+egui = { version = "0.31", optional = true }
+ab_glyph = { version = "0.2", optional = true }
+egui-phosphor = { version = "0.9", optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }
@@ -25,7 +37,7 @@ async-trait = "0.1"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 libloading = "0.8"
 directories = "5"
-open = "5"
+open = { version = "5", optional = true }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif", "bmp", "tiff"] }
 webp = "0.3"
 sha2 = "0.10"
@@ -37,12 +49,16 @@ lru = "0.12"
 walkdir = "2"
 chrono = "0.4"
 
+[target.'cfg(unix)'.dependencies]
+clap = { version = "4", features = ["derive", "wrap_help"] }
+libc = "0.2"
+
 [target.'cfg(target_os = "linux")'.dependencies]
-rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "tokio"] }
+rfd = { version = "0.15", optional = true, default-features = false, features = ["xdg-portal", "tokio"] }
 
 [target.'cfg(not(target_os = "linux"))'.dependencies]
-rfd = "0.15"
-cpal = "0.15"
+rfd = { version = "0.15", optional = true }
+cpal = { version = "0.15", optional = true }
 
 [target.'cfg(windows)'.build-dependencies]
 winres = "0.1"

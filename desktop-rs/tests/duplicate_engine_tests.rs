@@ -92,6 +92,11 @@ async fn finds_compares_and_deletes_with_the_real_engine() {
         );
         finder.set_remotes(vec![remote.to_string()]);
         assert_eq!(check(&finder).await, 1, "{remote}");
+        // The top of the first one has only buckets, so the results are in one of them.
+        finder.share_now("here").await;
+        let home = if remote == "mem" { "box/" } else { "" };
+        let shared = backend.list(remote, &format!("{home}.mobile-rclone/duplicates")).await.unwrap();
+        assert_eq!(shared.len(), 1, "{remote}");
         let shown = finder.compare(remote, &a, &b).await.unwrap();
         assert_eq!(shown.pairs.len(), 5);
         assert_eq!(shown.better(0), Some(Which::Left));

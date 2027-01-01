@@ -1,14 +1,14 @@
 use crate::backend::RcloneBackend;
 use crate::external_open::{open_target, remove_opened_media, trim_open_cache};
 use crate::helpers::{
-    cache_key_file_name, choose_open_strategy, file_extension_lower, is_hidden_media_cache_folder,
+    cache_key_file_name, choose_open_strategy, file_extension_lower, is_hidden_app_folder,
     is_image_entry, is_inside_media_cache_path, is_valid_remote_name, is_video_entry, join_path,
     media_cache_dir_path, parent_path, validate_endpoint_url, LocalNames,
 };
 use crate::media_cache::{
     FolderMediaCacheManager, MediaCompressionEngine, PriorityMediaCacheScheduler, RustMediaCompressor,
 };
-use crate::duplicates::{CompareError, Comparison, DuplicateFinder, Which};
+use crate::duplicates::{device_name, CompareError, Comparison, DuplicateFinder, Which};
 use crate::models::{
     AppTab, BackendSchema, BackendTemplate, BackgroundCacheStatus, CacheLocation, CachePause, DuplicateConfig, ClipboardEntry, ClipboardMode,
     ClipboardState, CryptSetupRequest, DesktopBatchItem, DesktopSettings, DesktopTransferBatch,
@@ -19,7 +19,7 @@ use crate::models::{
     TransferBatchStatus, TransferJob, ValidationResult, LOCAL_REMOTE, MAX_PARALLEL_FILES,
 };
 use crate::thumbnail_cache::{decode_sampled_image, DecodedThumb, ThumbnailCache};
-use crate::vault_seed::DesktopPaths;
+use crate::vault_seed::{DesktopPaths, FileWatch};
 use crate::video_player::VideoPlayer;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
@@ -88,6 +88,12 @@ pub enum AppMessage {
         secret: GeneratedSecret,
     },
     EntropyLoaded(EntropyEstimate),
+    /// Another program has written these files, or the background service has started or ended.
+    OutsideChange {
+        settings: bool,
+        remotes: bool,
+        service: bool,
+    },
     ExportedText {
         title: String,
         content: String,
@@ -426,6 +432,10 @@ pub struct DesktopAppState {
     // Folders with the same pictures
     pub duplicates: Arc<DuplicateFinder>,
     pub duplicate_config: DuplicateConfig,
+    /// The background service of `mrc` runs on this computer and looks for new files.
+    pub service_running: bool,
+    /// The settings as they are in the file.
+    saved_settings: StdMutex<DesktopSettings>,
     pub comparison: Option<OpenComparison>,
     comparison_requests: u64,
 
@@ -513,6 +523,10 @@ impl DesktopAppState {
                 }
             },
         ));
+
+        // Another device may have left out more folders.
+        let duplicate_config = DuplicateConfig { excluded: duplicates.left_out(), ..duplicate_config };
+        let saved_settings = StdMutex::new(settings.clone());
 
         remove_opened_media(&paths.open_cache_dir());
         Self {
@@ -602,6 +616,8 @@ impl DesktopAppState {
             parallel_downloads: Arc::new(AtomicUsize::new(clamp_parallel(settings.parallel_downloads))),
             duplicates,
             duplicate_config,
+            service_running: false,
+            saved_settings,
             comparison: None,
             comparison_requests: 0,
             on_notify: None,
@@ -685,8 +701,9 @@ impl DesktopAppState {
         }
     }
 
-    pub fn persist_settings(&self) {
-        let settings = DesktopSettings {
+    fn current_settings(&self) -> DesktopSettings {
+        let saved = self.saved_settings.lock().unwrap_or_else(|e| e.into_inner());
+        DesktopSettings {
             grid_config: self.grid_config.normalized(),
             media_cache_config: self.media_cache_config.normalized(),
             default_apps_by_ext: self.default_apps_by_ext.clone(),
@@ -696,8 +713,97 @@ impl DesktopAppState {
             parallel_uploads: self.parallel_uploads(),
             parallel_downloads: self.parallel_downloads(),
             duplicates: self.duplicate_config.clone(),
-        };
-        let _ = self.paths.save_settings(&settings);
+            ..saved.clone()
+        }
+    }
+
+    /// Saves what has changed here. What `mrc` has changed in the meantime stays.
+    pub fn persist_settings(&self) {
+        let settings = self.current_settings();
+        let mut saved = self.saved_settings.lock().unwrap_or_else(|e| e.into_inner());
+        if self.paths.save_changes(&saved, &settings).is_ok() {
+            // Not what was merged, so that the changes of `mrc` are noticed.
+            *saved = settings;
+        }
+    }
+
+    /// Takes over what `mrc` has changed in the settings.
+    fn read_changed_settings(&mut self) {
+        let current = self.current_settings();
+        // Changes nothing, and waits while the file is being written.
+        let Ok(new) = self.paths.save_changes(&current, &current) else { return };
+        if new == current {
+            return;
+        }
+        *self.saved_settings.lock().unwrap_or_else(|e| e.into_inner()) = new.clone();
+        self.grid_config = new.grid_config.normalized();
+        self.default_apps_by_ext = new.default_apps_by_ext.clone();
+        self.use_builtin_image_viewer = new.use_builtin_image_viewer;
+        self.use_builtin_video_player = new.use_builtin_video_player;
+        self.theme_mode = new.theme_mode;
+        // Everything is taken over before something is saved again.
+        let parallel = (new.parallel_uploads, new.parallel_downloads);
+        let new_parallel = parallel != (self.parallel_uploads(), self.parallel_downloads());
+        self.parallel_uploads.store(clamp_parallel(parallel.0), Ordering::Relaxed);
+        self.parallel_downloads.store(clamp_parallel(parallel.1), Ordering::Relaxed);
+        let duplicates = std::mem::replace(&mut self.duplicate_config, new.duplicates.normalized());
+        let cache = std::mem::replace(&mut self.media_cache_config, new.media_cache_config);
+        if new_parallel {
+            self.set_parallel_files(parallel.0, parallel.1);
+        }
+        if duplicates != self.duplicate_config {
+            self.set_duplicate_config(self.duplicate_config.clone());
+        }
+        if cache != self.media_cache_config {
+            self.update_media_cache_config(self.media_cache_config.clone());
+        }
+    }
+
+    /// The service looks through all chosen places on its own, so that only the open folder is left
+    /// to do here.
+    fn cache_work_here(&self) -> MediaCacheConfig {
+        let crawl = self.media_cache_config.background_crawl_enabled && !self.service_running;
+        MediaCacheConfig { background_crawl_enabled: crawl, ..self.media_cache_config.clone() }
+    }
+
+    fn duplicate_work_here(&self) -> DuplicateConfig {
+        let background = self.duplicate_config.background && !self.service_running;
+        DuplicateConfig { background, ..self.duplicate_config.clone() }
+    }
+
+    fn set_service_running(&mut self, running: bool) {
+        if self.service_running != running {
+            self.service_running = running;
+            self.media_cache_scheduler.update_config(self.cache_work_here());
+            self.duplicates.set_config(self.duplicate_work_here());
+        }
+    }
+
+    /// Looks every second whether `mrc` has changed something.
+    fn watch_outside_changes(&self) {
+        let paths = self.paths.clone();
+        let tx = self.tx.clone();
+        let notify = self.on_notify.clone();
+        let mut settings_file = FileWatch::new(paths.settings_path());
+        let mut vault = FileWatch::new(paths.vault_path());
+        let mut running = false;
+        self.rt.spawn(async move {
+            while !tx.is_closed() {
+                let service = paths.is_service_running() != running;
+                running ^= service;
+                let (settings, remotes) = (settings_file.has_changed(), vault.has_changed());
+                if settings || remotes || service {
+                    let change = AppMessage::OutsideChange { settings, remotes, service };
+                    Self::emit_from(&tx, &notify, change);
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
+        });
+    }
+
+    fn tell_duplicates_about_remotes(&self) {
+        let online = self.remotes.iter().filter(|r| !self.is_local_storage(&r.name));
+        self.duplicates.set_remotes(online.map(|r| r.name.clone()).collect());
     }
 
     /// The entries as they are listed. Drawing asks for them on every frame, so the last answer is
@@ -726,7 +832,7 @@ impl DesktopAppState {
             .iter()
             .filter(|e| {
                 self.media_cache_config.show_hidden_cache_folders
-                    || !is_hidden_media_cache_folder(e)
+                    || !is_hidden_app_folder(e)
             })
             .filter(|e| q.is_empty() || e.name.to_ascii_lowercase().contains(&q))
             .cloned()
@@ -799,6 +905,8 @@ impl DesktopAppState {
         // Asks the system once, so that the first video opens without a delay.
         self.rt.spawn_blocking(|| RustMediaCompressor.handles_videos());
         self.duplicates.check_daily(std::time::Duration::from_secs(60));
+        self.duplicates.share(device_name());
+        self.watch_outside_changes();
         let backend = Arc::clone(&self.backend);
         let paths = self.paths.clone();
         let tx = self.tx.clone();
@@ -806,29 +914,8 @@ impl DesktopAppState {
         let (uploads, downloads) = (self.parallel_uploads(), self.parallel_downloads());
 
         self.rt.spawn(async move {
-            let existing_seed = match paths.load_seed() {
-                Ok(seed) => seed,
-                Err(err) => {
-                    let text = format!("The key of your vault can't be read: {err}");
-                    Self::emit_from(&tx, &notify, AppMessage::InitFailed(text));
-                    return;
-                }
-            };
-            let vault_path = paths.vault_path().to_string_lossy().into_owned();
-            let local_root = paths.default_local_root.to_string_lossy().into_owned();
-
-            match backend.init(&vault_path, &existing_seed, &local_root).await {
+            match paths.open_vault(backend.as_ref()).await {
                 Ok(init_res) => {
-                    if existing_seed.trim().is_empty() && !init_res.keypair_seed_json.trim().is_empty()
-                    {
-                        if let Err(err) = paths.save_seed(&init_res.keypair_seed_json) {
-                            // Without its key, nothing in the new vault could ever be read again.
-                            let _ = std::fs::remove_file(paths.vault_path());
-                            let text = format!("The key of your vault can't be saved: {err}");
-                            Self::emit_from(&tx, &notify, AppMessage::InitFailed(text));
-                            return;
-                        }
-                    }
                     if let Err(err) = backend.set_transfer_limits(uploads, downloads).await {
                         Self::emit_from(&tx, &notify, AppMessage::Error(err.to_string()));
                     }
@@ -854,7 +941,7 @@ impl DesktopAppState {
                     Self::emit_from(&tx, &notify, AppMessage::TransfersLoaded(transfers));
                 }
                 Err(err) => {
-                    Self::emit_from(&tx, &notify, AppMessage::InitFailed(err.to_string()));
+                    Self::emit_from(&tx, &notify, AppMessage::InitFailed(err));
                 }
             }
         });
@@ -883,6 +970,7 @@ impl DesktopAppState {
                     self.security = security;
                     self.templates = templates;
                     self.remotes = remotes;
+                    self.tell_duplicates_about_remotes();
                     self.current_remote = initial_remote.clone();
                     if !self.remotes.is_empty() {
                         self.load_directory(&initial_remote, "", false);
@@ -895,8 +983,18 @@ impl DesktopAppState {
                 AppMessage::RemotesLoaded(list) => {
                     self.remotes = list;
                     self.leave_removed_remote();
-                    let online = self.remotes.iter().filter(|r| !self.is_local_storage(&r.name));
-                    self.duplicates.set_remotes(online.map(|r| r.name.clone()).collect());
+                    self.tell_duplicates_about_remotes();
+                }
+                AppMessage::OutsideChange { settings, remotes, service } => {
+                    if settings {
+                        self.read_changed_settings();
+                    }
+                    if remotes && !self.is_initializing {
+                        self.refresh_remotes();
+                    }
+                    if service {
+                        self.set_service_running(!self.service_running);
+                    }
                 }
                 AppMessage::DirectoryLoaded {
                     remote,
@@ -1146,6 +1244,11 @@ impl DesktopAppState {
         if changed {
             self.update_cache_pauses();
         }
+        let left_out = self.duplicates.left_out();
+        if left_out != self.duplicate_config.excluded {
+            // Chosen on another device.
+            self.set_duplicate_config(DuplicateConfig { excluded: left_out, ..self.duplicate_config.clone() });
+        }
         changed
     }
 
@@ -1158,7 +1261,8 @@ impl DesktopAppState {
             AppTab::Remotes => self.refresh_remotes(),
             AppTab::Transfers => self.refresh_transfers(),
             AppTab::Settings => self.refresh_remotes(),
-            AppTab::Explorer | AppTab::Duplicates => {}
+            AppTab::Explorer => {}
+            AppTab::Duplicates => self.duplicates.look_for_news(),
         }
     }
 
@@ -1306,8 +1410,7 @@ impl DesktopAppState {
     pub fn update_media_cache_config(&mut self, config: MediaCacheConfig) {
         self.media_cache_config = config.normalized();
         self.persist_settings();
-        self.media_cache_scheduler
-            .update_config(self.media_cache_config.clone());
+        self.media_cache_scheduler.update_config(self.cache_work_here());
         self.duplicates.set_cache_config(self.media_cache_config.clone());
         let remote = self.current_remote.clone();
         let path = self.current_path.clone();
@@ -2223,7 +2326,7 @@ impl DesktopAppState {
     pub fn set_duplicate_config(&mut self, config: DuplicateConfig) {
         self.duplicate_config = config.normalized();
         self.persist_settings();
-        self.duplicates.set_config(self.duplicate_config.clone());
+        self.duplicates.set_config(self.duplicate_work_here());
     }
 
     /// Leaves a folder and everything in it out of the search for duplicates, or not any more.
@@ -3093,7 +3196,7 @@ impl DesktopAppState {
                             Ok(children) => {
                                 let mut sorted = children
                                     .into_iter()
-                                    .filter(|c| !is_hidden_media_cache_folder(c))
+                                    .filter(|c| !is_hidden_app_folder(c))
                                     .collect::<Vec<_>>();
                                 sorted.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
                                 let mut names = LocalNames::default();

@@ -31,12 +31,47 @@ A fast, native Android file explorer powered by an embedded **Go `rclone`** core
   - Finds folders on the same remote with the same pictures, at any depth, also when they are smaller copies or in another format. Shows both folders next to each other, match by match, and deletes the matching pictures or the whole folder on one side.
   - Compares fingerprints of about 200 bytes per picture, which both apps make together with the small copies and keep in `.img/fingerprints/`. Only new pictures are ever read, and only folders with small copies take part.
   - Files on the device never take part, and folders can be left out. Right before deleting, both folders are read again: if anything is different from what was shown, nothing is deleted.
+  - Devices share what they have found, "Keep both" and the folders that are left out, in the hidden folder `.mobile-rclone` on the remote. A check that another device did a short while ago is not done again.
+- **`mrc`, the version for the terminal (Linux)**
+  - Keeps making small copies and checking for duplicates in the background, for example on a server, and has commands for files. See [mrc](#mrc-for-the-terminal).
 - **Stream-as-you-go Media & External Apps**
   - Embedded local HTTP Range server (`127.0.0.1` with per-session random auth token & rclone VFS) serves `206 Partial Content` streams directly to VLC, MPV, MX Player, etc. without downloading the full video first—including through `crypt` remotes.
   - Seekable `ContentProvider` (`ProxyFileDescriptor`) + cache fallback for external PDF/image/document apps.
   - **Android `DocumentsProvider`** exposes all configured remotes natively in Android's system file picker.
 - **Background Transfer Queue**
   - Android Foreground Service with live transfer notifications, speed/progress tracking, and cancellation.
+
+## mrc for the terminal
+
+`mrc` is one file for Linux on x86_64, from Ubuntu 22.04 or Debian 12 on. Install `ffmpeg` too, or only pictures are cached.
+
+```bash
+tar xzf mrc-*-linux-x86_64.tar.gz
+sudo mv mrc /usr/local/bin/
+```
+
+Bring over the remotes, choose what is cached, and have it work in the background:
+
+```bash
+mrc import backup.pqrclone     # made in the app with Remotes > Backup, or an rclone.conf
+mrc cache add drive:Photos
+mrc install                    # starts with the system (systemd)
+```
+
+Remotes with a login in the browser, such as Google Drive, are added in the app and brought over like this.
+
+| Command | What it does |
+| --- | --- |
+| `mrc start`, `stop`, `status`, `logs` | The service in the background, without systemd |
+| `mrc install`, `uninstall` | Has systemd start it, also after a restart. Run it without `sudo` |
+| `mrc cache add`, `remove`, `list` | What is cached: remotes or folders with everything in them |
+| `mrc cache now [folder]` | Looks for new files right away. The service does it every 6 hours |
+| `mrc cache refresh [folder]` | Makes copies that are there again with the current settings |
+| `mrc cache config` | Shows formats, sizes and quality, or changes them, for example `--image-quality 70 --image-size 1920`. `--edit` asks for each one |
+| `mrc duplicates check`, `list`, `config` | Folders with the same pictures. The service checks once a day. `mrc` never deletes any, that is done in the desktop app |
+| `mrc remotes`, `import`, `ls`, `upload`, `download` | Remotes and files |
+
+On a computer with the desktop app, both use the same remotes and settings. While the service runs, the app leaves the work in the background to it.
 
 ## Project Structure
 
@@ -47,6 +82,7 @@ mobile-rclone/
 │   ├── pkg/engine/           # Embedded rclone backend, config manager, HTTP Range server, seekable reader
 │   ├── pkg/oauth/            # Local loopback OAuth2 callback helper
 │   └── android/              # CGO/JNI entrypoint compiled to librclonebridge.so
+├── desktop-rs/               # Desktop app in Rust (egui), and mrc for the terminal (src/mrc)
 ├── app/                      # Android Kotlin + Jetpack Compose application
 ├── scripts/                  # Native cross-compilation & build helper scripts
 └── .github/workflows/        # CI: Go tests, Kotlin unit tests, and APK builds
@@ -66,4 +102,9 @@ mobile-rclone/
 3. Build the debug APK:
    ```bash
    ./gradlew assembleDebug
+   ```
+4. Build the desktop app and `mrc`. `mrc` needs at least the glibc of the system it is built on:
+   ```bash
+   ./scripts/build-appimage.sh
+   ./scripts/build-mrc.sh
    ```
