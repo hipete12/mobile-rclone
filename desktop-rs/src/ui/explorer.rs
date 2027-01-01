@@ -695,6 +695,14 @@ fn render_path(
     }
 }
 
+/// Lets the user choose one or more folders on this computer.
+fn pick_folders() -> Option<Vec<std::path::PathBuf>> {
+    #[cfg(windows)]
+    return crate::ui::folder_dialog::pick_folders();
+    #[cfg(not(windows))]
+    rfd::FileDialog::new().pick_folders()
+}
+
 fn render_add_menu(
     ui: &mut egui::Ui,
     state: &mut DesktopAppState,
@@ -707,7 +715,7 @@ fn render_add_menu(
         }
         if MenuItem::new(icons::FOLDER_OPEN, "Upload folders…").show(ui).clicked() {
             ui.close_menu();
-            if let Some(folders) = rfd::FileDialog::new().pick_folders() {
+            if let Some(folders) = pick_folders() {
                 state.upload_host_paths(folders);
             }
         }
@@ -721,7 +729,7 @@ fn render_add_menu(
         }
         if MenuItem::new(icons::REFRESH, "Update folders (changes only)…").show(ui).on_hover_text(tip).clicked() {
             ui.close_menu();
-            if let Some(folders) = rfd::FileDialog::new().pick_folders() {
+            if let Some(folders) = pick_folders() {
                 state.update_from_host_paths(folders);
             }
         }
