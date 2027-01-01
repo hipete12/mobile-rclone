@@ -3,6 +3,7 @@ package com.mobilerclone.screens
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.semantics.ProgressBarRangeInfo
 import androidx.compose.ui.test.hasProgressBarRangeInfo
+import androidx.compose.ui.test.hasScrollToNodeAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.isRoot
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
@@ -14,8 +15,8 @@ import com.mobilerclone.ui.ExplorerViewMode
 import com.mobilerclone.ui.theme.AppThemeMode
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
-import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Rule
@@ -64,8 +65,12 @@ class ReturnToFolderTest {
 
     private fun name(number: Int) = "%04d.jpg".format(number)
 
-    private fun place(name: String): Rect? =
-        rule.onAllNodes(hasText(name)).fetchSemanticsNodes().firstOrNull()?.boundsInRoot
+    /** Below the top of the list, which itself moves when the bars of the system appear. */
+    private fun place(name: String): Rect? {
+        val list = rule.onAllNodes(hasScrollToNodeAction()).fetchSemanticsNodes().firstOrNull() ?: return null
+        return rule.onAllNodes(hasText(name)).fetchSemanticsNodes().firstOrNull()?.boundsInRoot
+            ?.translate(0f, -list.boundsInRoot.top)
+    }
 
     /** In view, and not cut off by an edge. */
     private fun isWhole(name: String) = rule.onAllNodes(hasText(name)).fetchSemanticsNodes().firstOrNull()
@@ -86,9 +91,15 @@ class ReturnToFolderTest {
         check(isSo()) { "Waited too long until $what" }
     }
 
+    private fun isFileOpen() = state.run { imageViewer != null || videoPlayer != null || editorDoc != null }
+
+    /** The viewer, the player and the editor have the name of one file as their title. */
+    private fun isFolderOnScreen() = rule.onAllNodes(hasText(".jpg", substring = true)).fetchSemanticsNodes().size > 1
+
     private fun back() {
         robot.activity.onBackPressedDispatcher.onBackPressed()
-        robot.settle()
+        assertFalse(isFileOpen())
+        waitUntil("the folder is on the screen again") { isFolderOnScreen() }
     }
 
     private fun staysAfterOpening(name: String) {
@@ -97,13 +108,11 @@ class ReturnToFolderTest {
         val before = place(name)
         assertNotNull(before)
         robot.tap(name)
-        assertTrue(state.run { imageViewer != null || videoPlayer != null || editorDoc != null })
-        assertNull("the folder is not on the screen", place("0488.jpg"))
+        assertTrue(isFileOpen())
+        assertFalse(isFolderOnScreen())
         // As when the large pictures of the viewer need the memory.
         robot.thumbnails.clearMemoryCache()
-        robot.activity.onBackPressedDispatcher.onBackPressed()
-        robot.settle(2)
-        waitUntil("the folder is on the screen again") { place(name) != null }
+        back()
         assertEquals("while the pictures are loading", before, place(name))
         waitForTiles()
         assertEquals(before, place(name))
@@ -154,7 +163,7 @@ class ReturnToFolderTest {
                 back()
                 val at = place(name(far))
                 assertNotNull("grid $grid, $far", at)
-                assertTrue("grid $grid, $far: $at", at!!.height > 0 && at.top > 0)
+                assertTrue("grid $grid, $far: $at", at!!.height > 0 && at.top >= 0)
             }
         }
     }
