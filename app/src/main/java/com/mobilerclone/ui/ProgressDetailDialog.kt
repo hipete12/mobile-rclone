@@ -1,7 +1,6 @@
 package com.mobilerclone.ui
 
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.PaddingValues
@@ -33,6 +32,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -42,7 +42,6 @@ import com.mobilerclone.rclone.TransferJob
 import com.mobilerclone.ui.components.AppCard
 import com.mobilerclone.ui.components.AppDialog
 import com.mobilerclone.ui.components.AppIcons
-import com.mobilerclone.ui.components.AppProgressBar
 import com.mobilerclone.ui.components.BackButton
 import com.mobilerclone.ui.components.DetailRow
 import com.mobilerclone.ui.components.DialogText
@@ -178,29 +177,31 @@ private fun Heading(view: TransferView) {
             StatusBadge(view.status, Modifier.padding(top = 6.dp))
         }
     }
-    AppProgressBar(
+    ProgressRow(
         progress = view.fraction ?: if (view.active) null else 0f,
-        modifier = Modifier.padding(top = 16.dp, bottom = 12.dp),
+        label = view.amount.orEmpty(),
+        value = view.percent.orEmpty(),
+        modifier = Modifier.padding(top = 12.dp, bottom = 10.dp),
         color = view.status.tone.color()
     )
 }
 
-/** Tiles of equal size in full rows, each with a label over its value. */
+/** Low tiles of equal size in full rows, each with its value beside the label. */
 @Composable
 private fun Metrics(cells: List<Pair<String, String?>>) {
     // In the dialog of a wide window the surface is already raised, so the tiles are sunk into it.
     val tile = if (isWide()) MaterialTheme.colorScheme.background else MaterialTheme.colorScheme.surfaceContainer
-    BoxWithConstraints(Modifier.fillMaxWidth()) {
-        val total = maxWidth
-        val spacing = 8.dp
-        fun cellWidth(columns: Int) = (total - spacing * (columns - 1)) / columns
-        val columns = listOf(6, 4, 3, 2).firstOrNull { cells.size % it == 0 && cellWidth(it) >= 128.dp } ?: 1
-        EqualGrid(cells, minCellWidth = cellWidth(columns) - 1.dp, spacing = spacing) { (label, value), modifier ->
-            AppCard(modifier, containerColor = tile, contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp)) {
-                Text(label, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 2)
+    val cellWidth = 136.dp * LocalDensity.current.fontScale.coerceIn(1f, 1.3f)
+    EqualGrid(cells, minCellWidth = cellWidth, spacing = 6.dp) { (label, value), modifier ->
+        AppCard(modifier, containerColor = tile, contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    label, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.weight(1f).padding(end = 8.dp)
+                )
                 Text(
                     value.orEmpty().ifEmpty { "–" },
-                    style = MaterialTheme.typography.titleMedium.tabular(),
+                    style = MaterialTheme.typography.labelLarge.tabular(),
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
@@ -209,13 +210,8 @@ private fun Metrics(cells: List<Pair<String, String?>>) {
     }
 }
 
-/** The numbers of a transfer; one that is over or rests has no speed and time left to show. */
+/** The numbers of a transfer below its bar; one that is over or rests has no speed and time left to show. */
 private fun transferMetrics(view: TransferView, elapsedSeconds: Long, last: Pair<String, String>) = buildList {
-    add("Progress" to view.percent)
-    add(
-        (if (view.total > 0L) "Done of ${RcloneConfigHelper.formatBytes(view.total)}" else "Transferred") to
-            RcloneConfigHelper.formatBytes(view.transferred)
-    )
     if (view.active) {
         add("Speed" to view.speed)
         add("Time left" to view.timeLeft)
@@ -265,13 +261,13 @@ private fun BatchDetail(batch: UploadBatch, controller: MainController, onDismis
             item(key = "summary") {
                 Column {
                     Heading(view)
-                    Metrics(transferMetrics(view, elapsed, "Files done" to "${batch.completedFiles} of ${batch.totalFiles}"))
+                    Metrics(transferMetrics(view, elapsed, "Files" to "${batch.completedFiles} of ${batch.totalFiles}"))
                     batch.cachedCount?.let { count ->
                         ProgressRow(
                             progress = batch.picturesCached.toFloat() / batch.picturesToCache,
                             label = "Pictures cached",
                             value = count,
-                            modifier = Modifier.padding(top = 16.dp)
+                            modifier = Modifier.padding(top = 12.dp)
                         )
                     }
                     if (batch.activeFileName.isNotBlank() && batch.status == UploadBatchStatus.UPLOADING) {
@@ -286,7 +282,7 @@ private fun BatchDetail(batch: UploadBatch, controller: MainController, onDismis
                             style = MaterialTheme.typography.bodyMedium,
                             maxLines = 2,
                             overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.padding(bottom = 8.dp)
+                            modifier = Modifier.padding(bottom = 4.dp)
                         )
                         if (batch.activeFileTotalBytes > 0L) {
                             val fraction = batch.activeFileTransferredBytes.toFloat() / batch.activeFileTotalBytes.toFloat()

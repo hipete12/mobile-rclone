@@ -1,6 +1,7 @@
 package com.mobilerclone.ui.components
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -14,6 +15,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
@@ -42,7 +44,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.semantics.Role
@@ -56,6 +60,7 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.mobilerclone.ui.theme.Dimens
 import com.mobilerclone.ui.theme.appColors
 import com.mobilerclone.ui.theme.tabular
 import kotlin.math.roundToInt
@@ -340,7 +345,7 @@ fun SliderRow(
     Column(modifier.fillMaxWidth()) {
         Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
             Text(label, style = MaterialTheme.typography.labelLarge, color = scheme.onSurface, modifier = Modifier.weight(1f))
-            if (valueField != null) valueField() else {
+            if (valueField == null) {
                 Text(valueText, style = MaterialTheme.typography.labelLarge.tabular(), color = scheme.onSurfaceVariant, maxLines = 1)
             }
         }
@@ -351,28 +356,31 @@ fun SliderRow(
             activeTickColor = Color.Transparent,
             inactiveTickColor = Color.Transparent
         )
-        Slider(
-            value = value,
-            onValueChange = onValueChange,
-            valueRange = valueRange,
-            steps = steps,
-            enabled = enabled,
-            onValueChangeFinished = onValueChangeFinished,
-            colors = colors,
-            modifier = Modifier.semantics { contentDescription = label; stateDescription = valueText },
-            thumb = { Box(Modifier.size(20.dp).clip(androidx.compose.foundation.shape.CircleShape).background(scheme.primary)) },
-            track = { state ->
-                SliderDefaults.Track(
-                    sliderState = state,
-                    modifier = Modifier.heightIn(max = 6.dp),
-                    colors = colors,
-                    enabled = enabled,
-                    drawStopIndicator = null,
-                    thumbTrackGapSize = 0.dp,
-                    trackInsideCornerSize = 0.dp
-                )
-            }
-        )
+        Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
+            Slider(
+                value = value,
+                onValueChange = onValueChange,
+                valueRange = valueRange,
+                steps = steps,
+                enabled = enabled,
+                onValueChangeFinished = onValueChangeFinished,
+                colors = colors,
+                modifier = Modifier.weight(1f).semantics { contentDescription = label; stateDescription = valueText },
+                thumb = { Box(Modifier.size(20.dp).clip(androidx.compose.foundation.shape.CircleShape).background(scheme.primary)) },
+                track = { state ->
+                    SliderDefaults.Track(
+                        sliderState = state,
+                        modifier = Modifier.heightIn(max = 6.dp),
+                        colors = colors,
+                        enabled = enabled,
+                        drawStopIndicator = null,
+                        thumbTrackGapSize = 0.dp,
+                        trackInsideCornerSize = 0.dp
+                    )
+                }
+            )
+            valueField?.invoke()
+        }
         if (error != null) {
             Text(error, style = MaterialTheme.typography.bodySmall, color = scheme.error)
         } else if (warning != null) {
@@ -382,6 +390,42 @@ fun SliderRow(
             Text(help, style = MaterialTheme.typography.bodySmall, color = scheme.onSurfaceVariant)
         }
     }
+}
+
+/** A low box for a short number, beside its slider. */
+@Composable
+private fun NumberBox(
+    value: String,
+    onValueChange: (String) -> Unit,
+    contentDescription: String,
+    isError: Boolean,
+    keyboardOptions: KeyboardOptions,
+    keyboardActions: KeyboardActions
+) {
+    val scheme = MaterialTheme.colorScheme
+    var focused by remember { mutableStateOf(false) }
+    val border = if (isError) scheme.error else if (focused) scheme.primary else Color.Transparent
+    BasicTextField(
+        value = value,
+        onValueChange = onValueChange,
+        modifier = Modifier.width(72.dp).onFocusChanged { focused = it.isFocused }
+            .semantics { this.contentDescription = contentDescription },
+        textStyle = MaterialTheme.typography.bodyLarge.tabular().copy(color = scheme.onSurface, textAlign = TextAlign.Center),
+        singleLine = true,
+        cursorBrush = SolidColor(scheme.primary),
+        keyboardOptions = keyboardOptions,
+        keyboardActions = keyboardActions,
+        decorationBox = { input ->
+            Box(
+                Modifier
+                    .heightIn(min = Dimens.controlHeight)
+                    .background(scheme.surfaceContainerHighest, MaterialTheme.shapes.small)
+                    .border(2.dp, border, MaterialTheme.shapes.small)
+                    .padding(horizontal = 8.dp),
+                contentAlignment = Alignment.Center
+            ) { input() }
+        }
+    )
 }
 
 /** The number in [text], or null when it is not a whole number within [range]. */
@@ -423,13 +467,11 @@ fun NumberRow(
         error = if (number == null) "Enter a whole number from ${range.first} to ${range.last}." else null,
         warning = many.takeIf { position > sliderMax },
         valueField = {
-            AppTextField(
+            NumberBox(
                 value = text,
                 onValueChange = onTextChange,
                 contentDescription = "$label, number",
-                modifier = Modifier.width(88.dp),
                 isError = number == null,
-                textStyle = MaterialTheme.typography.bodyLarge.tabular().copy(textAlign = TextAlign.Center),
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number, imeAction = ImeAction.Done),
                 keyboardActions = KeyboardActions(onDone = { focus.clearFocus() })
             )

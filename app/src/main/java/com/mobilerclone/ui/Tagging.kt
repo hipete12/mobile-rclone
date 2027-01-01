@@ -112,9 +112,15 @@ class Tagging internal constructor(
         if (some.isNotEmpty()) set(some, FAVORITE, on = state.value.tags.share(some, FAVORITE) != TagShare.ALL)
     }
 
+    /** Never takes the star away. True if the file has it now. */
+    fun favorite(entry: FileEntry): Boolean {
+        if (!state.value.tags.isFavorite(entry)) set(listOf(entry), FAVORITE, on = true)
+        return state.value.tags.isFavorite(entry)
+    }
+
     fun toggleFavorite(entry: FileEntry) = toggleFavorite(listOf(entry))
 
-    fun setFilter(filter: TagFilter?) = show { it.copy(filter = filter?.takeIf { f -> f.conditions.isNotEmpty() }) }
+    internal fun setFilter(filter: TagFilter?) = show { it.copy(filter = filter) }
 
     fun sortBy(tag: String?) = show { it.copy(sortBy = tag) }
 
@@ -147,6 +153,13 @@ class Tagging internal constructor(
         visit++
         read.clear()
         saved.clear()
+    }
+
+    /** The tags of a folder that was listed were read already. */
+    internal fun take(folder: String, entries: List<FileEntry>, result: Result<TagTable>) {
+        saved.remove(folder)
+        entries.firstOrNull(::isTagsFile)?.takeIf { result.isSuccess }?.let { read[folder] = it.size to it.modTimeMillis }
+        take(folder, result)
     }
 
     /** Reads the tags of a folder that was listed, if their file is new or has changed. */

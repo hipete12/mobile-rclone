@@ -22,6 +22,7 @@ import com.mobilerclone.rclone.TransferJob
 import com.mobilerclone.rclone.TransferLimits
 import com.mobilerclone.tags.FileMove
 import com.mobilerclone.tags.Place
+import com.mobilerclone.tags.TagFilter
 import com.mobilerclone.tags.TagKeeper
 import com.mobilerclone.tags.TagTable
 import com.mobilerclone.tags.attempt
@@ -374,7 +375,7 @@ class MainController(
 
     /** Everything about the tags of the listed files. */
     val tagging = Tagging(_state, scope, tagKeeper, onKnownTagsChanged)
-    private val subfolderSearch = SubfolderSearch(backend, mediaCacheManager, _state, scope, tagging, maxSubfolderFiles)
+    private val subfolderSearch = SubfolderSearch(backend, mediaCacheManager, _state, scope, tagging, tagKeeper, maxSubfolderFiles)
 
     /** Where a download of the streamed file would be. */
     private var streamedFile: File? = null
@@ -571,6 +572,29 @@ class MainController(
 
     fun stopSubfolderSearch() = subfolderSearch.stop()
 
+    /** Shows only files that fit, in the open folder or also in everything below it. */
+    fun filterByTags(filter: TagFilter?, inSubfolders: Boolean = _state.value.subfolders != null) {
+        val wanted = filter?.takeIf { it.conditions.isNotEmpty() }
+        val view = _state.value.subfolders
+        when {
+            view != null && !inSubfolders -> {
+                showSubfolders(false)
+                tagging.setFilter(wanted)
+            }
+            // Known before the search, so that it only collects these.
+            view == null && inSubfolders && wanted != null -> {
+                tagging.setFilter(wanted)
+                showSubfolders(true)
+            }
+            view == null || view.hasAll || view.filter == wanted -> tagging.setFilter(wanted)
+            else -> {
+                _state.update { it.copy(selectedPaths = emptySet()) }
+                tagging.setFilter(wanted)
+                subfolderSearch.start()
+            }
+        }
+    }
+
     private fun leaveSubfolders() {
         if (_state.value.subfolders == null) return
         subfolderSearch.cancel()
@@ -581,7 +605,7 @@ class MainController(
                 entries = emptyList(),
                 selectedPaths = emptySet(),
                 mixed = it.mixed.copy(count = Int.MAX_VALUE),
-                tags = it.tags.copy(tables = emptyMap(), errors = emptyMap())
+                tags = it.tags.left()
             )
         }
     }

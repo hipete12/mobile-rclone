@@ -7,6 +7,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
@@ -29,6 +30,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarDefaults
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.NavigationRail
@@ -168,7 +170,12 @@ private fun DestinationLabel(destination: Destination) {
 @Composable
 private fun BottomBar(activeTab: AppTab, transfers: Int, onSelectTab: (AppTab) -> Unit) {
     val scheme = MaterialTheme.colorScheme
-    NavigationBar(containerColor = scheme.surface, tonalElevation = 0.dp) {
+    val inset = NavigationBarDefaults.windowInsets.asPaddingValues().calculateBottomPadding()
+    // Lower than the usual 80dp. Large text gets the room that it needs.
+    val labels = 16.dp * (LocalDensity.current.fontScale - 1f).coerceAtLeast(0f)
+    NavigationBar(
+        Modifier.height(Dimens.bottomBarHeight + labels + inset), containerColor = scheme.surface, tonalElevation = 0.dp
+    ) {
         Destination.entries.forEach { destination ->
             val selected = destination.tab == activeTab
             NavigationBarItem(

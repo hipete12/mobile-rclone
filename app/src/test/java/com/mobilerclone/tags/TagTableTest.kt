@@ -99,8 +99,13 @@ class TagTableTest {
         assertEquals("abd", found(both.copy(any = true, onlyKnown = true)))
         val not = TagFilter(listOf(TagCondition("beach", TagTest.HasNot)))
         assertEquals("dn", found(not))
-        assertNull(not.singleTag)
+        assertNull(not.plainTags)
         assertTrue(not.matches(null, "x") && !TagFilter.has("beach").matches(null, "x"))
-        assertEquals("beach", TagFilter.has("beach").singleTag)
+        assertEquals(listOf("beach"), TagFilter.has("beach").plainTags)
+        val two = listOf("beach", "blurry")
+        assertEquals("ab", found(TagFilter.has(two, any = false)))
+        assertEquals("abc", found(TagFilter.has(two, any = true)))
+        assertEquals("beach or blurry", TagFilter.has(two, any = true).label)
+        assertEquals(TagFilter.has("beach"), TagFilter.has(two.take(1), any = true))
     }
 }

@@ -25,6 +25,7 @@ import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasScrollToNodeAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.ComposeTestRule
+import androidx.compose.ui.test.doubleClick
 import androidx.compose.ui.test.longClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performScrollToNode
@@ -154,6 +155,13 @@ class Robot(private val rule: ComposeTestRule, val device: Device) {
             rule.onAllNodes(hasClickAction() and labelled(label)).fetchSemanticsNodes().isNotEmpty()
         }
         tap(checkNotNull(present) { "None of ${labels.toList()} can be tapped" })
+    }
+
+    /** Two taps of a finger, [frames] of the animation that follows are shown. All of it if not given. */
+    fun doubleTap(label: String, frames: Long? = null) {
+        rule.mainClock.autoAdvance = frames == null
+        node(labelled(label), 0).performTouchInput { doubleClick() }
+        if (frames == null) settle() else rule.mainClock.advanceTimeBy(frames * 16)
     }
 
     fun longPress(label: String) {

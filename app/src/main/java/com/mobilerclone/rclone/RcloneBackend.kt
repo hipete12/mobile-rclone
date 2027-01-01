@@ -32,6 +32,13 @@ interface RcloneBackend {
     suspend fun importPqVault(passphrase: String, vaultB64: String, merge: Boolean): Int
 
     suspend fun list(remote: String, path: String): List<FileEntry>
+
+    /**
+     * All folders at and below [path] that have a file called [name], found without listing them one
+     * by one. Null when the storage can't do that. [onSeen] gets how many folders it has told about so
+     * far. Folders of the app itself are left out.
+     */
+    suspend fun findFolders(remote: String, path: String, name: String, onSeen: (Int) -> Unit = {}): List<String>? = null
     suspend fun stat(remote: String, path: String): FileEntry
     suspend fun readText(remote: String, path: String, maxBytes: Long = 4L * 1024 * 1024): String
     suspend fun writeText(remote: String, path: String, content: String)

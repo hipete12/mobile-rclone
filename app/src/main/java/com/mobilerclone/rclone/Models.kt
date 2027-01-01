@@ -154,6 +154,14 @@ data class StreamStatus(
     val size: Long = 0
 )
 
+/** How far a search for folders is. */
+@Serializable
+data class FolderSearchStatus(
+    @SerialName("folders_seen") val foldersSeen: Int = 0,
+    val done: Boolean = false,
+    val folders: List<String> = emptyList()
+)
+
 @Serializable
 data class HandleInfo(
     @SerialName("handle_id") val handleId: Long,

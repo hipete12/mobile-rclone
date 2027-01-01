@@ -26,6 +26,9 @@ private class Cloud(val base: FakeRcloneBackend = FakeRcloneBackend()) : RcloneB
     val lists = mutableListOf<String>()
     var slowMs = 0L
 
+    /** Tells about a whole tree at once, as S3 does. */
+    var listsTrees = false
+
     val files = base.files.getOrPut("cloud") { linkedMapOf() }
 
     fun put(vararg paths: String) = paths.forEach { path ->
@@ -40,6 +43,13 @@ private class Cloud(val base: FakeRcloneBackend = FakeRcloneBackend()) : RcloneB
         delay(slowMs)
         // Every write is a new version of the file.
         return base.list(remote, path).map { if (it.isDir) it else it.copy(modTimeMillis = files[it.path].contentHashCode().toLong()) }
+    }
+
+    override suspend fun findFolders(remote: String, path: String, name: String, onSeen: (Int) -> Unit): List<String>? {
+        if (!listsTrees) return null
+        onSeen(files.count { (file, data) -> data == null && (file == path || file.startsWith("$path/")) })
+        delay(slowMs)
+        return files.keys.filter { it.endsWith("/$name") && it.startsWith("$path/") }.map { it.removeSuffix("/$name") }
     }
 
     override suspend fun writeText(remote: String, path: String, content: String) {
@@ -163,11 +173,11 @@ class TaggingTest {
         // What a filter hides is not selected, copied or deleted.
         phone.setSortOrder(SortOrder.NAME_ASC)
         phone.selectAllVisible()
-        phone.tagging.setFilter(TagFilter.has("beach"))
+        phone.filterByTags(TagFilter.has("beach"))
         assertEquals(listOf("a.jpg", "b.jpg", "c.jpg"), phone.shown)
         assertEquals(5, phone.now.run { filesWithoutTagFilter + entries.count { it.isDir } })
         assertEquals(setOf("a.jpg", "b.jpg", "c.jpg"), phone.now.selectedPaths)
-        phone.tagging.setFilter(TagFilter(listOf(TagCondition("beach", TagTest.Above(0.8)), TagCondition("blurry", TagTest.Below(0.3)))))
+        phone.filterByTags(TagFilter(listOf(TagCondition("beach", TagTest.Above(0.8)), TagCondition("blurry", TagTest.Below(0.3)))))
         assertEquals(listOf("c.jpg"), phone.shown)
         phone.copySelectionToClipboard(ClipboardMode.COPY)
         assertEquals(listOf("c.jpg"), phone.now.clipboard!!.items.map { it.entry.name })
@@ -254,13 +264,13 @@ class TaggingTest {
         assertFalse("Other" in cloud.lists.drop(3))
 
         // All favorites of the tree.
-        phone.tagging.setFilter(TagFilter.has("favorite"))
+        phone.filterByTags(TagFilter.has("favorite"))
         assertEquals(listOf("Top/a/same.jpg"), paths())
         phone.tagging.toggleFavorite(phone.now.entries.first { it.path == "Top/B/1.jpg" })
         advanceUntilIdle()
         assertEquals(listOf("Top/a/same.jpg", "Top/B/1.jpg"), paths())
         assertEquals("file,favorite\n1.jpg,1\n", cloud.tags("Top/B"))
-        phone.tagging.setFilter(null)
+        phone.filterByTags(null)
 
         // Random, and by folder again.
         val mixed = List(20) { phone.setSortOrder(SortOrder.RANDOM); paths() }
@@ -295,6 +305,71 @@ class TaggingTest {
         advanceUntilIdle()
         assertEquals(setOf("B", "a", "Empty", "z.jpg"), phone.shown.toSet())
         phone.dispose()
+    }
+
+    @Test
+    fun `a tag can be searched for in a whole tree`() = runTest {
+        for (listsTrees in listOf(false, true)) {
+            val cloud = Cloud().apply {
+                repeat(20) { folder -> repeat(5) { put("T/0/%02d/$it.jpg".format(folder)) } }
+                put("T/A/1.jpg", "T/A/in/3.jpg", "T/b/4.jpg", "T/b/5.mp4", "T/b/n.txt", "T/c/6.jpg", "U/7.jpg")
+                files["T/A/in/.tags.csv"] = "file,beach,night\n3.jpg,1,1\n".toByteArray()
+                files["T/b/.tags.csv"] = "file,beach,night\n4.jpg,1,0\n5.mp4,,1\nn.txt,1,1\n".toByteArray()
+                this.listsTrees = listsTrees
+            }
+            val phone = device(cloud, "T", max = 12)
+            fun paths() = phone.now.visibleEntries.map { it.path }
+
+            // The tag is chosen before anything below is loaded. The limit is only for what fits.
+            cloud.lists.clear()
+            phone.filterByTags(TagFilter.has("beach"), inSubfolders = true)
+            advanceUntilIdle()
+            assertEquals(listOf("T/A/in/3.jpg", "T/b/4.jpg"), paths())
+            assertEquals(2, phone.now.entries.size)
+            assertTrue(phone.now.subfolders!!.run { !isFull && !isRunning && folderCount == 26 })
+            assertEquals(if (listsTrees) 2 else 26, cloud.lists.size)
+            assertEquals(ExplorerViewMode.GRID, phone.now.viewMode)
+
+            // Another filter is another search. All of the tags, or any of them.
+            phone.filterByTags(TagFilter.has(listOf("beach", "night"), any = false))
+            advanceUntilIdle()
+            assertEquals(listOf("T/A/in/3.jpg"), paths())
+            phone.filterByTags(TagFilter.has(listOf("beach", "night"), any = true))
+            advanceUntilIdle()
+            assertEquals(listOf("T/A/in/3.jpg", "T/b/4.jpg", "T/b/5.mp4"), paths())
+
+            // A change reads only the folders that it is about.
+            cloud.lists.clear()
+            phone.deleteEntries(phone.now.entries.filter { it.path == "T/b/4.jpg" })
+            advanceUntilIdle()
+            assertEquals(listOf("T/A/in/3.jpg", "T/b/5.mp4"), paths())
+            assertTrue("${cloud.lists}", cloud.lists.toSet() == if (listsTrees) setOf("T/b") else setOf("T", "T/b"))
+
+            // Files without tags fit too, so every folder is read.
+            phone.filterByTags(TagFilter(listOf(TagCondition("night", TagTest.HasNot))))
+            advanceUntilIdle()
+            assertTrue(phone.now.subfolders!!.isFull)
+
+            // Back in the folder, nothing is filtered.
+            phone.showSubfolders(false)
+            advanceUntilIdle()
+            assertNull(phone.now.tags.filter)
+            assertEquals(setOf("0", "A", "b", "c"), phone.shown.toSet())
+
+            // A search can be stopped while the storage is still asked.
+            cloud.slowMs = 1000
+            phone.filterByTags(TagFilter.has("beach"), inSubfolders = true)
+            advanceTimeBy(500)
+            phone.stopSubfolderSearch()
+            advanceUntilIdle()
+            assertTrue(phone.now.subfolders!!.run { wasStopped && !isRunning })
+            assertTrue(phone.now.entries.isEmpty())
+            phone.filterByTags(TagFilter.has("night"), inSubfolders = false)
+            advanceUntilIdle()
+            assertNull(phone.now.subfolders)
+            assertEquals("night", phone.now.tags.filter!!.label)
+            phone.dispose()
+        }
     }
 
     @Test
