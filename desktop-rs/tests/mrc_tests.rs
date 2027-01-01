@@ -240,6 +240,18 @@ async fn duplicates_are_shared_between_computers() {
         finder.set_remotes(vec!["mine".to_string()]);
         finder
     };
+    // The encrypted backup of the app brings its remotes to another computer, but not its files.
+    let backup = app.path().join("backup.pqrclone");
+    std::fs::write(&backup, backend.export_pq_vault("right").await.unwrap()).unwrap();
+    let new = Computer::new();
+    let file = backup.to_str().unwrap();
+    assert!(new.fails(&["import", file]).contains("MRC_PASSPHRASE"));
+    assert!(!new.run_with(&["import", file], Some("wrong")).0);
+    let (ok, text) = new.run_with(&["import", file], Some("right"));
+    assert!(ok && text.contains("mine:") && text.contains("webdav"), "{text}");
+    let list = new.ok(&["ls", "local:"]);
+    assert!(list.contains("data/"), "the files of this computer: {list}");
+
     // A folder that is gone in the meantime is not listed.
     std::fs::remove_dir_all(cloud.root.join("Photos/Third")).unwrap();
     let here = finder("duplicates", vec![]);

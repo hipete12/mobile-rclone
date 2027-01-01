@@ -25,9 +25,17 @@ impl Computer {
     }
 
     pub fn run(&self, args: &[&str]) -> (bool, String) {
+        self.run_with(args, None)
+    }
+
+    pub fn run_with(&self, args: &[&str], passphrase: Option<&str>) -> (bool, String) {
         let mut command = Command::new(env!("CARGO_BIN_EXE_mrc"));
         command.arg("--data-dir").arg(self.dir.path()).args(args);
         command.env("HOME", self.dir.path()).env("TZ", "UTC");
+        command.stdin(std::process::Stdio::null()).env_remove("MRC_PASSPHRASE");
+        if let Some(passphrase) = passphrase {
+            command.env("MRC_PASSPHRASE", passphrase);
+        }
         let out = command.output().unwrap();
         let text = [out.stdout, out.stderr].concat();
         (out.status.success(), String::from_utf8(text).unwrap())
