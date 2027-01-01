@@ -23,7 +23,6 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.lazy.staggeredgrid.LazyStaggeredGridState
 import androidx.compose.foundation.lazy.staggeredgrid.LazyVerticalStaggeredGrid
 import androidx.compose.foundation.lazy.staggeredgrid.StaggeredGridCells
 import androidx.compose.foundation.lazy.staggeredgrid.StaggeredGridItemSpan
@@ -40,6 +39,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
@@ -82,7 +82,7 @@ import com.mobilerclone.ui.theme.appColors
 internal fun FileGrid(
     state: MainUiState,
     entries: List<FileEntry>,
-    gridState: LazyStaggeredGridState,
+    scroll: FolderScroll,
     fullScreen: Boolean,
     thumbnailCache: ImageThumbnailCache,
     controller: MainController,
@@ -98,6 +98,11 @@ internal fun FileGrid(
                 (RcloneConfigHelper.isVideoEntry(it) && cachedThumbPath(manifest, state.currentPath, it) != null)
         }
     }
+    // Before it is drawn for the first time. The header is the first item, if there is one.
+    DisposableEffect(scroll) {
+        scroll.showViewedInGrid(media, first = if (fullScreen) 0 else 1)
+        onDispose {}
+    }
     val spacing = config.spacingDp.dp
     val side = if (fullScreen) spacing else Dimens.gutter
 
@@ -110,7 +115,7 @@ internal fun FileGrid(
 
         LazyVerticalStaggeredGrid(
             columns = StaggeredGridCells.Fixed(config.columns),
-            state = gridState,
+            state = scroll.grid,
             modifier = Modifier.fillMaxSize(),
             contentPadding = PaddingValues(
                 start = side, end = side, top = if (fullScreen) spacing else 0.dp, bottom = bottomPadding
@@ -124,7 +129,7 @@ internal fun FileGrid(
                 }
             }
             items(media, key = { "${state.currentRemote}:${it.path}" }, contentType = { "media" }) { entry ->
-                MediaTile(state, entry, config, tileWidth, thumbnailCache, controller, actions)
+                MediaTile(state, entry, config, tileWidth, scroll.tileRatios, thumbnailCache, controller, actions)
             }
             if (media.isNotEmpty() && others.isNotEmpty()) {
                 item(span = StaggeredGridItemSpan.FullLine, key = "others_header") {
@@ -272,6 +277,7 @@ private fun MediaTile(
     entry: FileEntry,
     config: GridViewConfig,
     width: Dp,
+    ratios: MutableMap<String, Float>,
     thumbnailCache: ImageThumbnailCache,
     controller: MainController,
     actions: FileActions
@@ -292,7 +298,9 @@ private fun MediaTile(
         thumbnailCache, state.currentRemote, entry, targetPx, cachedThumbPath(manifest, state.currentPath, entry)
     )
     val bitmap = (thumbnail as? ThumbnailState.Loaded)?.bitmap
-    val ratio = bitmap?.let { (it.width.coerceAtLeast(1).toFloat() / it.height.coerceAtLeast(1)).coerceIn(0.25f, 4f) } ?: 1f
+    val ratio = bitmap?.let { (it.width.coerceAtLeast(1).toFloat() / it.height.coerceAtLeast(1)).coerceIn(0.25f, 4f) }
+        ?.also { ratios[entry.path] = it }
+        ?: ratios[entry.path] ?: 1f
 
     // A narrow tile has room for the name only, and a very narrow one not even for that.
     val textScale = LocalDensity.current.fontScale

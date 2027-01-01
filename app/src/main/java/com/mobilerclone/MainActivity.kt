@@ -24,6 +24,7 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -57,6 +58,7 @@ import com.mobilerclone.ui.TextEditorScreen
 import com.mobilerclone.ui.SettingsScreen
 import com.mobilerclone.ui.TransfersScreen
 import com.mobilerclone.ui.UiEvent
+import com.mobilerclone.ui.explorer.rememberFolderScroll
 import com.mobilerclone.ui.theme.AppThemeMode
 import com.mobilerclone.ui.theme.MobileRcloneTheme
 import com.mobilerclone.ui.video.VideoPlayerScreen
@@ -589,12 +591,15 @@ internal fun MobileRcloneRoot(
         return
     }
 
+    val folderScroll = rememberFolderScroll(state)
+
     state.videoPlayer?.let { video ->
         VideoPlayerScreen(video, controller)
         return
     }
 
     state.imageViewer?.let { viewer ->
+        SideEffect { folderScroll.onViewer(viewer) }
         ImageViewerScreen(
             viewer = viewer,
             state = state,
@@ -639,6 +644,7 @@ internal fun MobileRcloneRoot(
                 state = state,
                 controller = controller,
                 thumbnailCache = thumbnailCache,
+                scroll = folderScroll,
                 needsStoragePermission = !hasAllFilesPermission(),
                 onRequestStoragePermission = requestAllFilesPermission,
                 onPickUploadFiles = { uploadFilesLauncher.launch(arrayOf("*/*")) },

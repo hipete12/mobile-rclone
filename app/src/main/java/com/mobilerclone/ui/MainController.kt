@@ -147,6 +147,8 @@ data class MainUiState(
     val currentRemote: String = "local",
     val currentPath: String = "",
     val entries: List<FileEntry> = emptyList(),
+    /** Remote and path of the folder that was loaded last. [entries] are its files, if there are any. */
+    val shownFolder: Pair<String, String>? = null,
     val searchQuery: String = "",
     val sortOrder: SortOrder = SortOrder.NAME_ASC,
     val viewMode: ExplorerViewMode = ExplorerViewMode.LIST,
@@ -310,8 +312,6 @@ class MainController(
     /** Counts the times a folder was loaded. An answer that comes after the next question is not shown. */
     private var folderLoads = 0
 
-    /** The remote and folder of the files in the state. */
-    private var shownFolder: Pair<String, String>? = null
 
     private val _events = MutableSharedFlow<UiEvent>(extraBufferCapacity = 16)
     val events: SharedFlow<UiEvent> = _events.asSharedFlow()
@@ -707,10 +707,10 @@ class MainController(
                     val fastManifest = mediaCacheManager?.loadExistingManifestFast(remote, path, items)
                         ?: MediaCacheManifest()
                     if (load != folderLoads || !isOpen()) return false
-                    shownFolder = remote to path
                     _state.update {
                         it.copy(
                             entries = items,
+                            shownFolder = remote to path,
                             isLoadingFiles = false
                         ).withManifest(fastManifest)
                     }
@@ -724,7 +724,7 @@ class MainController(
                     _state.update {
                         it.copy(
                             // Never the files of the folder before under the name of this one.
-                            entries = if (shownFolder == remote to path) it.entries else emptyList(),
+                            entries = if (it.shownFolder == remote to path) it.entries else emptyList(),
                             isLoadingFiles = false,
                             errorMessage = err.message ?: "Failed to list $remote:$path"
                         )
