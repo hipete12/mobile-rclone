@@ -354,7 +354,7 @@ impl Shared {
                 if let Some(entries) = &entries {
                     st.enqueue_children(&task, entries);
                     if task.thorough {
-                        if let Planned::Done(FolderCacheStatus { last_error: None, read_only_skipped: false, .. }) = &planned {
+                        if let Planned::Done(FolderCacheStatus { last_error: None, refusal: None, .. }) = &planned {
                             st.complete.insert(task.key(), look_of(entries));
                         }
                     }

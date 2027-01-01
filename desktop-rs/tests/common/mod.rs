@@ -24,6 +24,8 @@ pub struct InMemoryRemote {
     pub files: HashMap<String, (Vec<u8>, i64)>,
     pub dirs: std::collections::HashSet<String>,
     pub read_only_remotes: std::collections::HashSet<String>,
+    /// What uploads to paths with this beginning are answered with.
+    pub upload_errors: HashMap<String, String>,
     pub download_calls: AtomicUsize,
     pub stream_calls: AtomicUsize,
 }
@@ -305,6 +307,9 @@ impl RcloneBackend for FakeBackend {
         let mut st = self.state.lock().unwrap();
         if st.read_only_remotes.contains(remote) {
             return Err(BackendError::Remote("403 permission denied: read-only".to_string()));
+        }
+        if let Some((_, error)) = st.upload_errors.iter().find(|(start, _)| path.starts_with(*start)) {
+            return Err(BackendError::Remote(error.clone()));
         }
         st.put_file(remote, path, bytes, modified);
         Ok(())

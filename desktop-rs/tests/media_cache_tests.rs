@@ -10,6 +10,7 @@ use mobile_rclone_desktop::models::{
     BackgroundCacheStatus, CacheLocation, CachePause, CachedMediaEntry, DesktopBatchItem,
     DesktopTransferBatch, FileEntry, ImageCompressionAlgorithm, MediaCacheConfig, MediaCacheManifest,
     TransferBatchDirection, TransferBatchItemStatus, TransferBatchStatus, VideoCompressionAlgorithm,
+    WriteRefusal,
 };
 use mobile_rclone_desktop::thumbnail_cache::{resolve_safe_local_file, ThumbnailCache};
 mod common;
@@ -294,7 +295,7 @@ async fn oversized_video_uses_http_stream_poster_without_full_download_and_read_
     assert!(*compressor.last_poster_was_http.lock().unwrap());
     assert_eq!(compressor.video_calls.load(Ordering::SeqCst), 0);
 
-    // Read-only remote marks itself read_only_skipped
+    // Read-only remote is left alone
     let ro_entries = backend.list("ro_remote", "pics").await.unwrap();
     let ro_status = mgr
         .sync_folder(
@@ -308,7 +309,7 @@ async fn oversized_video_uses_http_stream_poster_without_full_download_and_read_
             |_| {},
         )
         .await;
-    assert!(ro_status.read_only_skipped);
+    assert_eq!(ro_status.refusal, Some(WriteRefusal::NotAllowed));
     assert_eq!(backend.state.lock().unwrap().download_calls.load(Ordering::SeqCst), 0);
 }
 
@@ -1612,4 +1613,55 @@ fn only_pictures_that_get_a_copy_are_counted() {
     batch.direction = TransferBatchDirection::Download;
     batch.count_copies(&copies, &caching(), true);
     assert_eq!(batch.cached_label(), None);
+}
+
+/// Errors with "403" in them used to make the whole storage count as read-only.
+#[tokio::test]
+async fn passing_errors_and_one_closed_folder_do_not_make_a_storage_read_only() {
+    let backend = Arc::new(FakeBackend::new());
+    let compressor = Arc::new(StubCompressor::default());
+    let work = TempDir::new().unwrap();
+    {
+        let mut st = backend.state.lock().unwrap();
+        for path in ["busy/a.jpg", "slow/IMG_20240403.jpg", "shared/b.jpg", "mine/c.jpg"] {
+            st.put_file("cloud", path, vec![1; 100], 1_700_000_000_000);
+        }
+        let errors = [
+            ("busy/", "googleapi: Error 403: User Rate Limit Exceeded., userRateLimitExceeded"),
+            ("slow/", "slow/.img/IMG_20240403.jpg.webp: i/o timeout"),
+            ("shared/", "googleapi: Error 403: The user does not have sufficient permissions for this file."),
+        ];
+        st.upload_errors = errors.map(|(start, error)| (start.to_string(), error.to_string())).into();
+    }
+    let manager = FolderMediaCacheManager::new(
+        Arc::clone(&backend) as Arc<dyn RcloneBackend>,
+        Arc::clone(&compressor) as Arc<dyn MediaCompressionEngine>,
+        work.path(),
+        None,
+    );
+    let sync = |folder: &'static str| {
+        let (backend, manager) = (&backend, &manager);
+        async move {
+            let entries = backend.list("cloud", folder).await.unwrap();
+            let stop = Arc::new(AtomicBool::new(false));
+            manager.sync_folder("cloud", folder, &entries, &caching(), false, stop, |_| {}, |_| {}).await
+        }
+    };
+    for folder in ["busy", "slow"] {
+        let status = sync(folder).await;
+        assert_eq!(status.refusal, None, "{folder}");
+        assert!(status.last_error.is_some(), "{folder}");
+    }
+    assert_eq!(sync("shared").await.refusal, Some(WriteRefusal::NotAllowed));
+    // Nothing is downloaded for it again, and the other folders go on.
+    let before = downloads(&backend);
+    assert_eq!(sync("shared").await.refusal, Some(WriteRefusal::NotAllowed));
+    assert_eq!(downloads(&backend), before);
+    let mine = sync("mine").await;
+    assert_eq!((mine.refusal, mine.cached_item_count), (None, 1));
+    // The storage answers again.
+    backend.state.lock().unwrap().upload_errors.clear();
+    for folder in ["busy", "slow"] {
+        assert_eq!(sync(folder).await.cached_item_count, 1, "{folder}");
+    }
 }

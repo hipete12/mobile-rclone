@@ -26,9 +26,13 @@ use uuid::Uuid;
 
 mod prints;
 mod work_queue;
+mod write_refusals;
 
 pub use prints::FolderPrints;
+use crate::helpers::parent_path;
+use crate::models::WriteRefusal;
 use work_queue::{WorkQueue, PICK_ANY_EVERY};
+use write_refusals::WriteRefusals;
 pub use crate::cache_scheduler::PriorityMediaCacheScheduler;
 
 #[derive(Debug, Clone)]
@@ -754,7 +758,7 @@ pub struct FolderMediaCacheManager {
     local_storage_root: Option<PathBuf>,
     folder_locks: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
     manifests: Mutex<HashMap<String, MediaCacheManifest>>,
-    read_only_remotes: Mutex<HashSet<String>>,
+    refusals: Mutex<WriteRefusals>,
     failed: Mutex<FailedFiles>,
     /// Fingerprints of new copies by folder, until they are saved together with the manifest.
     new_prints: Mutex<HashMap<String, BTreeMap<String, PrintRecord>>>,
@@ -790,7 +794,7 @@ impl FolderMediaCacheManager {
             local_storage_root,
             folder_locks: Mutex::new(HashMap::new()),
             manifests: Mutex::new(HashMap::new()),
-            read_only_remotes: Mutex::new(HashSet::new()),
+            refusals: Mutex::default(),
             failed: Mutex::new(FailedFiles::load(work_root.join("media_cache_failed.json"))),
             new_prints: Mutex::new(HashMap::new()),
             local_copies: Mutex::default(),
@@ -815,11 +819,14 @@ impl FolderMediaCacheManager {
         Arc::clone(&self.backend)
     }
 
-    pub fn is_remote_read_only(&self, remote: &str) -> bool {
-        self.read_only_remotes
-            .lock()
-            .map(|ro| ro.contains(remote))
-            .unwrap_or(false)
+    fn refusal(&self, remote: &str, folder: &str) -> Option<WriteRefusal> {
+        self.refusals.lock().unwrap().find(remote, folder, Instant::now())
+    }
+
+    /// Notes whether writing the copy of a file into `.img` was refused.
+    fn note_write(&self, folder: &OpenFolder<'_>, name: &str, error: &str) {
+        let mut refusals = self.refusals.lock().unwrap();
+        refusals.failed(folder.remote, &parent_path(folder.cache_dir), name, error, Instant::now());
     }
 
     /// True when the remote keeps its files on this device, under whatever name. Such files are
@@ -967,12 +974,12 @@ impl FolderMediaCacheManager {
             return Planned::Done(nothing);
         }
         if retry {
-            self.read_only_remotes.lock().unwrap().remove(remote);
+            self.refusals.lock().unwrap().forget(remote);
             self.failed.lock().unwrap().forget_folder(remote, &clean);
         }
-        if self.is_remote_read_only(remote) {
+        if let Some(refusal) = self.refusal(remote, &clean) {
             return Planned::Done(FolderCacheStatus {
-                read_only_skipped: true,
+                refusal: Some(refusal),
                 ..nothing
             });
         }
@@ -1095,9 +1102,6 @@ impl FolderMediaCacheManager {
         // Before anything is downloaded, to notice a read-only storage.
         if let (Some(entry), Some(_permit)) = (&plan.first_media, run.may_write().await) {
             if let Err(CacheError::Storage(err)) = self.create_cache_dir(&folder, entry).await {
-                if Self::is_likely_read_only_error(&err) {
-                    self.read_only_remotes.lock().unwrap().insert(remote.to_string());
-                }
                 last_error = Some(err);
             }
         }
@@ -1152,7 +1156,7 @@ impl FolderMediaCacheManager {
                 let (folder, cfg, run) = (&folder, &cfg, &run);
                 running.push(async move {
                     let _slot = self.jobs.acquire().await;
-                    if stop.load(Ordering::Relaxed) || run.is_revoked() || self.is_remote_read_only(remote) {
+                    if stop.load(Ordering::Relaxed) || run.is_revoked() || self.refusal(remote, path).is_some() {
                         return (entry, None);
                     }
                     // The image viewer may have cached this file in the meantime.
@@ -1179,12 +1183,7 @@ impl FolderMediaCacheManager {
                     last_error = Some(format!("{}: {}", entry.name, err));
                 }
                 Some(Err(CacheError::Storage(err))) => {
-                    if Self::is_likely_read_only_error(&err) {
-                        self.read_only_remotes.lock().unwrap().insert(remote.to_string());
-                        last_error = Some(err);
-                    } else {
-                        last_error = Some(format!("{}: {}", entry.name, err));
-                    }
+                    last_error = Some(format!("{}: {}", entry.name, err));
                 }
             }
             processed += 1;
@@ -1209,7 +1208,7 @@ impl FolderMediaCacheManager {
             self.manifests.lock().unwrap().remove(&key);
         }
         let mut status = status(processed, false, last_error);
-        status.read_only_skipped = self.is_remote_read_only(remote);
+        status.refusal = self.refusal(remote, path);
         on_progress(status.clone());
         RunOutcome { left: total - processed, moved, status }
     }
@@ -1405,7 +1404,7 @@ impl FolderMediaCacheManager {
         if entry.is_dir
             || !is_image_entry(entry)
             || is_inside_media_cache_path(&clean)
-            || self.is_remote_read_only(remote)
+            || self.refusal(remote, &clean).is_some()
             || !self.may_cache(&cfg, remote, &clean).await
         {
             return None;
@@ -1434,10 +1433,6 @@ impl FolderMediaCacheManager {
                 on_manifest(self.remember(&key, &entry.name, record.clone()));
                 self.save_manifest(&folder, &key, &[], Some(entry)).await;
                 Some(record)
-            }
-            Err(CacheError::Storage(err)) if Self::is_likely_read_only_error(&err) => {
-                self.read_only_remotes.lock().unwrap().insert(remote.to_string());
-                None
             }
             _ => None,
         }
@@ -1592,7 +1587,10 @@ impl FolderMediaCacheManager {
             .created
             .get_or_try_init(|| async {
                 let made = self.backend.mkdir(folder.remote, folder.cache_dir).await;
-                made.map_err(|e| CacheError::Storage(e.to_string()))
+                made.map_err(|e| {
+                    self.note_write(folder, &entry.name, &e.to_string());
+                    CacheError::Storage(e.to_string())
+                })
             })
             .await?;
         Ok(())
@@ -1610,10 +1608,12 @@ impl FolderMediaCacheManager {
         self.create_cache_dir(folder, entry).await?;
         let dest = join_path(folder.cache_dir, name);
         folder.stored.lock().unwrap().insert(name.to_string());
-        self.backend
-            .upload_local(&copy.to_string_lossy(), folder.remote, &dest)
-            .await
-            .map_err(|e| CacheError::Storage(e.to_string()))
+        if let Err(e) = self.backend.upload_local(&copy.to_string_lossy(), folder.remote, &dest).await {
+            self.note_write(folder, name, &e.to_string());
+            return Err(CacheError::Storage(e.to_string()));
+        }
+        self.refusals.lock().unwrap().worked(folder.remote, &parent_path(folder.cache_dir), Instant::now());
+        Ok(())
     }
 
     /// Deletes older copies of a file that the new one does not overwrite, such as another format.
@@ -1909,19 +1909,6 @@ impl FolderMediaCacheManager {
 
         FolderCacheDiff { to_process, up_to_date, adopted, orphan_cache_files, removed_source_names }
     }
-
-    pub fn is_likely_read_only_error(msg: &str) -> bool {
-        let l = msg.to_ascii_lowercase();
-        l.contains("read-only")
-            || l.contains("readonly")
-            || l.contains("read only")
-            || l.contains("permission denied")
-            || l.contains("access denied")
-            || l.contains("method not allowed")
-            || l.contains("not supported")
-            || l.contains("403")
-            || l.contains("405")
-    }
 }
 
 /// The storage answered, and there is no such file or folder.
@@ -2018,7 +2005,7 @@ fn build_status(
         cached_item_count: manifest.entries.len(),
         total_original_bytes: records().map(|e| e.source_size).sum(),
         total_cached_bytes: records().map(|e| e.cached_size + e.poster_size).sum(),
-        read_only_skipped: false,
+        refusal: None,
         last_error,
     }
 }

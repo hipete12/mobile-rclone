@@ -140,19 +140,19 @@ private fun cacheActivity(state: MainUiState, controller: MainController, onOpen
         )
     }
     // Nothing is being done, so the line tells what the open folder has.
-    val status = state.folderCacheStatus?.takeIf { !it.isSyncing && (it.cachedItemCount > 0 || it.readOnlySkipped) }
+    val status = state.folderCacheStatus?.takeIf { !it.isSyncing && (it.cachedItemCount > 0 || it.refusal != null) }
         ?: return null
     return Activity(
         Icons.Outlined.PhotoLibrary,
         folderCacheText(status),
-        tone = if (status.readOnlySkipped) Tone.WARN else Tone.NEUTRAL,
+        tone = if (status.refusal != null) Tone.WARN else Tone.NEUTRAL,
         onClick = open,
         button = "Options" to onOpenMediaCache
     )
 }
 
 private fun folderCacheText(status: FolderCacheStatus): String = when {
-    status.readOnlySkipped -> "Not cached, this storage is read-only"
+    status.refusal != null -> "No new copies, ${status.refusal.label}"
     else -> "${counted(status.cachedItemCount, "file")} cached (${RcloneConfigHelper.formatBytes(status.totalCachedBytes)}), " +
         "saves about ${RcloneConfigHelper.formatBytes(status.savedBytes)} per view"
 }

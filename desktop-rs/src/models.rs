@@ -867,13 +867,30 @@ pub struct FolderCacheStatus {
     pub cached_item_count: usize,
     pub total_original_bytes: i64,
     pub total_cached_bytes: i64,
-    pub read_only_skipped: bool,
+    /// Nothing can be written here at the moment.
+    pub refusal: Option<WriteRefusal>,
     pub last_error: Option<String>,
 }
 
 impl FolderCacheStatus {
     pub fn saved_bytes(&self) -> i64 {
         (self.total_original_bytes - self.total_cached_bytes).max(0)
+    }
+}
+
+/// Why a storage takes no small copies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WriteRefusal {
+    NotAllowed,
+    Full,
+}
+
+impl WriteRefusal {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::NotAllowed => "writing is not allowed here",
+            Self::Full => "this storage is full",
+        }
     }
 }
 

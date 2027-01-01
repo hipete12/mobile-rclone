@@ -895,7 +895,7 @@ fn render_explorer_banners(
     let folder_cache = state
         .folder_cache_status
         .clone()
-        .filter(|s| cache_on && !s.is_syncing && (s.cached_item_count > 0 || s.read_only_skipped));
+        .filter(|s| cache_on && !s.is_syncing && (s.cached_item_count > 0 || s.refusal.is_some()));
     let background = state.background_cache_status.clone();
     let show_progress = cache_on && background.is_visible();
     if batch.is_none() && stream.is_none() && folder_cache.is_none() && !show_progress {
@@ -1000,8 +1000,8 @@ fn render_explorer_banners(
             );
             open_detail |= details || clicked;
         } else if let Some(status) = folder_cache {
-            let (tone, icon, title) = if status.read_only_skipped {
-                let title = "Media cache skipped: this storage is read-only".to_string();
+            let (tone, icon, title) = if let Some(refusal) = status.refusal {
+                let title = format!("No new copies, {}", refusal.label());
                 (Tone::Warn, icons::WARNING, title)
             } else {
                 let title = format!(

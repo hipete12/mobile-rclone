@@ -48,6 +48,8 @@ class FolderMediaCacheManagerTest {
         val modTimes = linkedMapOf<String, Long>()
         val downloadCalls: MutableList<String> = Collections.synchronizedList(mutableListOf())
         val uploadCalls: MutableList<String> = Collections.synchronizedList(mutableListOf())
+        /** What uploads to paths with this beginning are answered with. */
+        var uploadErrors: Map<String, String> = emptyMap()
         val streamRegistered = mutableListOf<String>()
         val streamRevoked = mutableListOf<String>()
 
@@ -143,6 +145,7 @@ class FolderMediaCacheManagerTest {
 
         override suspend fun uploadLocal(localPath: String, remote: String, path: String) {
             if (remote == readOnlyRemote) throw RcloneException("403 Permission denied: read-only remote")
+            uploadErrors.entries.firstOrNull { path.startsWith(it.key) }?.let { throw RcloneException(it.value) }
             uploadCalls += "$remote:$path"
             val file = File(localPath)
             val bytes = file.readBytes()
@@ -392,6 +395,45 @@ class FolderMediaCacheManagerTest {
         }
     }
 
+    /** Errors with "403" in them used to make the whole storage count as read-only. */
+    @Test
+    fun passingErrorsAndOneClosedFolderDoNotMakeAStorageReadOnly() = runBlocking {
+        val workRoot = Files.createTempDirectory("folder_cache_refused").toFile()
+        try {
+            val backend = MockMediaBackend()
+            val manager = FolderMediaCacheManager(backend, FakeCompressionEngine(), workRoot, ioDispatcher = Dispatchers.IO)
+            for (path in listOf("busy/a.jpg", "slow/IMG_20240403.jpg", "shared/b.jpg", "mine/c.jpg")) {
+                backend.putDir("cloud", path.substringBefore('/'))
+                backend.putFile("cloud", path, ByteArray(2048))
+            }
+            backend.uploadErrors = mapOf(
+                "busy/" to "googleapi: Error 403: User Rate Limit Exceeded., userRateLimitExceeded",
+                "slow/" to "slow/.img/IMG_20240403.jpg.webp: i/o timeout",
+                "shared/" to "googleapi: Error 403: The user does not have sufficient permissions for this file."
+            )
+            suspend fun sync(folder: String) =
+                manager.syncFolder("cloud", folder, backend.list("cloud", folder), MediaCacheConfig(enabled = true))
+            for (folder in listOf("busy", "slow")) {
+                val status = sync(folder)
+                assertNull(folder, status.refusal)
+                assertNotNull(folder, status.lastError)
+            }
+            assertEquals(WriteRefusal.NOT_ALLOWED, sync("shared").refusal)
+            // Nothing is downloaded for it again, and the other folders go on.
+            val before = backend.downloadCalls.size
+            assertEquals(WriteRefusal.NOT_ALLOWED, sync("shared").refusal)
+            assertEquals(before, backend.downloadCalls.size)
+            val mine = sync("mine")
+            assertNull(mine.refusal)
+            assertEquals(1, mine.cachedItemCount)
+            // The storage answers again.
+            backend.uploadErrors = emptyMap()
+            for (folder in listOf("busy", "slow")) assertEquals(folder, 1, sync(folder).cachedItemCount)
+        } finally {
+            workRoot.deleteRecursively()
+        }
+    }
+
     @Test
     fun readOnlyRemoteIsSkippedGracefullyAndClearFolderCacheRemovesImgDir() = runBlocking {
         val workRoot = Files.createTempDirectory("folder_cache_readonly").toFile()
@@ -403,12 +445,12 @@ class FolderMediaCacheManagerTest {
             backend.putFile("public-http", "pic.jpg", ByteArray(2048))
             val cfg = MediaCacheConfig(enabled = true)
             val status1 = manager.syncFolder("public-http", "", backend.list("public-http", ""), cfg)
-            assertTrue(status1.readOnlySkipped)
+            assertEquals(WriteRefusal.NOT_ALLOWED, status1.refusal)
             assertEquals(0, compressor.imageCompressCount.get())
 
             // Second sync skips immediately without hammering remote
             val status2 = manager.syncFolder("public-http", "", backend.list("public-http", ""), cfg)
-            assertTrue(status2.readOnlySkipped)
+            assertEquals(WriteRefusal.NOT_ALLOWED, status2.refusal)
 
             // Clear folder cache on a writable remote removes .img cleanly
             backend.putDir("cloud", "Gallery")
