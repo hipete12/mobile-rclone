@@ -893,6 +893,8 @@ class FolderMediaCacheManager(
         throw e
     } catch (_: Exception) {
         null
+    } catch (_: OutOfMemoryError) {
+        null
     }
 
     /**
@@ -1055,6 +1057,9 @@ class FolderMediaCacheManager(
         throw e
     } catch (e: Exception) {
         throw BrokenSourceException(e.message ?: "the file can't be converted")
+    } catch (_: OutOfMemoryError) {
+        // Says nothing about the file, so that it is tried again another time.
+        throw IllegalStateException("not enough memory to convert it")
     }
 
     private suspend fun <T> withTempFile(prefix: String, extension: String, block: suspend (File) -> T): T {

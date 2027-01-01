@@ -1244,4 +1244,46 @@ class FolderMediaCacheManagerTest {
             controller.dispose()
         }
     }
+
+    @Test(timeout = 30_000)
+    fun tooLittleMemoryForAPictureIsNotTheEndOfTheApp() = runBlocking {
+        val crashes = Collections.synchronizedList(mutableListOf<Throwable>())
+        val before = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { _, e -> crashes += e }
+        val work = Files.createTempDirectory("memory").toFile()
+        val fake = FakeCompressionEngine()
+        val isFull = java.util.concurrent.atomic.AtomicBoolean(true)
+        val engine = object : MediaCompressionEngine by fake {
+            override suspend fun compressImage(
+                sourceFile: File, destFile: File, algorithm: ImageCompressionAlgorithm, qualityPercent: Int, maxDimensionPx: Int
+            ): CompressedOutput {
+                if (isFull.get()) throw OutOfMemoryError("Failed to allocate a 201326604 byte allocation")
+                return fake.compressImage(sourceFile, destFile, algorithm, qualityPercent, maxDimensionPx)
+            }
+        }
+        val backend = MockMediaBackend()
+        backend.putDir("cloud", "big")
+        repeat(3) { backend.putFile("cloud", "big/$it.jpg", ByteArray(500)) }
+        val manager = FolderMediaCacheManager(backend, engine, work)
+        val scheduler = manager.backgroundScheduler
+        try {
+            scheduler.updateConfig(MediaCacheConfig(enabled = true, allRemotes = true))
+            suspend fun open() {
+                scheduler.openFolder("cloud", "big", backend.list("cloud", "big"))
+                delay(50)
+                while (scheduler.backgroundStatus.value.isRunning) delay(10)
+            }
+            open()
+            assertEquals(0, fake.imageCompressCount.get())
+            // Nothing is wrong with the pictures, so they get their copies the next time.
+            isFull.set(false)
+            open()
+            assertEquals(3, fake.imageCompressCount.get())
+            assertEquals(emptyList<Throwable>(), crashes)
+        } finally {
+            scheduler.shutdown()
+            Thread.setDefaultUncaughtExceptionHandler(before)
+            work.deleteRecursively()
+        }
+    }
 }

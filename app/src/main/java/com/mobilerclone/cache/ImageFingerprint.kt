@@ -29,18 +29,32 @@ object ImageFingerprint {
      * Where the picture gets darker from one part to the next, and the colors of its quarters.
      * Empty for pictures with too little in them to tell them apart.
      */
-    fun of(argb: IntArray, width: Int, height: Int): String {
+    fun of(argb: IntArray, width: Int, height: Int): String =
+        of(width, height) { y, row -> argb.copyInto(row, 0, y * width, (y + 1) * width) }
+
+    /** Reads the picture row by row: all pixels of a large one don't fit into the memory of the app. */
+    fun of(width: Int, height: Int, readRow: (y: Int, row: IntArray) -> Unit): String {
         if (width < 17 || height < 16) return ""
         val light = LongArray(9 * 8)
         val down = LongArray(8 * 9)
         val fine = LongArray(17 * 16)
         val colors = List(3) { LongArray(4) }
-        average(width, height, 8, 9, light) { luma(argb[it]) }
-        average(width, height, 9, 8, down) { luma(argb[it]) }
-        average(width, height, 16, 17, fine) { luma(argb[it]) }
-        colors.forEachIndexed { c, out ->
-            average(width, height, 2, 2, out) { onWhite(argb[it], 16 - 8 * c) }
+        val lightParts = Parts(width, height, 8, 9, light)
+        val downParts = Parts(width, height, 9, 8, down)
+        val fineParts = Parts(width, height, 16, 17, fine)
+        val colorParts = colors.map { Parts(width, height, 2, 2, it) }
+        val row = IntArray(width)
+        for (y in 0 until height) {
+            readRow(y, row)
+            for (x in row.indices) {
+                val value = luma(row[x])
+                lightParts.add(x, y, value)
+                downParts.add(x, y, value)
+                fineParts.add(x, y, value)
+                colorParts.forEachIndexed { c, parts -> parts.add(x, y, onWhite(row[x], 16 - 8 * c)) }
+            }
         }
+        (colorParts + lightParts + downParts + fineParts).forEach { it.average() }
 
         val bits = LongArray(6)
         fun set(word: Int, count: Int, isSet: (Int) -> Boolean) {
@@ -73,28 +87,24 @@ object ImageFingerprint {
     private fun luma(argb: Int) =
         (299 * onWhite(argb, 16) + 587 * onWhite(argb, 8) + 114 * onWhite(argb, 0)) / 1000
 
-    private fun part(i: Int, n: Int, length: Int): IntRange {
-        val from = i * length / n
-        return from until maxOf((i + 1) * length / n, from + 1)
-    }
+    /** Averages of [rows] × [cols] parts of the picture, in 16ths. There are no more parts than pixels. */
+    private class Parts(width: Int, height: Int, rows: Int, private val cols: Int, private val out: LongArray) {
+        private val rowOf = partOf(height, rows)
+        private val colOf = partOf(width, cols)
+        private val counts = LongArray(out.size)
 
-    /** Averages of [rows] × [cols] parts of the picture, in 16ths. */
-    private inline fun average(
-        width: Int,
-        height: Int,
-        rows: Int,
-        cols: Int,
-        out: LongArray,
-        value: (Int) -> Int
-    ) {
-        for (row in 0 until rows) {
-            for (col in 0 until cols) {
-                val ys = part(row, rows, height)
-                val xs = part(col, cols, width)
-                var sum = 0L
-                for (y in ys) for (x in xs) sum += value(y * width + x)
-                out[row * cols + col] = sum * 16 / (ys.count().toLong() * xs.count())
-            }
+        fun add(x: Int, y: Int, value: Int) {
+            val at = rowOf[y] * cols + colOf[x]
+            out[at] += value.toLong()
+            counts[at]++
+        }
+
+        fun average() {
+            for (i in out.indices) out[i] = out[i] * 16 / counts[i]
+        }
+
+        private fun partOf(length: Int, parts: Int) = IntArray(length).also { of ->
+            for (i in 0 until parts) of.fill(i, i * length / parts, (i + 1) * length / parts)
         }
     }
 }

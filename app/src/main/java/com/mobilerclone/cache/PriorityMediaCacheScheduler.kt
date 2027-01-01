@@ -268,7 +268,7 @@ class PriorityMediaCacheScheduler(
         }
     } catch (e: CancellationException) {
         throw e
-    } catch (_: Exception) {
+    } catch (_: Throwable) {
         null
     }
 
@@ -314,7 +314,7 @@ class PriorityMediaCacheScheduler(
                 }
             } catch (e: CancellationException) {
                 throw e
-            } catch (_: Exception) {
+            } catch (_: Throwable) {
                 true
             }
             val isOver = synchronized(lock) {
@@ -357,7 +357,7 @@ class PriorityMediaCacheScheduler(
                 )
             } catch (e: CancellationException) {
                 throw e
-            } catch (_: Exception) {
+            } catch (_: Throwable) {
                 null
             }
             update {

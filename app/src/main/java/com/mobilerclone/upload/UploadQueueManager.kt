@@ -912,7 +912,15 @@ class UploadQueueManager(
                 wakeupChannel.receive()
                 continue
             }
-            executeBatch(nextBatchId)
+            try {
+                executeBatch(nextBatchId)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                // Such as too little memory. It must not end the app, nor the work on other batches.
+                pauseAsInterrupted(nextBatchId, summarizeError(t))
+                delay(1000)
+            }
         }
     }
 

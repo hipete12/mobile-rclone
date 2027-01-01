@@ -26,7 +26,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.staggeredgrid.LazyVerticalStaggeredGrid
 import androidx.compose.foundation.lazy.staggeredgrid.StaggeredGridCells
 import androidx.compose.foundation.lazy.staggeredgrid.StaggeredGridItemSpan
-import androidx.compose.foundation.lazy.staggeredgrid.items
+import androidx.compose.foundation.lazy.staggeredgrid.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -112,6 +112,8 @@ internal fun FileGrid(
         val otherGap = maxOf(spacing, 8.dp)
         val otherColumns = ((width + otherGap) / (140.dp + otherGap)).toInt().coerceAtLeast(1)
         val otherRows = remember(others, otherColumns) { others.chunked(otherColumns) }
+        val mediaKeys = remember(media) { uniqueKeys(media) }
+        val otherKeys = remember(others) { uniqueKeys(others) }
 
         LazyVerticalStaggeredGrid(
             columns = StaggeredGridCells.Fixed(config.columns),
@@ -128,7 +130,11 @@ internal fun FileGrid(
                     Column(Modifier.fillMaxWidth().heightIn(min = (8.dp - spacing).coerceAtLeast(1.dp))) { header() }
                 }
             }
-            items(media, key = { "${state.currentRemote}:${it.path}" }, contentType = { "media" }) { entry ->
+            itemsIndexed(
+                media,
+                key = { i, _ -> "${state.currentRemote}:${mediaKeys[i]}" },
+                contentType = { _, _ -> "media" }
+            ) { _, entry ->
                 MediaTile(state, entry, config, tileWidth, scroll.tileRatios, thumbnailCache, controller, actions)
             }
             if (media.isNotEmpty() && others.isNotEmpty()) {
@@ -141,12 +147,12 @@ internal fun FileGrid(
                     )
                 }
             }
-            items(
+            itemsIndexed(
                 otherRows,
-                key = { "row:${state.currentRemote}:${it.first().path}" },
-                contentType = { "others" },
-                span = { StaggeredGridItemSpan.FullLine }
-            ) { row ->
+                key = { i, _ -> "row:${state.currentRemote}:${otherKeys[i * otherColumns]}" },
+                contentType = { _, _ -> "others" },
+                span = { _, _ -> StaggeredGridItemSpan.FullLine }
+            ) { _, row ->
                 Row(
                     Modifier
                         .fillMaxWidth()

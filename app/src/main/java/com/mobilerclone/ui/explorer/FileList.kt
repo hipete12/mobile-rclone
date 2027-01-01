@@ -8,7 +8,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.MoreVert
 import androidx.compose.material3.MaterialTheme
@@ -54,14 +54,15 @@ internal fun FileList(
         scroll.showViewedInList(entries, first = 1)
         onDispose {}
     }
+    val keys = remember(entries) { uniqueKeys(entries) }
     LazyColumn(Modifier.fillMaxSize(), scroll.list, contentPadding = PaddingValues(bottom = bottomPadding)) {
         // Always there, even without banners: a new one then appears in view instead of above the first row.
         item(key = "header", contentType = "header") { Column(Modifier.heightIn(min = 1.dp)) { header() } }
-        items(
+        itemsIndexed(
             items = entries,
-            key = { "${state.currentRemote}:${it.path}" },
-            contentType = { if (it.isDir) "dir" else "file" }
-        ) { entry ->
+            key = { i, _ -> "${state.currentRemote}:${keys[i]}" },
+            contentType = { _, it -> if (it.isDir) "dir" else "file" }
+        ) { _, entry ->
             FileRow(state, entry, columns, thumbnailCache, controller, actions)
         }
     }

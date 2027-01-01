@@ -1,6 +1,7 @@
 package com.mobilerclone.rclone
 
 import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -59,5 +60,21 @@ class StartedCallsTest {
             if (method == "start_call") """{"ok":false,"error":"no engine"}""" else LinkedBlockingQueue<String>().take()
         }
         assertEquals("no engine", runCatching { calls.call("upload_local", "{}") }.exceptionOrNull()?.message)
+    }
+
+    @Test(timeout = 20_000)
+    fun `results still arrive after the memory was full for a moment`() = runBlocking {
+        val started = LinkedBlockingQueue<Long>()
+        val isFull = AtomicBoolean(true)
+        val calls = StartedCalls { method, payload ->
+            if (method == "start_call") {
+                started += Json.parseToJsonElement(payload).jsonObject.getValue("id").jsonPrimitive.long
+                """{"ok":true,"data":{"started":true}}"""
+            } else {
+                if (isFull.getAndSet(false)) throw OutOfMemoryError("No memory for the answer")
+                """{"ok":true,"data":{"id":${started.take()},"response":"done"}}"""
+            }
+        }
+        assertEquals("done", calls.call("upload_local", "{}"))
     }
 }

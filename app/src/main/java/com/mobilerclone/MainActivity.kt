@@ -210,8 +210,10 @@ class MainActivity : ComponentActivity() {
                     onLaunchOAuth = { authUrl ->
                         runCatching {
                             CustomTabsIntent.Builder().build().launchUrl(this, Uri.parse(authUrl))
-                        }.onFailure {
+                        }.recoverCatching {
                             startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(authUrl)))
+                        }.onFailure {
+                            controller.postError("No browser found to sign in with")
                         }
                     },
                     onTransfersStarted = {
@@ -223,7 +225,9 @@ class MainActivity : ComponentActivity() {
                             putExtra(Intent.EXTRA_SUBJECT, title)
                             putExtra(Intent.EXTRA_TEXT, content)
                         }
-                        startActivity(Intent.createChooser(shareIntent, "Export $title"))
+                        // Android refuses a text that is too long.
+                        runCatching { startActivity(Intent.createChooser(shareIntent, "Export $title")) }
+                            .onFailure { controller.postError("Unable to share $title: ${it.message}") }
                     }
                 )
             }
