@@ -77,6 +77,21 @@ class SettingsScreenTest {
     }
 
     @Test
+    fun `the tag for a double tap in the grid`() {
+        robot.scrollTo("Double tap adds")
+        robot.tap("Double tap adds")
+        robot.tap("Another tag…")
+        robot.scrollTo("Use this tag")
+        rule.onNode(hasText("Use this tag")).assertIsNotEnabled()
+        robot.type("Name of the tag", "To print")
+        robot.tap("Use this tag")
+        assertEquals("To print", state.tags.gridTag)
+        robot.tap("Double tap adds")
+        robot.tap("Favorite")
+        assertEquals("favorite", state.tags.gridTag)
+    }
+
+    @Test
     fun `files at once in each direction, also beyond the slider`() {
         assertEquals(TransferLimits(4, 4), state.transferLimits)
         number("Files to upload at once", "9")

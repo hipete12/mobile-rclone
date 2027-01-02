@@ -49,8 +49,14 @@ fn star_tip(on: bool) -> &'static str {
     if on { "Remove from favorites" } else { "Add to favorites" }
 }
 
-/// The star on a file or folder of the list or the grid. While it is off it only shows under the pointer.
-pub fn entry_star(
+/// The star on a file or folder of the list. While it is off it only shows under the pointer.
+pub fn entry_star(ui: &mut egui::Ui, center: egui::Pos2, entry: &FileEntry, state: &mut DesktopAppState, hovered: bool) {
+    tag_button(ui, center, entry, state, FAVORITE, hovered, false);
+}
+
+/// The button on a tile of the grid, for the tag that is chosen in the settings. With another tag
+/// than the favorite one, a star next to it still tells the favorites.
+pub fn tile_button(
     ui: &mut egui::Ui,
     center: egui::Pos2,
     entry: &FileEntry,
@@ -58,32 +64,67 @@ pub fn entry_star(
     hovered: bool,
     on_picture: bool,
 ) {
-    let on = state.is_favorite(entry);
+    let tag = state.grid_tag().to_string();
+    if has_second_mark(state, entry) {
+        let center = center - vec2(CONTROL_H_SM, 0.0);
+        let p = ThemePalette::of(ui);
+        if on_picture {
+            ui.painter().circle_filled(center, 14.0, p.media_scrim);
+        }
+        paint_star(ui, center, 18.0, true, star_color(if on_picture { &ThemePalette::DARK } else { &p }));
+    }
+    tag_button(ui, center, entry, state, &tag, hovered, on_picture);
+}
+
+/// Whether a tile has a star next to its button.
+pub fn has_second_mark(state: &DesktopAppState, entry: &FileEntry) -> bool {
+    !same_tag(state.grid_tag(), FAVORITE) && state.is_favorite(entry)
+}
+
+fn tag_button(
+    ui: &mut egui::Ui,
+    center: egui::Pos2,
+    entry: &FileEntry,
+    state: &mut DesktopAppState,
+    tag: &str,
+    hovered: bool,
+    on_picture: bool,
+) {
+    let is_star = same_tag(tag, FAVORITE);
+    let on = state.tag_value(entry, tag) > 0.0;
     let rect = Rect::from_center_size(center, Vec2::splat(CONTROL_H_SM));
     let star_ui = ui.new_child(UiBuilder::new().max_rect(rect).id_salt(("star", &entry.path)));
     let resp = star_ui.interact(rect, Id::new(("explorer_star", &entry.path)), Sense::click());
     resp.widget_info(|| {
-        egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, on, format!("Favorite: {}", entry.name))
+        let label = if is_star { "Favorite" } else { tag };
+        egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, on, format!("{label}: {}", entry.name))
     });
     let p = ThemePalette::of(ui);
     if on || hovered || resp.has_focus() {
-        if on_picture {
+        if on && !is_star {
+            ui.painter().circle_filled(center, 13.0, p.accent_primary_btn);
+        } else if on_picture {
             ui.painter().circle_filled(center, 14.0, p.media_scrim);
         } else if resp.hovered() {
             ui.painter().rect_filled(rect, RADIUS_CONTROL, p.hover);
         }
-        let color = match on {
-            true if on_picture => star_color(&ThemePalette::DARK),
-            true => star_color(&p),
-            false if on_picture => p.on_media,
-            false => p.text_muted,
-        };
-        paint_star(ui, center, 18.0, on, color);
+        let off = if on_picture { p.on_media } else { p.text_muted };
+        if is_star {
+            let lit = star_color(if on_picture { &ThemePalette::DARK } else { &p });
+            paint_star(ui, center, 18.0, on, if on { lit } else { off });
+        } else {
+            paint_icon(ui, center, icons::TAG, 16.0, if on { p.on_accent } else { off });
+        }
     }
     if resp.clicked() {
-        state.toggle_favorite(entry);
+        state.toggle_tag(entry, tag);
     }
-    resp.on_hover_text(star_tip(on));
+    let tip = match (is_star, on) {
+        (true, _) => star_tip(on).to_string(),
+        (false, true) => format!("Remove the tag {tag}"),
+        (false, false) => format!("Add the tag {tag}"),
+    };
+    resp.on_hover_text(tip);
 }
 
 /// The star in the bar of the picture viewer and the video player.

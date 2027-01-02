@@ -19,7 +19,7 @@ use crate::ui::dialogs::{
 };
 use crate::ui::icons::{self, FileKind};
 use crate::ui::tags::{
-    entry_star, paint_tags, render_filter_banner, render_sort_items, render_tag_filter_button, render_tag_filter_dialog,
+    entry_star, has_second_mark, paint_tags, render_filter_banner, render_sort_items, render_tag_filter_button, render_tag_filter_dialog, tile_button,
     FilterDraft,
 };
 use crate::ui::widgets::{
@@ -1616,7 +1616,7 @@ fn render_list_row(
             }
         },
     );
-    entry_star(ui, pos2(cols.star, cy), entry, state, hovered || is_selected, false);
+    entry_star(ui, pos2(cols.star, cy), entry, state, hovered || is_selected);
     controls.scope_builder(
         UiBuilder::new().max_rect(Rect::from_center_size(
             pos2(content.right() - CONTROL_H_SM * 0.5, cy),
@@ -2088,7 +2088,7 @@ fn render_masonry_tile(
         resp.on_hover_text_at_pointer(tip);
     }
 
-    entry_star(ui, media_rect.right_bottom() - Vec2::splat(20.0), entry, state, hovered, true);
+    tile_button(ui, media_rect.right_bottom() - Vec2::splat(20.0), entry, state, hovered, true);
     // Without room in the caption the menu button floats over the picture on hover.
     let button_center = if caption_menu {
         pos2(rect.right() - SPACE_XS - CONTROL_H_SM * 0.5, rect.bottom() - style.caption_h * 0.5)
@@ -2156,7 +2156,8 @@ fn render_compact_tile(
         paint_selected_mark(ui, icon_rect.right_bottom() - Vec2::splat(6.0), 8.0);
     }
 
-    let text = egui::Rangef::new(rect.left() + 58.0, rect.right() - CONTROL_H_SM * 2.0 - 10.0);
+    let buttons = if has_second_mark(state, entry) { 3.0 } else { 2.0 };
+    let text = egui::Rangef::new(rect.left() + 58.0, rect.right() - CONTROL_H_SM * buttons - 10.0);
     let line = |cy: f32, text_str: &str, font, color| {
         let r = Rect::from_x_y_ranges(text, egui::Rangef::new(cy - 10.0, cy + 10.0));
         paint_text(ui, r, text_str, font, with_alpha(color, alpha), Align::Min)
@@ -2179,7 +2180,7 @@ fn render_compact_tile(
 
     let center = pos2(rect.right() - 6.0 - CONTROL_H_SM * 1.5, cy);
     let hovered = ui.rect_contains_pointer(rect);
-    entry_star(ui, center, entry, state, hovered || is_selected, false);
+    tile_button(ui, center, entry, state, hovered || is_selected, false);
     let button = Rect::from_center_size(
         pos2(rect.right() - 6.0 - CONTROL_H_SM * 0.5, cy),
         Vec2::splat(CONTROL_H_SM),

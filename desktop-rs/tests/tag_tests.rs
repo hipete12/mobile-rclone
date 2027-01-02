@@ -326,6 +326,20 @@ fn folders_have_tags_of_their_own() {
 }
 
 #[test]
+fn the_tag_for_the_grid_is_kept() {
+    let cloud = cloud(&["a/1.jpg"]);
+    let mut pc = Device::new(&cloud);
+    assert_eq!(pc.state.grid_tag(), FAVORITE);
+    pc.state.set_grid_tag("Print 打印");
+    let paths = DesktopPaths::resolve(Some(pc.dir.path()), Some(&pc.dir.path().join("local")));
+    assert_eq!(paths.load_settings().grid_tag, "Print 打印");
+    pc.state.set_grid_tag("FAVORITE");
+    assert_eq!(paths.load_settings().grid_tag, FAVORITE);
+    let old: mobile_rclone_desktop::models::DesktopSettings = serde_json::from_str("{}").unwrap();
+    assert_eq!(old.grid_tag, FAVORITE, "settings of older versions");
+}
+
+#[test]
 fn buckets_can_not_have_tags() {
     let cloud = cloud(&["photos/1.jpg", "old/2.jpg"]);
     cloud.has_buckets.store(true, std::sync::atomic::Ordering::SeqCst);

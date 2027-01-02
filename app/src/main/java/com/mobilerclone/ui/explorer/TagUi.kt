@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Label
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.Close
@@ -72,6 +73,9 @@ import com.mobilerclone.ui.theme.appColors
 
 @Suppress("DEPRECATION")
 internal val TagIcon = Icons.Outlined.Label
+
+@Suppress("DEPRECATION")
+internal val TagIconFilled = Icons.Filled.Label
 
 internal fun tagLabel(tag: String): String = if (sameTag(tag, FAVORITE)) "Favorite" else tag
 
@@ -393,7 +397,7 @@ internal fun TagFilterDialog(
 }
 
 /** No tag has an empty name. */
-private const val OTHER_TAG = ""
+internal const val OTHER_TAG = ""
 
 /** Whether a file needs everything that was chosen, or one of it. */
 @Composable

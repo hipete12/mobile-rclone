@@ -73,6 +73,8 @@ import com.mobilerclone.rclone.FileEntry
 import com.mobilerclone.rclone.RcloneConfigHelper
 import com.mobilerclone.ui.GridViewConfig
 import com.mobilerclone.ui.ImageThumbnailCache
+import com.mobilerclone.tags.sameTag
+import com.mobilerclone.tags.FAVORITE
 import com.mobilerclone.ui.MainController
 import com.mobilerclone.ui.MainUiState
 import com.mobilerclone.ui.components.AppCard
@@ -373,7 +375,7 @@ private fun MediaTile(
                 onClick = { open(state, controller, entry) },
                 onLongClick = { controller.toggleSelection(entry) },
                 // Without it a single tap does not wait for a second one, so files are selected at once.
-                onDoubleClick = if (selecting) null else ({ if (controller.tagging.favorite(entry)) stars++ })
+                onDoubleClick = if (selecting) null else ({ if (controller.tagging.addGridTag(entry)) stars++ })
             )
             .semantics { if (selected) this.selected = true }
     ) {
@@ -409,14 +411,22 @@ private fun MediaTile(
                     contentAlignment = Alignment.Center
                 ) { Icon(Icons.Outlined.Check, "Selected", Modifier.size(16.dp), tint = appColors.onAccentFill) }
             }
-            if (state.tags.isFavorite(entry)) {
-                OverImage(
-                    Icons.Filled.Star, "Favorite", if (width < 80.dp) 20.dp else 24.dp,
-                    Modifier.align(Alignment.BottomEnd).padding(if (width < 80.dp) 3.dp else 6.dp),
-                    tint = StarOverImage
+            val gridTag = state.tags.gridTag
+            Row(
+                Modifier.align(Alignment.BottomEnd).padding(if (width < 80.dp) 3.dp else 6.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                val size = if (width < 80.dp) 20.dp else 24.dp
+                if (state.tags.hasOtherGridTag(entry)) OverImage(TagIconFilled, gridTag, size)
+                if (state.tags.isFavorite(entry)) OverImage(Icons.Filled.Star, "Favorite", size, tint = StarOverImage)
+            }
+            if (stars > 0) {
+                val isStar = sameTag(gridTag, FAVORITE)
+                TagBurst(
+                    if (isStar) Icons.Filled.Star else TagIconFilled, if (isStar) StarOverImage else Color.White,
+                    stars, (width * 0.5f).coerceIn(32.dp, 96.dp)
                 )
             }
-            if (stars > 0) StarBurst(stars, (width * 0.5f).coerceIn(32.dp, 96.dp))
             if (!fullCaption && !selecting && (config.columns <= 4 || width >= 72.dp)) {
                 TileMenu(entry, cached, controller, actions, Modifier.align(Alignment.TopEnd)) { onOpen ->
                     Box(
@@ -466,9 +476,9 @@ private fun MediaTile(
 private fun TileName(entry: FileEntry, style: androidx.compose.ui.text.TextStyle) =
     Text(entry.name, style = style, color = MaterialTheme.colorScheme.onSurface, maxLines = 1, overflow = TextOverflow.Ellipsis)
 
-/** A star that pops up over the picture and fades, again for every new [count]. */
+/** A star or a label that pops up over the picture and fades, again for every new [count]. */
 @Composable
-private fun StarBurst(count: Int, size: Dp) {
+private fun TagBurst(icon: ImageVector, tint: Color, count: Int, size: Dp) {
     val scale = remember { Animatable(0f) }
     val alpha = remember { Animatable(0f) }
     LaunchedEffect(count) {
@@ -482,8 +492,8 @@ private fun StarBurst(count: Int, size: Dp) {
         Modifier.graphicsLayer { scaleX = scale.value; scaleY = scale.value; this.alpha = alpha.value },
         contentAlignment = Alignment.Center
     ) {
-        Icon(Icons.Filled.Star, null, Modifier.size(size + 8.dp), tint = Color.Black.copy(alpha = 0.45f))
-        Icon(Icons.Filled.Star, null, Modifier.size(size), tint = StarOverImage)
+        Icon(icon, null, Modifier.size(size + 8.dp), tint = Color.Black.copy(alpha = 0.45f))
+        Icon(icon, null, Modifier.size(size), tint = tint)
     }
 }
 

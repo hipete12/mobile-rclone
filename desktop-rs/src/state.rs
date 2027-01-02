@@ -35,7 +35,7 @@ mod tagging;
 
 pub use subfolders::{folder_order, ListedFolder, SubfolderView, MAX_SUBFOLDER_FILES};
 pub use tagging::{ListedTags, TagDialog, TagShare};
-use tagging::{carry_tags, forget_tags, report};
+use tagging::{carry_tags, forget_tags, report, usable_grid_tag};
 
 fn clamp_parallel(files: usize) -> usize {
     files.clamp(1, MAX_PARALLEL_FILES)
@@ -498,6 +498,8 @@ pub struct DesktopAppState {
     /// Background jobs wait. Shared with the running batches.
     suspend_jobs: Arc<AtomicBool>,
     last_remote: String,
+    /// The tag that the button on the tiles of the grid adds and removes.
+    pub(crate) grid_tag: String,
     parallel_uploads: Arc<AtomicUsize>,
     parallel_downloads: Arc<AtomicUsize>,
 
@@ -722,6 +724,7 @@ impl DesktopAppState {
             error_message: None,
             suspend_jobs: Arc::new(AtomicBool::new(settings.suspend_jobs)),
             last_remote: settings.last_remote,
+            grid_tag: usable_grid_tag(&settings.grid_tag),
             parallel_uploads: Arc::new(AtomicUsize::new(clamp_parallel(settings.parallel_uploads))),
             parallel_downloads: Arc::new(AtomicUsize::new(clamp_parallel(settings.parallel_downloads))),
             duplicates,
@@ -860,6 +863,7 @@ impl DesktopAppState {
             known_tags: self.known_tags.clone(),
             suspend_jobs: self.jobs_suspended(),
             last_remote: self.last_remote.clone(),
+            grid_tag: self.grid_tag.clone(),
             ..saved.clone()
         }
     }
@@ -895,6 +899,7 @@ impl DesktopAppState {
         self.parallel_uploads.store(clamp_parallel(parallel.0), Ordering::Relaxed);
         self.parallel_downloads.store(clamp_parallel(parallel.1), Ordering::Relaxed);
         self.last_remote = new.last_remote;
+        self.grid_tag = usable_grid_tag(&new.grid_tag);
         let suspended = self.suspend_jobs.swap(new.suspend_jobs, Ordering::Relaxed);
         let duplicates = std::mem::replace(&mut self.duplicate_config, new.duplicates.normalized());
         let cache = std::mem::replace(&mut self.media_cache_config, new.media_cache_config);

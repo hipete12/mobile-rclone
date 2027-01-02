@@ -372,6 +372,9 @@ class MainController(
     tagKeeper: TagKeeper = TagKeeper(backend, CoroutineScope(SupervisorJob() + dispatcher)),
     initialKnownTags: List<String> = emptyList(),
     onKnownTagsChanged: (List<String>) -> Unit = {},
+    /** What a double tap in the grid adds. */
+    initialGridTag: String? = null,
+    onGridTagChanged: (String) -> Unit = {},
     maxSubfolderFiles: Int = MAX_SUBFOLDER_FILES
 ) {
     private val scope = CoroutineScope(SupervisorJob() + dispatcher)
@@ -384,7 +387,7 @@ class MainController(
             mediaCacheConfig = initialMediaCacheConfig.normalized(),
             transferLimits = initialTransferLimits.normalized(),
             uploadBatches = uploadQueueManager?.batches?.value ?: emptyList(),
-            tags = ListedTags(known = initialKnownTags),
+            tags = ListedTags(known = initialKnownTags, gridTag = usableGridTag(initialGridTag)),
             jobSettings = jobs.settings.value,
             jobHold = jobs.hold.value
         )
@@ -392,7 +395,7 @@ class MainController(
     val state: StateFlow<MainUiState> = _state.asStateFlow()
 
     /** Everything about the tags of the listed files. */
-    val tagging = Tagging(_state, scope, tagKeeper, onKnownTagsChanged)
+    val tagging = Tagging(_state, scope, tagKeeper, onKnownTagsChanged, onGridTagChanged)
     private val subfolderSearch = SubfolderSearch(backend, mediaCacheManager, _state, scope, tagging, tagKeeper, maxSubfolderFiles)
 
     /** Where a download of the streamed file would be. */

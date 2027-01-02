@@ -172,8 +172,24 @@ impl DesktopAppState {
     }
 
     pub fn toggle_favorite(&mut self, entry: &FileEntry) {
-        let on = !self.is_favorite(entry);
-        self.set_tag(std::slice::from_ref(entry), FAVORITE, on);
+        self.toggle_tag(entry, FAVORITE);
+    }
+
+    pub fn toggle_tag(&mut self, entry: &FileEntry, tag: &str) {
+        let on = self.tag_value(entry, tag) <= 0.0;
+        self.set_tag(std::slice::from_ref(entry), tag, on);
+    }
+
+    pub fn grid_tag(&self) -> &str {
+        &self.grid_tag
+    }
+
+    /// Chooses what the button on the tiles of the grid adds. An unusable name changes nothing.
+    pub fn set_grid_tag(&mut self, tag: &str) {
+        if let Ok(tag) = clean_tag(tag) {
+            self.grid_tag = usable_grid_tag(&tag);
+            self.persist_settings();
+        }
     }
 
     /// Makes all of them favorites, or none when all are.
@@ -295,6 +311,11 @@ impl DesktopAppState {
             }
         }
     }
+}
+
+/// The favorite tag in place of a name that no tag can have.
+pub(super) fn usable_grid_tag(tag: &str) -> String {
+    clean_tag(tag).ok().filter(|tag| !same_tag(tag, FAVORITE)).unwrap_or_else(|| FAVORITE.to_string())
 }
 
 fn sorted<'a>(tags: impl Iterator<Item = &'a String>) -> Vec<String> {

@@ -268,6 +268,11 @@ object Scenarios {
         // Tags
         Scenario("100_tags_list", state = { it.tagged() }, act = { waitForImages() }),
         Scenario("101_tags_grid", state = { it.tagged(grid = true) }, act = { waitForImages() }),
+        Scenario("101b_tags_grid_other_tag", state = { it.tagged(grid = true).run { copy(tags = tags.copy(gridTag = "beach")) } }, act = { waitForImages() }),
+        Scenario("77b_settings_grid_tag", state = { it.settings() }, act = { scrollTo("Keep small copies of pictures and videos") }),
+        Scenario("77c_settings_grid_tag_typed", state = { it.settings() }, act = {
+            scrollTo("Double tap adds"); tap("Double tap adds"); tap("Another tag…"); scrollTo("Use this tag")
+        }),
         Scenario("102_tags_menu", state = { it.tagged() }, act = { tap("Actions", 2) }),
         Scenario("102b_tags_menu_folder", state = { it.tagged() }, act = { tap("Actions", 0) }),
         Scenario("103_tags_dialog", state = { it.tagged() }, act = { tap("Actions", 1); tap("Tags…") }),
