@@ -262,7 +262,6 @@ fun ExplorerScreen(
             currentRemote = state.currentRemote,
             currentPath = state.currentPath,
             isOnThisDevice = state.isOnThisDevice,
-            onlineRemotes = state.onlineRemotes,
             onDismiss = { showMediaCache = false },
             onSave = { config ->
                 showMediaCache = false

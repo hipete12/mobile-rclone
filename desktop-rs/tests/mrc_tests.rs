@@ -55,6 +55,19 @@ async fn commands_without_a_service() {
     assert!(!cloud.root.join("Other/.img").exists());
     assert!(pc.ok(&["cache", "now"]).contains("cached already"));
 
+    // All remotes of now are listed one by one, and can be taken out again.
+    let chosen = || pc.paths().load_settings().media_cache_config.locations;
+    let text = pc.ok(&["cache", "add", "--all"]);
+    assert!(text.contains("cloud:\n") && !text.contains("local"), "{text}");
+    assert_eq!(chosen(), [CacheLocation::new("cloud", "Photos"), CacheLocation::new("cloud", "")]);
+    pc.ok(&["cache", "remove", "cloud:"]);
+    assert_eq!(chosen(), [CacheLocation::new("cloud", "Photos")]);
+    pc.ok(&["cache", "remove", "--all"]);
+    assert!(pc.fails(&["cache", "now"]).contains("mrc cache add"));
+    assert!(pc.fails(&["duplicates", "check"]).contains("mrc cache add"));
+    pc.ok(&["cache", "add", "cloud:Photos"]);
+    assert!(pc.ok(&["duplicates", "config"]).contains("--daily             off"));
+
     // Other settings count for new copies, and for old ones only when asked.
     let text = pc.ok(&["cache", "config", "--image-format", "jpeg", "--image-size", "480"]);
     assert!(text.contains("480px") && text.contains("mrc cache refresh"), "{text}");
@@ -208,9 +221,9 @@ async fn duplicates_are_shared_between_computers() {
     let backend: Arc<dyn RcloneBackend> = Arc::new(FfiRcloneBackend::load(None).unwrap());
     backend.init(&in_app("vault"), "", &in_app("files")).await.unwrap();
     backend.import_conf(&cloud.conf("mine"), true).await.unwrap();
-    let everything = MediaCacheConfig { enabled: true, ..Default::default() };
+    let everything = common::cached(&["mine"]);
     let locations = vec![CacheLocation::new("mine", "Photos")];
-    let cache = MediaCacheConfig { all_remotes: false, locations, ..everything.clone() };
+    let cache = MediaCacheConfig { locations, ..everything.clone() };
     let manager = Arc::new(FolderMediaCacheManager::new(
         Arc::clone(&backend),
         Arc::new(RustMediaCompressor),

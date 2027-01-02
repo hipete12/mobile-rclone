@@ -18,6 +18,10 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.mobilerclone.ui.theme.Dimens
@@ -123,7 +127,10 @@ fun GhostButton(
     ) { ButtonLabel(text, icon) }
 }
 
-/** 24dp glyph in a 48dp touch target. [selected] shows it on the soft accent, for toggles. */
+/**
+ * 24dp glyph in a 48dp touch target, or a [text] of a few letters in its place. [selected] shows it on
+ * the soft accent, for toggles.
+ */
 @Composable
 fun AppIconButton(
     icon: ImageVector,
@@ -132,7 +139,8 @@ fun AppIconButton(
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
     selected: Boolean = false,
-    tint: Color = Color.Unspecified
+    tint: Color = Color.Unspecified,
+    text: String? = null
 ) {
     val scheme = MaterialTheme.colorScheme
     val color = when {
@@ -150,6 +158,19 @@ fun AppIconButton(
             disabledContentColor = scheme.onSurface.copy(alpha = 0.38f)
         )
     ) {
-        Icon(icon, contentDescription = contentDescription, modifier = Modifier.size(Dimens.icon))
+        if (text == null) {
+            Icon(icon, contentDescription = contentDescription, modifier = Modifier.size(Dimens.icon))
+        } else {
+            Text(
+                text,
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                modifier = Modifier.clearAndSetSemantics {
+                    if (contentDescription != null) this.contentDescription = contentDescription
+                    this.selected = selected
+                }
+            )
+        }
     }
 }

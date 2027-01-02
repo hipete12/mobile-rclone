@@ -6,7 +6,10 @@ import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.compose.ui.test.performSemanticsAction
+import com.mobilerclone.JobHold
+import com.mobilerclone.JobSettings
 import com.mobilerclone.cache.CacheLocation
+import com.mobilerclone.cache.MediaCacheConfig
 import com.mobilerclone.cache.ImageCompressionAlgorithm
 import com.mobilerclone.rclone.TransferLimits
 import com.mobilerclone.ui.AppTab
@@ -53,6 +56,24 @@ class SettingsScreenTest {
     private fun number(label: String, value: String) {
         robot.type("$label, number", value)
         waitUntilSaved()
+    }
+
+    @Test
+    fun `background jobs`() {
+        robot.scrollTo("Suspend all background jobs")
+        robot.tap("Suspend all background jobs")
+        assertEquals(JobSettings(suspended = true), state.jobSettings)
+        assertEquals(JobHold.SUSPENDED, state.jobHold)
+        robot.tap("Wait for Wi-Fi on mobile data")
+        assertEquals(JobSettings(suspended = true, waitForWifi = false), state.jobSettings)
+        // Every page with jobs says so, and can change it.
+        for (page in listOf("Transfers", "Files")) {
+            robot.tap(page)
+            assertEquals(page, 1, shown("Background jobs are suspended"))
+        }
+        robot.tap("Resume")
+        assertNull(state.jobHold)
+        assertEquals(0, shown("Background jobs are suspended"))
     }
 
     @Test
@@ -107,20 +128,20 @@ class SettingsScreenTest {
 
     @Test
     fun `places to cache`() {
-        robot.tap("Only chosen places")
-        assertFalse(cache.allRemotes)
-        robot.tap("vault")
-        assertEquals(listOf(CacheLocation("vault")), cache.locations)
-        rule.onNode(hasText("Add folder")).assertIsNotEnabled()
+        assertEquals(MediaCacheConfig().normalized(), cache)
+        val whole = CacheLocation(state.onlineRemotes.first())
+        robot.tap("Add the whole remote")
+        assertTrue("choosing something turns it on", cache.enabled)
+        assertEquals(listOf(whole), cache.locations)
+        rule.onNode(hasText("Add the whole remote")).assertIsNotEnabled()
         robot.type("Folder", "/Pictures/2025/")
         robot.tap("Add folder")
-        val folder = CacheLocation(state.onlineRemotes.first(), "Pictures/2025")
-        assertEquals(listOf(CacheLocation("vault"), folder), cache.locations)
+        val folder = CacheLocation(whole.remote, "Pictures/2025")
+        assertEquals(listOf(whole, folder), cache.locations)
         robot.tap("Remove ${folder.remote}:/${folder.path}")
-        robot.tap("vault")
+        robot.tap("Remove All of ${whole.remote}")
         assertEquals(emptyList<CacheLocation>(), cache.locations)
-        robot.tap("All online remotes")
-        assertTrue(cache.allRemotes)
+        assertEquals(1, shown("Nothing is chosen yet"))
     }
 
     @Test
@@ -128,7 +149,6 @@ class SettingsScreenTest {
         robot.controller.openRemote("公司网盘", "Camera")
         robot.settle()
         robot.tap("Settings")
-        robot.tap("Only chosen places")
         robot.tap("Add the open folder")
         assertEquals(listOf(CacheLocation("公司网盘", "Camera")), cache.locations)
         assertEquals(0, shown("Add the open folder"))

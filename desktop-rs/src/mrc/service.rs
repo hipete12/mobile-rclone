@@ -8,7 +8,7 @@ use crate::backend::RcloneBackend;
 use crate::cache_scheduler::PriorityMediaCacheScheduler;
 use crate::duplicates::{device_name, CheckStep, DuplicateFinder};
 use crate::media_cache::{now_millis, FolderMediaCacheManager, MediaCompressionEngine, RustMediaCompressor};
-use crate::models::{BackgroundCacheStatus, CacheLocation, DesktopSettings, FolderCacheStatus, LOCAL_REMOTE};
+use crate::models::{BackgroundCacheStatus, CacheLocation, CachePause, DesktopSettings, FolderCacheStatus, LOCAL_REMOTE};
 use crate::vault_seed::{replace_private_file, DesktopPaths, FileWatch};
 use chrono::{Local, TimeZone};
 use serde::{Deserialize, Serialize};
@@ -48,6 +48,8 @@ pub struct Status {
     pub started_at: i64,
     /// Not the service, but a single command in another terminal.
     pub once: bool,
+    /// Background jobs are suspended in the settings.
+    pub suspended: bool,
     pub caching: bool,
     /// For example `drive:Photos`.
     pub places: Vec<String>,
@@ -233,13 +235,9 @@ impl Worker {
                 self.scheduler.look_through(remote, path);
                 count += 1;
             }
-            let missing: Vec<String> = match &self.settings.media_cache_config {
-                config if config.all_remotes || !config.enabled => Vec::new(),
-                config => {
-                    let unknown = config.locations.iter().filter(|l| !self.online.contains(&l.remote));
-                    unknown.map(show_place).collect()
-                }
-            };
+            let config = &self.settings.media_cache_config;
+            let unknown = config.locations.iter().filter(|l| config.enabled && !self.online.contains(&l.remote));
+            let missing: Vec<String> = unknown.map(show_place).collect();
             for place in missing {
                 self.add_problem(format!("{place} can't be cached, because there is no such online remote"));
             }
@@ -295,7 +293,11 @@ impl Worker {
         if old.duplicates.normalized() != duplicates.normalized() {
             self.duplicates.set_config(duplicates.clone());
         }
-        if old != self.settings {
+        self.scheduler.set_paused(CachePause::Suspended, self.settings.suspend_jobs);
+        if old.suspend_jobs != self.settings.suspend_jobs {
+            let now = if self.settings.suspend_jobs { "suspended" } else { "going on" };
+            self.log.add(&format!("Background jobs are {now}"));
+        } else if old != self.settings {
             self.log.add("The settings have changed");
         }
     }
@@ -329,11 +331,9 @@ impl Worker {
         let places = self.places();
         let waits = config.enabled && !places.is_empty();
         let status = &mut self.status;
+        status.suspended = self.settings.suspend_jobs;
         status.caching = config.enabled;
-        status.places = match config.all_remotes {
-            true => self.online.iter().map(|r| format!("{r}:")).collect(),
-            false => config.locations.iter().map(show_place).collect(),
-        };
+        status.places = config.locations.iter().map(show_place).collect();
         status.busy = self.look.is_some();
         (status.scanning, status.processed, status.total) =
             (cache.is_scanning, cache.processed_files, cache.total_files);
@@ -355,7 +355,8 @@ impl Worker {
         status.groups = view.groups.len();
         status.daily_duplicates = self.settings.duplicates.background;
         let next = self.next_look();
-        self.status.next_look = (waits && !self.status.once).then_some(next);
+        let waits = waits && !self.status.once && !self.status.suspended;
+        self.status.next_look = waits.then_some(next);
     }
 }
 
@@ -430,6 +431,7 @@ pub async fn run(
         has_failed: false,
         retry: None,
     };
+    worker.scheduler.set_paused(CachePause::Suspended, worker.settings.suspend_jobs);
     worker.read_remotes().await;
     let checks = matches!(mode, Mode::Once(Request::CheckDuplicates));
     if checks {
@@ -443,6 +445,7 @@ pub async fn run(
             worker.log.add("ffmpeg isn't installed, so only pictures are cached");
         }
         worker.duplicates.share(device_name());
+        worker.duplicates.set_waiting(worker.settings.suspend_jobs, false);
         worker.duplicates.check_daily(Duration::from_secs(5));
     }
     if let Mode::Once(request) = mode {
@@ -485,12 +488,13 @@ pub async fn run(
                 n => worker.log.add(&format!("Done with caching, {n} in all")),
             }
         }
-        let is_due = !once && worker.next_look() <= now_millis() && !worker.places().is_empty();
+        let suspended = worker.settings.suspend_jobs;
+        let is_due = !once && !suspended && worker.next_look() <= now_millis() && !worker.places().is_empty();
         if is_due && worker.look != Some(true) {
             worker.look_now = false;
             worker.look_through(&[]);
         }
-        worker.duplicates.set_waiting(false, worker.look.is_some());
+        worker.duplicates.set_waiting(suspended, worker.look.is_some());
         let cache = cache_status.lock().unwrap().clone();
         worker.update_status(&cache);
         if worker.status != written {

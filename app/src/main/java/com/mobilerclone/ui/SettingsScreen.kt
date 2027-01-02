@@ -28,6 +28,7 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
+import com.mobilerclone.JobHold
 import com.mobilerclone.cache.AndroidMediaCompressor
 import com.mobilerclone.cache.CacheLocation
 import com.mobilerclone.cache.MediaCacheConfig
@@ -66,6 +67,7 @@ fun SettingsScreen(state: MainUiState, controller: MainController) {
         ) {
             // Takes the initial focus, which would otherwise go to the first box and open the keyboard.
             Section("Transfers", Modifier.focusable()) { Transfers(state.transferLimits, controller) }
+            Section("Background jobs") { BackgroundJobSwitches(state, controller) }
             Section("Media cache") { MediaCache(state, controller, onOpenFormats = { showFormats = true }) }
             Section("Appearance") { Appearance(state, controller) }
         }
@@ -110,6 +112,26 @@ private fun Transfers(limits: TransferLimits, controller: MainController) {
 }
 
 @Composable
+private fun BackgroundJobSwitches(state: MainUiState, controller: MainController) = Column {
+    SwitchRow(
+        "Suspend all background jobs",
+        state.jobSettings.suspended,
+        controller::suspendJobs,
+        supporting = "Uploads, downloads, copies and small copies of pictures wait until you turn this off."
+    )
+    SwitchRow(
+        "Wait for Wi-Fi on mobile data",
+        state.jobSettings.waitForWifi,
+        controller::setWaitForWifi,
+        supporting = if (state.jobHold == JobHold.MOBILE_DATA) {
+            "You are on mobile data, so transfers and caching wait now."
+        } else {
+            "Transfers and caching stop on mobile data and go on with Wi-Fi. Opening files still works."
+        }
+    )
+}
+
+@Composable
 private fun MediaCache(state: MainUiState, controller: MainController, onOpenFormats: () -> Unit) {
     val config = state.mediaCacheConfig
     fun change(edit: (MediaCacheConfig) -> MediaCacheConfig) =
@@ -130,12 +152,10 @@ private fun MediaCache(state: MainUiState, controller: MainController, onOpenFor
             supporting = backgroundText(state.backgroundCacheStatus)
         )
     }
-    FieldFrame("Where to cache") {
+    FieldFrame("Folders that take part") {
         Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
-            CachePlaces(config, state.onlineRemotes, onChange = { changed -> change { it.copy(allRemotes = changed.allRemotes, locations = changed.locations) } })
-            if (!config.allRemotes) {
-                AddPlace(state, config.locations) { place -> change { it.copy(locations = it.locations + place) } }
-            }
+            CachePlaces(config, onChange = { changed -> change { it.copy(enabled = changed.enabled, locations = changed.locations) } })
+            AddPlace(state, config.locations) { place -> change { it.withPlace(place) } }
         }
     }
     SavedNumberRow(
@@ -191,12 +211,12 @@ private fun AddPlace(state: MainUiState, places: List<CacheLocation>, onAdd: (Ca
         value = path,
         onValueChange = { path = it },
         placeholder = "Pictures/2025",
-        help = "The folder and everything in it."
+        help = "With everything in it. Leave it empty for the whole remote."
     )
     TonalButton(
-        "Add folder",
+        if (place.path.isEmpty()) "Add the whole remote" else "Add folder",
         { onAdd(place); path = "" },
-        enabled = place.path.isNotEmpty() && place !in places,
+        enabled = place !in places,
         icon = Icons.Outlined.Add
     )
 }

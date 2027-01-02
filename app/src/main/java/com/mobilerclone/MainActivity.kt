@@ -164,6 +164,9 @@ class MainActivity : ComponentActivity() {
                 },
                 openCacheDir = app.openCacheDir,
                 onStreamStopped = { TransferAndStreamService.stopStream(app) },
+                jobs = app.jobs,
+                lastRemote = prefs.getString(KEY_LAST_REMOTE, null),
+                onRemoteOpened = { remote -> prefs.edit().putString(KEY_LAST_REMOTE, remote).apply() },
                 tagKeeper = app.tagKeeper,
                 initialKnownTags = savedKnownTags,
                 onKnownTagsChanged = { tags ->
@@ -440,6 +443,7 @@ class MainActivity : ComponentActivity() {
         private const val KEY_USE_BUILTIN_VIDEO_PLAYER = "use_builtin_video_player"
         private const val KEY_THEME_MODE = "theme_mode"
         private const val KEY_KNOWN_TAGS = "known_tags"
+        private const val KEY_LAST_REMOTE = "last_remote"
 
         private const val STATE_ACTIVE_TAB = "state_active_tab"
         private const val STATE_CURRENT_REMOTE = "state_current_remote"

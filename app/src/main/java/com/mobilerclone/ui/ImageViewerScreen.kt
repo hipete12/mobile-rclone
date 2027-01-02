@@ -72,8 +72,8 @@ import com.mobilerclone.ui.components.AppIcons
 import com.mobilerclone.ui.components.AppTopBar
 import com.mobilerclone.ui.components.BackButton
 import com.mobilerclone.ui.components.BarAction
-import com.mobilerclone.ui.components.CopySwitch
 import com.mobilerclone.ui.components.EmptyState
+import com.mobilerclone.ui.components.resolutionAction
 import com.mobilerclone.ui.explorer.TagDialog
 import com.mobilerclone.ui.explorer.TagIcon
 import com.mobilerclone.ui.explorer.favoriteAction
@@ -378,13 +378,13 @@ private fun ViewerBar(
             containerColor = Color.Transparent,
             navigationIcon = { BackButton(onClose, contentDescription = "Close viewer") },
             actions = listOfNotNull(
+                small?.let { resolutionAction(original = !it) { original -> onSwitchCopies(!original) } },
                 favoriteAction(isFavorite, onToggleFavorite),
                 BarAction(TagIcon, "Tags…", onTags),
                 if (zoomed) BarAction(Icons.Outlined.ZoomOutMap, "Reset zoom", onResetZoom) else null,
                 BarAction(Icons.AutoMirrored.Outlined.OpenInNew, "Open with…", onOpenWith)
             )
         )
-        if (small != null) CopySwitch(small, onSwitchCopies)
     }
 }
 

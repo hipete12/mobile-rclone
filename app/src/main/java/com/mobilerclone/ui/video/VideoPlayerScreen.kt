@@ -86,8 +86,8 @@ import com.mobilerclone.ui.components.AppIcons
 import com.mobilerclone.ui.components.AppTopBar
 import com.mobilerclone.ui.components.BackButton
 import com.mobilerclone.ui.components.BarAction
-import com.mobilerclone.ui.components.CopySwitch
 import com.mobilerclone.ui.components.EmptyState
+import com.mobilerclone.ui.components.resolutionAction
 import com.mobilerclone.ui.explorer.TagDialog
 import com.mobilerclone.ui.explorer.TagIcon
 import com.mobilerclone.ui.explorer.favoriteAction
@@ -321,13 +321,13 @@ private fun PlayerBar(
             ).joinToString(", "),
             containerColor = Color.Transparent,
             navigationIcon = { BackButton(onClose, contentDescription = "Close player") },
-            actions = listOf(
+            actions = listOfNotNull(
+                if (video.copy != null) resolutionAction(original = !video.showCopy) { original -> onSwitchCopy(!original) } else null,
                 favoriteAction(isFavorite, onToggleFavorite),
                 BarAction(TagIcon, "Tags…", onTags),
                 BarAction(Icons.AutoMirrored.Outlined.OpenInNew, "Open with…", onOpenWith)
             )
         )
-        if (video.copy != null) CopySwitch(video.showCopy, onSwitchCopy)
     }
 }
 

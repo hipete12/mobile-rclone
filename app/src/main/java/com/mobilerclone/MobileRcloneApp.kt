@@ -4,6 +4,7 @@ import android.app.Application
 import android.os.Environment
 import android.webkit.MimeTypeMap
 import com.mobilerclone.cache.AndroidMediaCompressor
+import com.mobilerclone.cache.CachePause
 import com.mobilerclone.cache.FolderMediaCacheManager
 import com.mobilerclone.rclone.NativeRcloneBackend
 import com.mobilerclone.rclone.RcloneBackend
@@ -20,14 +21,33 @@ import com.mobilerclone.upload.UploadQueueManager
 import java.io.File
 import kotlin.concurrent.thread
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
 class MobileRcloneApp : Application() {
     val backend: RcloneBackend by lazy { NativeRcloneBackend() }
+
+    private val jobScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+
+    /** Here and not in the activity, because jobs also go on without one. */
+    val jobs: BackgroundJobs by lazy {
+        val prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+        val saved = JobSettings(
+            suspended = prefs.getBoolean(KEY_JOBS_SUSPENDED, false),
+            waitForWifi = prefs.getBoolean(KEY_JOBS_WAIT_FOR_WIFI, true)
+        )
+        BackgroundJobs(saved) { settings ->
+            prefs.edit()
+                .putBoolean(KEY_JOBS_SUSPENDED, settings.suspended)
+                .putBoolean(KEY_JOBS_WAIT_FOR_WIFI, settings.waitForWifi)
+                .apply()
+        }.also { it.watchConnection(this) }
+    }
 
     /** Files that were downloaded to open them. */
     val openCacheDir: File get() = File(cacheDir, "open_cache")
@@ -44,7 +64,15 @@ class MobileRcloneApp : Application() {
             compressor = AndroidMediaCompressor(this),
             workRootDir = cacheDir,
             localStorageRoot = runCatching { Environment.getExternalStorageDirectory() }.getOrNull()
-        )
+        ).also { manager ->
+            // Undispatched, so that nothing starts before the first answer.
+            jobScope.launch(start = CoroutineStart.UNDISPATCHED) {
+                jobs.hold.collect { hold ->
+                    manager.backgroundScheduler.setPaused(CachePause.SUSPENDED, hold == JobHold.SUSPENDED)
+                    manager.backgroundScheduler.setPaused(CachePause.MOBILE_DATA, hold == JobHold.MOBILE_DATA)
+                }
+            }
+        }
     }
     val tagKeeper: TagKeeper by lazy { TagKeeper(backend, CoroutineScope(SupervisorJob() + Dispatchers.IO)) }
     val uploadQueueManager: UploadQueueManager by lazy {
@@ -67,7 +95,8 @@ class MobileRcloneApp : Application() {
                 override fun onUploadsFinished(remote: String) = scheduler.finishUploads(remote)
             },
             copies = mediaCacheManager.backgroundScheduler.run { UploadCopies(currentConfig, isCachingUploads, manifestUpdates) },
-            tagKeeper = tagKeeper
+            tagKeeper = tagKeeper,
+            hold = jobs.hold
         ).also { it.setTransferLimits(transferLimits) }
     }
 
@@ -200,11 +229,28 @@ class MobileRcloneApp : Application() {
                 }
                 securitySummary = res.security
                 runCatching { backend.setTransferLimits(transferLimits) }
+                runCatching { backend.holdTransfers(jobs.hold.value) }
+                jobScope.launch { followHold() }
                 isEngineReady = true
             }
         }
         uploadQueueManager.onEngineReady()
     }
+
+    private suspend fun followHold() {
+        var before: JobHold? = null
+        jobs.hold.collect { hold ->
+            runCatching { backend.holdTransfers(hold) }
+            // The service has ended while everything was suspended.
+            if (before == JobHold.SUSPENDED && hasTransfers()) {
+                runCatching { TransferAndStreamService.notifyTransfersActive(this) }
+            }
+            before = hold
+        }
+    }
+
+    private suspend fun hasTransfers() = uploadQueueManager.hasActiveBatches() ||
+        runCatching { backend.listTransfers().any { it.isUnfinished } }.getOrDefault(false)
 
     fun ensureEngineInitializedBlocking() {
         if (!isEngineReady) {
@@ -216,6 +262,8 @@ class MobileRcloneApp : Application() {
         const val PREFS_NAME = "mobile_rclone_prefs"
         private const val KEY_PARALLEL_UPLOADS = "parallel_uploads"
         private const val KEY_PARALLEL_DOWNLOADS = "parallel_downloads"
+        private const val KEY_JOBS_SUSPENDED = "jobs_suspended"
+        private const val KEY_JOBS_WAIT_FOR_WIFI = "jobs_wait_for_wifi"
 
         @Volatile
         lateinit var instance: MobileRcloneApp

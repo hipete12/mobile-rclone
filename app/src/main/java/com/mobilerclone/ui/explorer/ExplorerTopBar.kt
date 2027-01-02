@@ -261,7 +261,7 @@ private fun ColumnScope.FolderMenu(
             state.isOnThisDevice -> "Never on this device"
             !state.mediaCacheConfig.enabled -> "Off"
             state.cachesCurrentFolder -> "On"
-            else -> "Not for this folder"
+            else -> "Not in this folder"
         }
     )
     HorizontalDivider(Modifier.padding(vertical = 4.dp))

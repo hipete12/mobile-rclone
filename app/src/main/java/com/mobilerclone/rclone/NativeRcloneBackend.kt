@@ -1,5 +1,6 @@
 package com.mobilerclone.rclone
 
+import com.mobilerclone.JobHold
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
@@ -465,6 +466,15 @@ class NativeRcloneBackend : RcloneBackend {
 
     override suspend fun clearFinishedTransfers() {
         callRaw("clear_finished_transfers")
+    }
+
+    override suspend fun holdTransfers(hold: JobHold?) {
+        val scope = when (hold) {
+            JobHold.SUSPENDED -> "all"
+            JobHold.MOBILE_DATA -> "online"
+            null -> "none"
+        }
+        callRaw("hold_transfers", buildJsonObject { put("scope", scope) })
     }
 
     override suspend fun setTransferLimits(limits: TransferLimits) {

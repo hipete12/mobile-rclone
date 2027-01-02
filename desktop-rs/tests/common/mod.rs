@@ -119,10 +119,24 @@ pub fn guess_mime(name: &str) -> &'static str {
     }
 }
 
+/// The media cache with everything on these remotes.
+pub fn cached(remotes: &[&str]) -> mobile_rclone_desktop::models::MediaCacheConfig {
+    let mut config = mobile_rclone_desktop::models::MediaCacheConfig::default();
+    for remote in remotes {
+        config.add_place(mobile_rclone_desktop::models::CacheLocation::new(remote, ""));
+    }
+    config
+}
+
 pub struct FakeBackend {
     pub state: Mutex<InMemoryRemote>,
     /// Tracked uploads running now, and the most seen at once.
     pub uploads: Mutex<(usize, usize)>,
+    /// Uploads don't end before this is turned off, or before they are cancelled.
+    pub uploads_wait: AtomicBool,
+    /// The ids of uploads running now, and the paths of those that got through.
+    pub running: Mutex<std::collections::HashSet<String>>,
+    pub sent: Mutex<Vec<String>>,
     /// Two folders that show the same files, as with a shortcut.
     pub linked: Mutex<Option<(&'static str, &'static str)>>,
     /// Reading a path that ends like this fails, as with a bad connection.
@@ -138,6 +152,9 @@ impl FakeBackend {
         Self {
             state: Mutex::new(InMemoryRemote::default()),
             uploads: Mutex::new((0, 0)),
+            uploads_wait: AtomicBool::new(false),
+            running: Mutex::default(),
+            sent: Mutex::default(),
             linked: Mutex::new(None),
             unreachable: Mutex::new(None),
             listed: Mutex::default(),
@@ -348,17 +365,28 @@ impl RcloneBackend for FakeBackend {
         local_path: &str,
         remote: &str,
         path: &str,
-        _: &str,
+        id: &str,
         _: bool,
     ) -> BackendResult<()> {
+        self.running.lock().unwrap().insert(id.to_string());
         {
             let mut up = self.uploads.lock().unwrap();
             up.0 += 1;
             up.1 = up.1.max(up.0);
         }
         tokio::time::sleep(std::time::Duration::from_millis(15)).await;
-        let res = self.upload_local(local_path, remote, path).await;
+        while self.uploads_wait.load(Ordering::SeqCst) && self.running.lock().unwrap().contains(id) {
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+        let res = if self.running.lock().unwrap().remove(id) {
+            self.upload_local(local_path, remote, path).await
+        } else {
+            Err(BackendError::Remote("context canceled".to_string()))
+        };
         self.uploads.lock().unwrap().0 -= 1;
+        if res.is_ok() {
+            self.sent.lock().unwrap().push(path.to_string());
+        }
         res
     }
     async fn register_stream(&self, remote: &str, path: &str) -> BackendResult<StreamRegistration> {
@@ -416,7 +444,8 @@ impl RcloneBackend for FakeBackend {
     async fn list_transfers(&self) -> BackendResult<Vec<TransferJob>> {
         Ok(vec![])
     }
-    async fn cancel_transfer(&self, _: &str) -> BackendResult<bool> {
+    async fn cancel_transfer(&self, id: &str) -> BackendResult<bool> {
+        self.running.lock().unwrap().remove(id);
         Ok(true)
     }
     async fn clear_finished_transfers(&self) -> BackendResult<()> {

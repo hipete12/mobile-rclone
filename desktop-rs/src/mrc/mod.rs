@@ -46,6 +46,10 @@ enum Command {
     Stop,
     /// Show what the background service is doing
     Status,
+    /// Have all background jobs wait, here and in the app
+    Suspend,
+    /// Go on with the background jobs
+    Resume,
     /// Show what the background service has done
     Logs {
         /// Go on showing new lines
@@ -114,7 +118,7 @@ enum CacheCommand {
     Add {
         #[arg(required_unless_present = "all")]
         folders: Vec<String>,
-        /// Cache all online remotes
+        /// Cache all online remotes that there are now
         #[arg(long, conflicts_with = "folders")]
         all: bool,
     },
@@ -122,7 +126,7 @@ enum CacheCommand {
     Remove {
         #[arg(required_unless_present = "all")]
         folders: Vec<String>,
-        /// Don't cache all online remotes any more, only the chosen folders
+        /// Stop caching all of them
         #[arg(long, conflicts_with = "folders")]
         all: bool,
     },
@@ -270,6 +274,8 @@ impl App {
                 self.show_status();
                 Ok(())
             }
+            Command::Suspend => self.suspend(true),
+            Command::Resume => self.suspend(false),
             Command::Logs { follow, lines } => self.logs(follow, lines).await,
             Command::Install => self.install().await,
             Command::Uninstall => {
@@ -390,7 +396,7 @@ impl App {
     /// What is missing before there is something to do.
     async fn show_hints(&self) {
         let config = self.paths.load_settings().media_cache_config;
-        if !config.enabled || !config.all_remotes && config.locations.is_empty() {
+        if !config.has_places() {
             println!("Nothing is cached yet. Choose something with \"mrc cache add drive:Photos\"");
         }
     }
@@ -428,6 +434,15 @@ impl App {
         Ok(())
     }
 
+    fn suspend(&self, suspend: bool) -> Result<(), String> {
+        self.paths.change_settings(|s| s.suspend_jobs = suspend).map_err(|e| e.to_string())?;
+        match suspend {
+            true => println!("Background jobs are suspended. \"mrc resume\" goes on with them"),
+            false => println!("Background jobs go on"),
+        }
+        Ok(())
+    }
+
     fn show_status(&self) {
         let running = self.paths.is_service_running();
         let status = service::read_status(&self.paths);
@@ -445,6 +460,9 @@ impl App {
         }
         println!("mrc {} has been running since {}", status.version, show_time(status.started_at));
         let line = |what: &str, text: &str| println!("  {what:<14}{text}");
+        if status.suspended {
+            line("Suspended", "everything waits until \"mrc resume\"");
+        }
         if !status.caching {
             line("Caching", "off");
         } else if status.places.is_empty() {
@@ -501,6 +519,9 @@ impl App {
 
     /// Has the service do something and waits for it, or does it here when there is none.
     async fn work(&self, request: Request) -> Result<Status, String> {
+        if self.paths.load_settings().suspend_jobs {
+            return Err("Background jobs are suspended. \"mrc resume\" goes on with them".to_string());
+        }
         let terminal = std::io::stderr().is_terminal();
         let mut last = String::new();
         let mut show = |status: &Status| {
@@ -566,7 +587,7 @@ impl App {
 
     async fn cache_now(&self, folder: Option<String>, request: fn(Vec<Place>) -> Request) -> Result<(), String> {
         let config = self.paths.load_settings().media_cache_config;
-        if !config.enabled || !config.all_remotes && config.locations.is_empty() {
+        if !config.has_places() {
             return Err("Nothing is cached yet. Choose something with \"mrc cache add drive:Photos\"".to_string());
         }
         let places = match &folder {
@@ -612,31 +633,27 @@ impl App {
     }
 
     async fn cache_add(&self, folders: Vec<String>, all: bool) -> Result<(), String> {
-        let places = folders.iter().map(|f| parse_place(f)).collect::<Result<Vec<_>, _>>()?;
-        if !all {
-            let config = self.paths.load_settings().media_cache_config;
-            if config.enabled && config.all_remotes {
-                println!("All online remotes are cached already. \"mrc cache remove --all\" goes back to chosen folders");
-                return Ok(());
+        let mut places = folders.iter().map(|f| parse_place(f)).collect::<Result<Vec<_>, _>>()?;
+        let backend = self.open().await?;
+        if all {
+            let remotes = backend.list_remotes().await.map_err(|e| e.to_string())?;
+            places = remotes.iter().filter(|r| !is_local(r)).map(|r| Place::new(&r.name, "")).collect();
+            if places.is_empty() {
+                return Err("There are no online remotes yet. \"mrc import\" adds some".to_string());
             }
-            let backend = self.open().await?;
+        } else {
             for place in &places {
                 self.check_place(backend.as_ref(), place).await?;
             }
         }
         let saved = self.change(|s| {
             let config = &mut s.media_cache_config;
-            if all {
-                config.all_remotes = true;
-            } else {
-                config.all_remotes = false;
-                for place in places {
-                    if !config.covers(&place.remote, &place.path) {
-                        config.locations.push(place);
-                    }
+            config.enabled = true;
+            for place in places {
+                if !config.covers(&place.remote, &place.path) {
+                    config.add_place(place);
                 }
             }
-            config.enabled = true;
         })?;
         show_cached(&saved.media_cache_config);
         if self.service().is_some() {
@@ -651,9 +668,6 @@ impl App {
         let places = folders.iter().map(|f| parse_place(f)).collect::<Result<Vec<_>, _>>()?;
         let config = self.paths.load_settings().media_cache_config;
         for place in &places {
-            if config.all_remotes {
-                return Err("All online remotes are cached. Use \"mrc cache remove --all\" and add the ones you want".to_string());
-            }
             if !config.locations.contains(place) {
                 let outer = config.locations.iter().find(|l| l.contains(&place.remote, &place.path));
                 return Err(match outer {
@@ -664,10 +678,7 @@ impl App {
         }
         let saved = self.change(|s| {
             let config = &mut s.media_cache_config;
-            if all {
-                config.all_remotes = false;
-            }
-            config.locations.retain(|l| !places.contains(l));
+            config.locations.retain(|l| !all && !places.contains(l));
         })?;
         show_cached(&saved.media_cache_config);
         println!("Copies that are there already stay");
@@ -716,7 +727,7 @@ impl App {
         match command {
             DuplicatesCommand::Check => {
                 let config = self.paths.load_settings().media_cache_config;
-                if !config.enabled || !config.all_remotes && config.locations.is_empty() {
+                if !config.has_places() {
                     return Err("Only cached folders are compared. Choose some with \"mrc cache add drive:Photos\"".to_string());
                 }
                 self.work(Request::CheckDuplicates).await?;
@@ -755,7 +766,7 @@ impl App {
     }
 
     fn list_duplicates(&self) {
-        let found = list_found(&service::duplicates_dir(&self.paths), &self.paths.load_settings().duplicates);
+        let found = list_found(&service::duplicates_dir(&self.paths), &self.paths.load_settings());
         let Some(at) = found.last_checked else {
             println!("Not checked yet. \"mrc duplicates check\" does it now");
             return;
@@ -868,6 +879,9 @@ fn is_local(remote: &RemoteInfo) -> bool {
 }
 
 fn progress(status: &Status) -> String {
+    if status.suspended {
+        return "Waiting, background jobs are suspended".to_string();
+    }
     if let Some(step) = &status.checking {
         return format!("Checking for duplicates, {step}");
     }
@@ -881,8 +895,6 @@ fn progress(status: &Status) -> String {
 fn show_cached(config: &MediaCacheConfig) {
     if !config.enabled {
         println!("Caching is off");
-    } else if config.all_remotes {
-        println!("All online remotes are cached");
     } else if config.locations.is_empty() {
         println!("Nothing is cached yet");
     } else {

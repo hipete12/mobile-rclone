@@ -59,7 +59,6 @@ fun MediaCacheSettingsDialog(
     currentRemote: String,
     currentPath: String,
     isOnThisDevice: Boolean,
-    onlineRemotes: List<String>,
     onDismiss: () -> Unit,
     onSave: (MediaCacheConfig) -> Unit,
     onSyncNow: () -> Unit,
@@ -108,11 +107,11 @@ fun MediaCacheSettingsDialog(
 
         val folderChosen = config.covers(currentRemote, currentPath)
         fun withThisFolder(config: MediaCacheConfig) =
-            if (folderChosen) config else config.copy(locations = config.locations + CacheLocation(currentRemote, currentPath))
+            if (folderChosen) config else config.withPlace(CacheLocation(currentRemote, currentPath))
 
         HorizontalDivider()
-        Section("Where to cache") {
-            CachePlaces(config, onlineRemotes, onChange = { config = it })
+        Section("Folders that take part") {
+            CachePlaces(config, onChange = { config = it })
             if (!folderChosen && !isOnThisDevice) {
                 TonalButton("Add the open folder", { config = withThisFolder(config) }, icon = Icons.Outlined.Add)
             }
@@ -233,30 +232,21 @@ private fun FormatSettings(config: MediaCacheConfig, onChange: (MediaCacheConfig
     }
 }
 
-/** Which remotes and folders get small copies. Files on this device never do. */
+/** The remotes and folders that get small copies. Files on this device never do. */
 @Composable
-internal fun CachePlaces(config: MediaCacheConfig, onlineRemotes: List<String>, onChange: (MediaCacheConfig) -> Unit) {
-    ChoiceChips(
-        listOf(true, false), config.allRemotes, { onChange(config.copy(allRemotes = it)) },
-        { if (it) "All online remotes" else "Only chosen places" }
-    )
+internal fun CachePlaces(config: MediaCacheConfig, onChange: (MediaCacheConfig) -> Unit) {
     Text(
-        "Files on this device are never cached.",
+        if (config.enabled && config.locations.isEmpty()) {
+            "Nothing is chosen yet, so nothing is cached."
+        } else {
+            "Only these are cached, with everything in them. Files on this device never are."
+        },
         style = MaterialTheme.typography.bodySmall,
         color = MaterialTheme.colorScheme.onSurfaceVariant
     )
-    if (config.allRemotes) return
-    Column {
-        // Places on a remote that was removed or renamed stay visible, so they can be removed too.
-        val saved = config.locations.filter { it.path.isBlank() }.map { it.remote }
-        for (remote in (onlineRemotes + saved).distinct()) {
-            val whole = CacheLocation(remote)
-            SwitchRow(remote, whole in config.locations, { on ->
-                onChange(config.copy(locations = if (on) config.locations + whole else config.locations - whole))
-            })
-        }
-        for (place in config.locations.filter { it.path.isNotBlank() }) {
-            val label = "${place.remote}:/${place.path}"
+    if (config.locations.isNotEmpty()) Column {
+        for (place in config.locations) {
+            val label = if (place.path.isBlank()) "All of ${place.remote}" else "${place.remote}:/${place.path}"
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Icon(AppIcons.Folder, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
                 Text(
@@ -266,7 +256,7 @@ internal fun CachePlaces(config: MediaCacheConfig, onlineRemotes: List<String>, 
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f).padding(start = 12.dp)
                 )
-                AppIconButton(Icons.Outlined.Close, "Remove $label", { onChange(config.copy(locations = config.locations - place)) })
+                AppIconButton(Icons.Outlined.Close, "Remove $label", { onChange(config.withoutPlace(place)) })
             }
         }
     }

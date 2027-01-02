@@ -133,7 +133,8 @@ fn render_list(ui: &mut Ui, state: &mut DesktopAppState) {
         None => "Folders on the same remote with the same pictures".to_string(),
     };
     let has_online = state.remotes.iter().any(|r| r.name != LOCAL_REMOTE && !state.is_local_storage(&r.name));
-    let can_check = state.media_cache_config.enabled && has_online;
+    let has_places = state.media_cache_config.has_places();
+    let can_check = has_places && has_online;
     page_header(ui, "Duplicates", &subtitle, |ui| {
         if view.running.is_some() {
             if Btn::tonal("Stop").icon(icons::STOP).show(ui).clicked() {
@@ -158,7 +159,12 @@ fn render_list(ui: &mut Ui, state: &mut DesktopAppState) {
                 ),
                 CheckStep::Comparing => ("Comparing the folders", None, None),
                 CheckStep::Waiting => {
-                    ("Waiting", Some("Goes on after the transfers or the video".to_string()), None)
+                    let why = if state.jobs_suspended() {
+                        "Background jobs are suspended"
+                    } else {
+                        "Goes on after the transfers or the video"
+                    };
+                    ("Waiting", Some(why.to_string()), None)
                 }
             };
             progress_banner(ui, "dup_running", Tone::Info, icons::SEARCH, text, detail.as_deref(), progress, |_| {});
@@ -177,6 +183,8 @@ fn render_list(ui: &mut Ui, state: &mut DesktopAppState) {
     if view.groups.is_empty() {
         let (icon, title, text) = if !state.media_cache_config.enabled {
             (icons::CACHE, "Small copies are off", "Pictures are compared by their small copies. Turn them on in Settings to look for duplicates.")
+        } else if !has_places {
+            (icons::FOLDER, "No folders chosen", "Only folders that take part in the media cache are compared. Choose them in Settings, or in the menu of a folder.")
         } else if !has_online {
             (icons::CLOUD, "No online remotes", "Duplicates are only looked for on online remotes, never among the files on this device.")
         } else if view.last_checked.is_some() {
@@ -184,7 +192,7 @@ fn render_list(ui: &mut Ui, state: &mut DesktopAppState) {
         } else {
             (icons::CACHE, "Not checked yet", "Finds folders on the same remote with the same pictures, also when they are smaller copies or in another format.")
         };
-        let asks_settings = !state.media_cache_config.enabled;
+        let asks_settings = !has_places;
         empty_state(ui, icon, title, text, |ui| {
             if asks_settings && Btn::tonal("Open settings").icon(icons::SETTINGS).show(ui).clicked() {
                 state.select_tab(crate::models::AppTab::Settings);

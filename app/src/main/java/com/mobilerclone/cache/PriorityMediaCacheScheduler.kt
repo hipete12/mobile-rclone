@@ -404,7 +404,7 @@ class PriorityMediaCacheScheduler(
                 return@update
             }
             stopped = false
-            if (old.allRemotes != cfg.allRemotes || old.locations != cfg.locations) {
+            if (old.locations != cfg.locations) {
                 // Folders that were left out may be wanted now.
                 seen.clear()
                 uncount(takeWaiting { !cfg.covers(it.remote, it.path) })

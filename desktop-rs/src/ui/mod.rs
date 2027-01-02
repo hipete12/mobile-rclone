@@ -364,8 +364,27 @@ impl DesktopApp {
             });
     }
 
+    fn render_suspended(&mut self, ui: &mut egui::Ui, palette: &ThemePalette) {
+        let size = Vec2::new(ui.available_width(), 32.0);
+        let (rect, response) = ui.allocate_exact_size(size, Sense::hover());
+        let button = Rect::from_min_max(pos2(rect.right() - 72.0, rect.top()), rect.right_bottom());
+        let icon = pos2(rect.left() + 18.0, rect.center().y);
+        widgets::paint_icon(ui, icon, icons::PAUSE, FONT_ICON, palette.accent_amber);
+        let text = Rect::from_min_max(pos2(rect.left() + 36.0, rect.top()), button.left_bottom());
+        widgets::paint_text(ui, text, "Suspended", regular(FONT_SMALL), palette.accent_amber, egui::Align::Min);
+        response.on_hover_text("Background jobs wait until you resume them");
+        let layout = egui::Layout::right_to_left(egui::Align::Center);
+        let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(button).layout(layout));
+        if widgets::Btn::ghost("Resume").small().show(&mut ui).clicked() {
+            self.state.suspend_jobs(false);
+        }
+    }
+
     fn render_sidebar_footer(&mut self, ui: &mut egui::Ui, palette: &ThemePalette) {
         ui.spacing_mut().item_spacing.y = 2.0;
+        if self.state.jobs_suspended() {
+            self.render_suspended(ui, palette);
+        }
         let (rect, response) =
             ui.allocate_exact_size(Vec2::new(ui.available_width(), 32.0), Sense::hover());
         let cy = rect.center().y;

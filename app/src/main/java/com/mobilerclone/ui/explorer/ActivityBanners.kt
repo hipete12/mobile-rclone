@@ -12,6 +12,7 @@ import androidx.compose.material.icons.outlined.FileDownload
 import androidx.compose.material.icons.outlined.FileUpload
 import androidx.compose.material.icons.outlined.PauseCircle
 import androidx.compose.material.icons.outlined.PhotoLibrary
+import androidx.compose.material.icons.outlined.WifiOff
 import androidx.compose.material.icons.outlined.Podcasts
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
@@ -37,6 +38,8 @@ import com.mobilerclone.ui.components.Tone
 import com.mobilerclone.ui.components.color
 import com.mobilerclone.ui.components.softColor
 import com.mobilerclone.ui.theme.Dimens
+import com.mobilerclone.JobHold
+import com.mobilerclone.ui.AppTab
 import com.mobilerclone.upload.UploadBatch
 import com.mobilerclone.upload.UploadBatchStatus
 
@@ -59,6 +62,7 @@ internal fun ActivityBanners(
     padding: PaddingValues
 ) {
     val activities = listOfNotNull(
+        holdActivity(state, controller),
         state.uploadBatches.run { firstOrNull { it.isActive || it.canResume } ?: firstOrNull { it.isCaching } }?.let { transferActivity(it, controller) },
         state.activeStream?.let { stream ->
             Activity(
@@ -84,6 +88,28 @@ internal fun ActivityBanners(
             ActivityRow(activity)
         }
     }
+}
+
+/** Why nothing goes on, if there is something to do or the user may have forgotten it. */
+private fun holdActivity(state: MainUiState, controller: MainController): Activity? = when {
+    state.jobHold == JobHold.SUSPENDED -> Activity(
+        Icons.Outlined.PauseCircle, "Background jobs are suspended",
+        tone = Tone.WARN,
+        button = "Resume" to { controller.suspendJobs(false) }
+    )
+    state.isSomethingHeld -> Activity(
+        Icons.Outlined.WifiOff, "On mobile data, waiting for Wi-Fi",
+        tone = Tone.WARN,
+        button = "Settings" to { controller.selectTab(AppTab.SETTINGS) }
+    )
+    else -> null
+}
+
+/** The line of [holdActivity] alone, for other pages. */
+@Composable
+internal fun JobHoldBanner(state: MainUiState, controller: MainController, modifier: Modifier = Modifier) {
+    val activity = holdActivity(state, controller) ?: return
+    AppCard(modifier, contentPadding = PaddingValues()) { ActivityRow(activity) }
 }
 
 private fun transferActivity(batch: UploadBatch, controller: MainController): Activity {
@@ -113,6 +139,8 @@ private fun transferActivity(batch: UploadBatch, controller: MainController): Ac
     val text = if (batch.status == UploadBatchStatus.PREPARING) {
         val count = if (batch.totalFiles > 0) "${batch.stagedFiles} of ${counted(batch.totalFiles, "file")}" else "files"
         "Preparing $count – ${batch.title}"
+    } else if (batch.status == UploadBatchStatus.QUEUED) {
+        "$noun waiting, $short – ${batch.title}"
     } else {
         "${batch.verbPresent} $short – ${batch.activeFileName.ifBlank { batch.title }}"
     }
@@ -129,6 +157,8 @@ private fun cacheActivity(state: MainUiState, controller: MainController, onOpen
     val open = { controller.openProgressDetail(ProgressDetailTarget.MediaCache) }
     val background = state.backgroundCacheStatus
     if (background.isVisible) {
+        // The line above says it for all jobs.
+        if (state.jobHold != null) return null
         val paused = background.paused
         return Activity(
             if (paused == null) Icons.Outlined.PhotoLibrary else Icons.Outlined.PauseCircle,

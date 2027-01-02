@@ -25,6 +25,7 @@ A fast, native Android file explorer powered by an embedded **Go `rclone`** core
   - Switches between the small copy from the media cache and the original while it plays. The player and the picture viewer remember the choice for the next files. The desktop app needs `ffmpeg` on the `PATH`.
 - **Media Cache (Android & Desktop)**
   - Keeps small copies of pictures and videos in `.img` next to them on the remote, so that all your devices share them. Files on the device never get one.
+  - Off until you choose folders, in the menu of a folder or in Settings. Only these take part, with everything in them, and a folder that is renamed or moved in the app stays chosen. Older versions cached all online remotes unless told otherwise; that no longer happens, so choose your folders after updating. Copies that are there stay.
   - Pictures that are uploaded get their copy from the file on the device, while the upload is still running. They are not downloaded again for it.
   - Devices that work on the same folder at the same time look every 20 seconds which copies the others have made, and take other files.
 - **Tags and Favorites (Android & Desktop)**
@@ -37,7 +38,7 @@ A fast, native Android file explorer powered by an embedded **Go `rclone`** core
   - The tag filter can search the subfolders too: it shows only the pictures and videos that fit, and only these count towards the limit. Storages that list a whole tree at once (such as S3, Backblaze B2, Google Drive and pCloud) are asked only for the folders with tags, others folder by folder.
 - **Duplicate Folders (Desktop)**
   - Finds folders on the same remote with the same pictures, at any depth, also when they are smaller copies or in another format. Shows both folders next to each other, match by match, and deletes the matching pictures or the whole folder on one side.
-  - Compares fingerprints of about 200 bytes per picture, which both apps make together with the small copies and keep in `.img/fingerprints/`. Only new pictures are ever read, and only folders with small copies take part.
+  - Compares fingerprints of about 200 bytes per picture, which both apps make together with the small copies and keep in `.img/fingerprints/`. Only new pictures are ever read, and only folders with small copies take part. These are the folders chosen for the media cache. The daily check is off until you turn it on.
   - Files on the device never take part, and folders can be left out. Right before deleting, both folders are read again: if anything is different from what was shown, nothing is deleted.
   - Devices share what they have found, "Keep both" and the folders that are left out, in the hidden folder `.mobile-rclone` on the remote. A check that another device did a short while ago is not done again.
 - **`mrc`, the version for the terminal (Linux)**
@@ -48,6 +49,10 @@ A fast, native Android file explorer powered by an embedded **Go `rclone`** core
   - **Android `DocumentsProvider`** exposes all configured remotes natively in Android's system file picker.
 - **Background Transfer Queue**
   - Android Foreground Service with live transfer notifications, speed/progress tracking, and cancellation.
+  - **Settings > Background jobs** suspends everything in the background on Android and desktop: transfers, small copies and the check for duplicates. They go on by themselves when it is turned off again, without sending finished files twice. A file that was half done starts again.
+  - On Android, background jobs also wait for Wi-Fi while the phone is on mobile data. This can be turned off. Opening files still works.
+- **Starts where you were**
+  - Both apps open the remote that was open last.
 
 ## mrc for the terminal
 
@@ -71,12 +76,13 @@ Remotes with a login in the browser, such as Google Drive, are added in the app 
 | Command | What it does |
 | --- | --- |
 | `mrc start`, `stop`, `status`, `logs` | The service in the background, without systemd |
+| `mrc suspend`, `resume` | Has all background jobs wait, also those of the desktop app on this computer |
 | `mrc install`, `uninstall` | Has systemd start it, also after a restart. Run it without `sudo` |
-| `mrc cache add`, `remove`, `list` | What is cached: remotes or folders with everything in them |
+| `mrc cache add`, `remove`, `list` | What is cached: remotes or folders with everything in them. Nothing is before you add it |
 | `mrc cache now [folder]` | Looks for new files right away. The service does it every 6 hours |
 | `mrc cache refresh [folder]` | Makes copies that are there again with the current settings |
 | `mrc cache config` | Shows formats, sizes and quality, or changes them, for example `--image-quality 70 --image-size 1920`. `--edit` asks for each one |
-| `mrc duplicates check`, `list`, `config` | Folders with the same pictures. The service checks once a day. `mrc` never deletes any, that is done in the desktop app |
+| `mrc duplicates check`, `list`, `config` | Folders with the same pictures. `--daily on` has the service check once a day. `mrc` never deletes any, that is done in the desktop app |
 | `mrc remotes`, `import`, `ls`, `upload`, `download` | Remotes and files |
 
 On a computer with the desktop app, both use the same remotes and settings. While the service runs, the app leaves the work in the background to it.

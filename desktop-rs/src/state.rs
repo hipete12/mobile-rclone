@@ -15,7 +15,7 @@ use crate::models::{
     EditorDocument, EntropyEstimate, ExplorerViewMode, FileEntry, FolderCacheStatus,
     GeneratedSecret, GridViewConfig, ImageViewerState, MediaCacheConfig, MediaCacheManifest,
     OpenStrategy, ProgressDetailTarget, RemoteInfo, SecuritySummary, SortOrder,
-    StreamRegistration, StreamStatus, ThemeMode, TransferBatchDirection, TransferBatchItemStatus,
+    move_places, StreamRegistration, StreamStatus, ThemeMode, TransferBatchDirection, TransferBatchItemStatus,
     TransferBatchStatus, TransferJob, ValidationResult, LOCAL_REMOTE, MAX_PARALLEL_FILES,
 };
 use crate::tags::{is_tags_file, FileMove, HostTags, TagKeeper, TagTable, TAGS_FILE_NAME};
@@ -50,6 +50,10 @@ pub enum AppMessage {
         /// Size and time of the file that was read.
         file: Option<(i64, i64)>,
         result: Result<TagTable, String>,
+    },
+    FolderMoved {
+        from: CacheLocation,
+        to: CacheLocation,
     },
     TagsSaved {
         remote: String,
@@ -491,6 +495,9 @@ pub struct DesktopAppState {
     pub error_message: Option<String>,
 
     // Files transferred at once per direction, shared with running batches
+    /// Background jobs wait. Shared with the running batches.
+    suspend_jobs: Arc<AtomicBool>,
+    last_remote: String,
     parallel_uploads: Arc<AtomicUsize>,
     parallel_downloads: Arc<AtomicUsize>,
 
@@ -507,6 +514,23 @@ pub struct DesktopAppState {
     // Repaint hook for GUI mode
     pub on_notify: Option<Arc<dyn Fn() + Send + Sync>>,
     notify_slot: Arc<StdMutex<Option<Arc<dyn Fn() + Send + Sync>>>>,
+}
+
+fn folder_moved(
+    tx: &mpsc::UnboundedSender<AppMessage>,
+    notify: &Option<Arc<dyn Fn() + Send + Sync>>,
+    from: (&str, &str),
+    to: (&str, &str),
+) {
+    let (from, to) = (CacheLocation::new(from.0, from.1), CacheLocation::new(to.0, to.1));
+    DesktopAppState::emit_from(tx, notify, AppMessage::FolderMoved { from, to });
+}
+
+/// What applies to all batches. It is read all the time, so that changes apply right away.
+struct BatchRules {
+    /// Files at once.
+    limit: Arc<AtomicUsize>,
+    suspend: Arc<AtomicBool>,
 }
 
 impl DesktopAppState {
@@ -602,6 +626,9 @@ impl DesktopAppState {
         });
         let tag_keeper = TagKeeper::new(Arc::clone(&backend), rt.clone(), on_tags);
 
+        media_cache_scheduler.set_paused(CachePause::Suspended, settings.suspend_jobs);
+        duplicates.set_waiting(settings.suspend_jobs, false);
+
         remove_opened_media(&paths.open_cache_dir());
         Self {
             backend,
@@ -693,6 +720,8 @@ impl DesktopAppState {
             viewer_focus_index: Arc::new(AtomicUsize::new(0)),
             status_message: None,
             error_message: None,
+            suspend_jobs: Arc::new(AtomicBool::new(settings.suspend_jobs)),
+            last_remote: settings.last_remote,
             parallel_uploads: Arc::new(AtomicUsize::new(clamp_parallel(settings.parallel_uploads))),
             parallel_downloads: Arc::new(AtomicUsize::new(clamp_parallel(settings.parallel_downloads))),
             duplicates,
@@ -719,26 +748,60 @@ impl DesktopAppState {
         self.parallel_downloads.load(Ordering::Relaxed)
     }
 
+    pub fn jobs_suspended(&self) -> bool {
+        self.suspend_jobs.load(Ordering::Relaxed)
+    }
+
+    /// Has transfers, the media cache and the check for duplicates wait, or go on by themselves.
+    /// The service of `mrc` does the same.
+    pub fn suspend_jobs(&mut self, suspend: bool) {
+        self.suspend_jobs.store(suspend, Ordering::Relaxed);
+        self.persist_settings();
+        self.update_cache_pauses();
+        self.send_limits();
+    }
+
     /// Sets how many files upload and download at once, counted over all transfers.
     pub fn set_parallel_files(&mut self, uploads: usize, downloads: usize) {
         self.parallel_uploads.store(clamp_parallel(uploads), Ordering::Relaxed);
         self.parallel_downloads.store(clamp_parallel(downloads), Ordering::Relaxed);
         self.persist_settings();
+        self.send_limits();
+    }
+
+    /// Tells the engine how many files it may transfer, and whether its jobs wait.
+    fn send_limits(&self) {
         let (uploads, downloads) =
             (Arc::clone(&self.parallel_uploads), Arc::clone(&self.parallel_downloads));
+        let suspend = Arc::clone(&self.suspend_jobs);
         let turn = Arc::clone(&self.limits_turn);
         let backend = Arc::clone(&self.backend);
         let tx = self.tx.clone();
         let notify = self.on_notify.clone();
         self.rt.spawn(async move {
-            // One after the other with the numbers of that moment: the engine ends up with the last.
-            let _turn = turn.lock().await;
-            let (uploads, downloads) =
-                (uploads.load(Ordering::Relaxed), downloads.load(Ordering::Relaxed));
-            if let Err(err) = backend.set_transfer_limits(uploads, downloads).await {
-                Self::emit_from(&tx, &notify, AppMessage::Error(err.to_string()));
-            }
+            Self::apply_limits(&*backend, &turn, &uploads, &downloads, &suspend, |err| {
+                Self::emit_from(&tx, &notify, AppMessage::Error(err))
+            })
+            .await;
         });
+    }
+
+    /// One after the other with the values of that moment: the engine ends up with the last.
+    async fn apply_limits(
+        backend: &dyn RcloneBackend,
+        turn: &tokio::sync::Mutex<()>,
+        uploads: &AtomicUsize,
+        downloads: &AtomicUsize,
+        suspend: &AtomicBool,
+        report: impl FnOnce(String),
+    ) {
+        let _turn = turn.lock().await;
+        let (uploads, downloads) = (uploads.load(Ordering::Relaxed), downloads.load(Ordering::Relaxed));
+        let limited = backend.set_transfer_limits(uploads, downloads).await;
+        let held = backend.hold_transfers(suspend.load(Ordering::Relaxed)).await;
+        if let Err(err) = limited.and(held) {
+            report(err.to_string());
+        }
     }
 
     /// True when the remote keeps its files on this device, also through an alias or crypt remote.
@@ -795,6 +858,8 @@ impl DesktopAppState {
             parallel_downloads: self.parallel_downloads(),
             duplicates: self.duplicate_config.clone(),
             known_tags: self.known_tags.clone(),
+            suspend_jobs: self.jobs_suspended(),
+            last_remote: self.last_remote.clone(),
             ..saved.clone()
         }
     }
@@ -829,10 +894,15 @@ impl DesktopAppState {
         let new_parallel = parallel != (self.parallel_uploads(), self.parallel_downloads());
         self.parallel_uploads.store(clamp_parallel(parallel.0), Ordering::Relaxed);
         self.parallel_downloads.store(clamp_parallel(parallel.1), Ordering::Relaxed);
+        self.last_remote = new.last_remote;
+        let suspended = self.suspend_jobs.swap(new.suspend_jobs, Ordering::Relaxed);
         let duplicates = std::mem::replace(&mut self.duplicate_config, new.duplicates.normalized());
         let cache = std::mem::replace(&mut self.media_cache_config, new.media_cache_config);
         if new_parallel {
             self.set_parallel_files(parallel.0, parallel.1);
+        }
+        if suspended != new.suspend_jobs {
+            self.suspend_jobs(new.suspend_jobs);
         }
         if duplicates != self.duplicate_config {
             self.set_duplicate_config(self.duplicate_config.clone());
@@ -1003,19 +1073,25 @@ impl DesktopAppState {
         let paths = self.paths.clone();
         let tx = self.tx.clone();
         let notify = self.on_notify.clone();
-        let (uploads, downloads) = (self.parallel_uploads(), self.parallel_downloads());
+        let (uploads, downloads) =
+            (Arc::clone(&self.parallel_uploads), Arc::clone(&self.parallel_downloads));
+        let suspend = Arc::clone(&self.suspend_jobs);
+        let turn = Arc::clone(&self.limits_turn);
+        let last_remote = self.last_remote.clone();
 
         self.rt.spawn(async move {
             match paths.open_vault(backend.as_ref()).await {
                 Ok(init_res) => {
-                    if let Err(err) = backend.set_transfer_limits(uploads, downloads).await {
-                        Self::emit_from(&tx, &notify, AppMessage::Error(err.to_string()));
-                    }
+                    Self::apply_limits(&*backend, &turn, &uploads, &downloads, &suspend, |err| {
+                        Self::emit_from(&tx, &notify, AppMessage::Error(err))
+                    })
+                    .await;
                     let templates = backend.supported_backends().await.unwrap_or_default();
                     let remotes = backend.list_remotes().await.unwrap_or_default();
                     let initial_remote = remotes
                         .iter()
-                        .find(|r| r.is_default_local)
+                        .find(|r| r.name == last_remote)
+                        .or_else(|| remotes.iter().find(|r| r.is_default_local))
                         .or_else(|| remotes.first())
                         .map(|r| r.name.clone())
                         .unwrap_or_else(|| "local".to_string());
@@ -1112,6 +1188,7 @@ impl DesktopAppState {
                         self.take_tags(&folder, file, result);
                     }
                 }
+                AppMessage::FolderMoved { from, to } => self.on_folder_moved(&from, &to),
                 AppMessage::TagsSaved { remote, folder, result } => {
                     self.on_tags_saved(&remote, &folder, result)
                 }
@@ -1395,6 +1472,10 @@ impl DesktopAppState {
             self.set_entries(Vec::new());
         }
         self.current_remote = remote.to_string();
+        if self.last_remote != remote {
+            self.last_remote = remote.to_string();
+            self.persist_settings();
+        }
         self.current_path = path.trim_matches('/').to_string();
         self.selected_paths.clear();
         self.search_query.clear();
@@ -1547,6 +1628,34 @@ impl DesktopAppState {
         self.active_grid_thumb_keys.clear();
     }
 
+    /// Has a folder of the current remote take part in the media cache and the check for
+    /// duplicates, with everything in it, or not any more.
+    pub fn choose_folder(&mut self, path: &str, take_part: bool) {
+        let place = CacheLocation::new(&self.current_remote, path);
+        let name = path.rsplit('/').next().unwrap_or(path);
+        let mut config = self.media_cache_config.clone();
+        self.status_message = Some(if take_part {
+            config.add_place(place);
+            format!("{name} is cached from now on. Copies are made when you open it")
+        } else {
+            config.locations.retain(|l| *l != place);
+            format!("{name} isn't cached any more. Copies that are there stay")
+        });
+        self.update_media_cache_config(config);
+    }
+
+    /// Folders that were chosen or left out stay so under their new name.
+    fn on_folder_moved(&mut self, from: &CacheLocation, to: &CacheLocation) {
+        let mut cache = self.media_cache_config.clone();
+        if move_places(&mut cache.locations, from, to) {
+            self.update_media_cache_config(cache);
+        }
+        let mut duplicates = self.duplicate_config.clone();
+        if move_places(&mut duplicates.excluded, from, to) {
+            self.set_duplicate_config(duplicates);
+        }
+    }
+
     pub fn update_media_cache_config(&mut self, config: MediaCacheConfig) {
         self.media_cache_config = config.normalized();
         self.persist_settings();
@@ -1623,8 +1732,10 @@ impl DesktopAppState {
         self.media_cache_scheduler.set_paused(CachePause::Transfer, transferring);
         let playing = self.active_stream.is_some() || self.video.is_some();
         self.media_cache_scheduler.set_paused(CachePause::Playback, playing);
+        let suspended = self.jobs_suspended();
+        self.media_cache_scheduler.set_paused(CachePause::Suspended, suspended);
         self.duplicates
-            .set_waiting(transferring || playing, self.background_cache_status.is_running);
+            .set_waiting(transferring || playing || suspended, self.background_cache_status.is_running);
     }
 
     pub fn clear_current_folder_cache(&mut self) {
@@ -1954,6 +2065,9 @@ impl DesktopAppState {
                     tagged.retain(|file| file.from.1 != entry.path);
                 }
                 keeper.restore(replaced).await;
+                if result.is_ok() && entry.is_dir {
+                    folder_moved(&tx, &notify, (&remote, &entry.path), (&remote, &new_path));
+                }
                 match result {
                     // Moving it back would take along what was there before.
                     Ok(()) if is_taken(&there, &entry.name) => merged += 1,
@@ -2047,7 +2161,9 @@ impl DesktopAppState {
                         {
                             Ok(()) => {
                                 restored += 1;
-                                if !is_dir {
+                                if is_dir {
+                                    folder_moved(&tx, &notify, (&dst_remote, &dst_path), (&src_remote, &src_path));
+                                } else {
                                     let (from, to) = ((dst_remote, dst_path), (src_remote, src_path));
                                     tagged.push(FileMove { from, to });
                                 }
@@ -2096,7 +2212,9 @@ impl DesktopAppState {
                     is_dir,
                 } => match backend.rename(&remote, &new_path, &old_path, is_dir).await {
                     Ok(()) => {
-                        if !is_dir {
+                        if is_dir {
+                            folder_moved(&tx, &notify, (&remote, &new_path), (&remote, &old_path));
+                        } else {
                             let (from, to) = ((remote.clone(), new_path), (remote, old_path.clone()));
                             tagged.push(FileMove { from, to });
                         }
@@ -2267,7 +2385,10 @@ impl DesktopAppState {
                 if is_done && !is_cut && file.from.0 == "local" {
                     scheduler.add_uploaded_from_storage(&file.from.1, &dst_remote, &file.to.1).await;
                 }
-                if is_done && !is_dir {
+                if is_done && is_dir && is_cut {
+                    let (from, to) = (&file.from, &file.to);
+                    folder_moved(&tx, &notify, (&from.0, &from.1), (&to.0, &to.1));
+                } else if is_done && !is_dir {
                     tagged.push(file);
                 }
             }
@@ -2602,6 +2723,9 @@ impl DesktopAppState {
                         &notify,
                         AppMessage::Status(format!("Renamed to {} (Ctrl+Z to undo)", label)),
                     );
+                    if entry.is_dir {
+                        folder_moved(&tx, &notify, (&remote, &old_path), (&remote, &new_path));
+                    }
                     Self::emit_from(&tx, &notify, AppMessage::RefreshDirectory);
                     if entry.is_dir {
                         duplicates.forget_if_gone(vec![(remote, old_path)]).await;
@@ -2762,27 +2886,32 @@ impl DesktopAppState {
         self.batches[idx].last_error.clear();
         self.batches[idx].status = TransferBatchStatus::Running;
         let snapshot = self.batches[idx].clone();
+        self.run_batch(snapshot);
+    }
+
+    /// Transfers what is left of a batch.
+    fn run_batch(&mut self, batch: DesktopTransferBatch) {
         let pause_flag = Arc::new(AtomicBool::new(false));
         let cancel_flag = Arc::new(AtomicBool::new(false));
-        self.batch_controls.insert(
-            batch_id.to_string(),
-            (Arc::clone(&pause_flag), Arc::clone(&cancel_flag)),
-        );
-
+        self.batch_controls
+            .insert(batch.id.clone(), (Arc::clone(&pause_flag), Arc::clone(&cancel_flag)));
         let backend = Arc::clone(&self.backend);
         let cache = Arc::clone(&self.media_cache_scheduler);
         let tx = self.tx.clone();
         let notify = self.on_notify.clone();
-        let limit = match snapshot.direction {
+        let rules = self.batch_rules(batch.direction);
+        self.rt.spawn(async move {
+            Self::execute_desktop_batch(backend, cache, tx, notify, batch, pause_flag, cancel_flag, rules)
+                .await;
+        });
+    }
+
+    fn batch_rules(&self, direction: TransferBatchDirection) -> BatchRules {
+        let limit = match direction {
             TransferBatchDirection::Upload => Arc::clone(&self.parallel_uploads),
             TransferBatchDirection::Download => Arc::clone(&self.parallel_downloads),
         };
-        self.rt.spawn(async move {
-            Self::execute_desktop_batch(
-                backend, cache, tx, notify, snapshot, pause_flag, cancel_flag, limit,
-            )
-            .await;
-        });
+        BatchRules { limit, suspend: Arc::clone(&self.suspend_jobs) }
     }
 
     pub fn remove_batch(&mut self, batch_id: &str) {
@@ -2832,7 +2961,8 @@ impl DesktopAppState {
         );
     }
 
-    /// Transfers the files of a batch, up to `limit` at once.
+    /// Transfers the files of a batch, up to a limit at once. While background jobs are suspended
+    /// its files stop, and start again afterwards.
     async fn execute_desktop_batch(
         backend: Arc<dyn RcloneBackend>,
         media_cache: Arc<PriorityMediaCacheScheduler>,
@@ -2841,7 +2971,7 @@ impl DesktopAppState {
         mut batch: DesktopTransferBatch,
         pause_flag: Arc<AtomicBool>,
         cancel_flag: Arc<AtomicBool>,
-        limit: Arc<AtomicUsize>,
+        rules: BatchRules,
     ) {
         let is_download = batch.direction == TransferBatchDirection::Download;
         let past_verb = if is_download { "Downloaded" } else { "Uploaded" };
@@ -2852,6 +2982,10 @@ impl DesktopAppState {
         // Bytes done, size and speed of every file being transferred right now.
         let mut in_flight: BTreeMap<usize, (i64, i64, f64)> = BTreeMap::new();
         let mut next = 0;
+        // The files before this one were looked at already.
+        let mut seen = 0;
+        // Files that were stopped because background jobs are suspended.
+        let mut interrupted: HashSet<usize> = HashSet::new();
         let mut ticker = tokio::time::interval(std::time::Duration::from_millis(250));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         // Every update copies the list of files. With thousands of small files that would take longer
@@ -2865,22 +2999,28 @@ impl DesktopAppState {
         };
         let stopping =
             || cancel_flag.load(Ordering::Relaxed) || pause_flag.load(Ordering::Relaxed);
+        let suspended = || rules.suspend.load(Ordering::Relaxed);
 
         loop {
             // The limit is read every time, so a new setting applies to running batches too.
             let started = next;
             while !stopping()
+                && !suspended()
                 && next < batch.items.len()
-                && in_flight.len() < limit.load(Ordering::Relaxed).max(1)
+                && in_flight.len() < rules.limit.load(Ordering::Relaxed).max(1)
             {
                 let idx = next;
                 next += 1;
-                if batch.items[idx].status == TransferBatchItemStatus::Completed {
-                    if batch.only_changed {
+                let is_new = idx >= seen;
+                seen = seen.max(next);
+                if batch.items[idx].status != TransferBatchItemStatus::Pending {
+                    let is_done = batch.items[idx].status == TransferBatchItemStatus::Completed;
+                    if batch.only_changed && is_done && is_new {
                         add_to_cache(&batch.items[idx], false);
                     }
                     continue;
                 }
+                batch.status = TransferBatchStatus::Running;
                 let item = &mut Arc::make_mut(&mut batch.items)[idx];
                 item.status = TransferBatchItemStatus::Running;
                 item.error.clear();
@@ -2933,7 +3073,18 @@ impl DesktopAppState {
                 });
             }
             if running.is_empty() {
-                break;
+                if stopping() || next >= batch.items.len() {
+                    break;
+                }
+                if batch.status != TransferBatchStatus::Waiting {
+                    batch.status = TransferBatchStatus::Waiting;
+                    batch.status_detail =
+                        format!("Waiting ({}/{} files)", batch.completed_files, batch.total_files);
+                    Self::show_active_files(&mut batch, &in_flight, pres_verb);
+                    Self::emit_from(&tx, &notify, AppMessage::BatchUpdated(batch.clone()));
+                }
+                ticker.tick().await;
+                continue;
             }
             if next > started && shown.map_or(true, |t| t.elapsed() >= pause) {
                 shown = Some(std::time::Instant::now());
@@ -2945,6 +3096,7 @@ impl DesktopAppState {
                 Some(done) = running.join_next() => {
                     let Ok((idx, res)) = done else { continue };
                     in_flight.remove(&idx);
+                    let was_interrupted = interrupted.remove(&idx);
                     let item = &mut Arc::make_mut(&mut batch.items)[idx];
                     match res {
                         Ok(moved) => {
@@ -2964,6 +3116,10 @@ impl DesktopAppState {
                             }
                         }
                         Err(_) if stopping() => item.status = TransferBatchItemStatus::Pending,
+                        Err(_) if was_interrupted => {
+                            item.status = TransferBatchItemStatus::Pending;
+                            next = next.min(idx);
+                        }
                         Err(err) => {
                             item.status = TransferBatchItemStatus::Failed;
                             item.error = err.clone();
@@ -2975,7 +3131,8 @@ impl DesktopAppState {
                 _ = ticker.tick() => {
                     for (idx, (done, total, speed)) in &mut in_flight {
                         let id = format!("{}#{}", batch.id, idx);
-                        if stopping() {
+                        if stopping() || suspended() {
+                            interrupted.insert(*idx);
                             let _ = backend.cancel_transfer(&id).await;
                         } else if let Ok(job) = backend.get_transfer(&id).await {
                             *done = job.transferred_bytes.max(0);
@@ -3127,40 +3284,23 @@ impl DesktopAppState {
         );
 
         let initial = DesktopTransferBatch {
-            id: batch_id,
-            title: title.clone(),
-            direction: TransferBatchDirection::Upload,
-            src_remote: "local".to_string(),
-            src_dir: String::new(),
-            dst_remote: dst_remote.clone(),
-            dst_dir: dst_dir.clone(),
-            status: TransferBatchStatus::Preparing,
             status_detail: if only_changed {
                 format!("Comparing \"{}\" with the remote…", title)
             } else {
                 format!("Scanning \"{}\"…", title)
             },
-            last_error: String::new(),
-            created_at_ms: crate::media_cache::now_millis(),
-            total_files: 0,
-            completed_files: 0,
-            failed_files: 0,
-            total_bytes: 0,
-            completed_bytes: 0,
-            active_file_name: String::new(),
-            active_file_transferred: 0,
-            active_file_total: 0,
-            speed_bytes_per_sec: 0.0,
             only_changed,
-            unchanged_files: 0,
-            items: Arc::default(),
-            pictures_to_cache: 0,
-            pictures_cached: 0,
-            is_caching: false,
+            ..DesktopTransferBatch::preparing(
+                batch_id,
+                &title,
+                TransferBatchDirection::Upload,
+                (LOCAL_REMOTE, ""),
+                (&dst_remote, &dst_dir),
+            )
         };
         self.upsert_batch(initial.clone());
         self.status_message = Some(format!("Preparing upload for \"{}\"…", title));
-        let limit = Arc::clone(&self.parallel_uploads);
+        let rules = self.batch_rules(TransferBatchDirection::Upload);
 
         let backend = Arc::clone(&self.backend);
         let cache = Arc::clone(&self.media_cache_scheduler);
@@ -3274,7 +3414,7 @@ impl DesktopAppState {
                 prepared,
                 pause_flag,
                 Arc::clone(&cancel_flag),
-                limit,
+                rules,
             )
             .await;
             if !cancel_flag.load(Ordering::Relaxed) {
@@ -3395,33 +3535,33 @@ impl DesktopAppState {
     }
 
     pub fn download_entry_to_host_file(&mut self, entry: FileEntry, dest_path: PathBuf) {
-        let remote = self.current_remote.clone();
-        let backend = Arc::clone(&self.backend);
-        let tx = self.tx.clone();
-        let notify = self.on_notify.clone();
-        self.status_message = Some(format!("Downloading {}…", entry.name));
-
-        self.rt.spawn(async move {
-            let res = backend
-                .download_local_tracked(&remote, &entry.path, &dest_path.to_string_lossy())
-                .await;
-            if let Ok(jobs) = backend.list_transfers().await {
-                Self::emit_from(&tx, &notify, AppMessage::TransfersLoaded(jobs));
-            }
-            match res {
-                Ok(bytes) => Self::emit_from(
-                    &tx,
-                    &notify,
-                    AppMessage::Status(format!(
-                        "Saved {} ({}) to {}",
-                        entry.name,
-                        crate::helpers::format_bytes(bytes),
-                        dest_path.display()
-                    )),
-                ),
-                Err(err) => Self::emit_from(&tx, &notify, AppMessage::Error(err.to_string())),
-            }
-        });
+        let size = entry.size.max(0);
+        let folder = dest_path.parent().unwrap_or(&dest_path).to_string_lossy().into_owned();
+        let batch = DesktopTransferBatch {
+            status: TransferBatchStatus::Running,
+            total_files: 1,
+            total_bytes: size,
+            items: Arc::new(vec![DesktopBatchItem {
+                index: 0,
+                display_name: entry.name.clone(),
+                source_local_path: String::new(),
+                remote_path: entry.path.clone(),
+                local_dest_path: dest_path.to_string_lossy().into_owned(),
+                size_bytes: size,
+                status: TransferBatchItemStatus::Pending,
+                unchanged: false,
+                error: String::new(),
+            }]),
+            ..DesktopTransferBatch::preparing(
+                self.alloc_batch_id(),
+                &entry.name,
+                TransferBatchDirection::Download,
+                (&self.current_remote, &parent_path(&entry.path)),
+                (LOCAL_REMOTE, &folder),
+            )
+        };
+        self.upsert_batch(batch.clone());
+        self.run_batch(batch);
     }
 
     pub fn download_remote_entries_to_dir(&mut self, entries: Vec<FileEntry>, dest_root: PathBuf) {
@@ -3444,36 +3584,18 @@ impl DesktopAppState {
         );
 
         let initial = DesktopTransferBatch {
-            id: batch_id.clone(),
-            title: title.clone(),
-            direction: TransferBatchDirection::Download,
-            src_remote: src_remote.clone(),
-            src_dir: src_dir.clone(),
-            dst_remote: "local".to_string(),
-            dst_dir: dest_root.to_string_lossy().into_owned(),
-            status: TransferBatchStatus::Preparing,
             status_detail: format!("Scanning \"{}\" for download…", title),
-            last_error: String::new(),
-            created_at_ms: crate::media_cache::now_millis(),
-            total_files: 0,
-            completed_files: 0,
-            failed_files: 0,
-            total_bytes: 0,
-            completed_bytes: 0,
-            active_file_name: String::new(),
-            active_file_transferred: 0,
-            active_file_total: 0,
-            speed_bytes_per_sec: 0.0,
-            only_changed: false,
-            unchanged_files: 0,
-            items: Arc::default(),
-            pictures_to_cache: 0,
-            pictures_cached: 0,
-            is_caching: false,
+            ..DesktopTransferBatch::preparing(
+                batch_id.clone(),
+                &title,
+                TransferBatchDirection::Download,
+                (&src_remote, &src_dir),
+                (LOCAL_REMOTE, &dest_root.to_string_lossy()),
+            )
         };
         self.upsert_batch(initial.clone());
         self.status_message = Some(format!("Preparing download for \"{}\"…", title));
-        let limit = Arc::clone(&self.parallel_downloads);
+        let rules = self.batch_rules(TransferBatchDirection::Download);
 
         let backend = Arc::clone(&self.backend);
         let cache = Arc::clone(&self.media_cache_scheduler);
@@ -3597,7 +3719,7 @@ impl DesktopAppState {
                 prepared,
                 pause_flag,
                 Arc::clone(&cancel_flag),
-                limit,
+                rules,
             )
             .await;
             if !cancel_flag.load(Ordering::Relaxed) {
@@ -3908,6 +4030,7 @@ impl DesktopAppState {
             let thumb_cache = Arc::clone(&self.thumbnail_cache);
             let media_mgr = Arc::clone(&self.media_cache_manager);
             let media_cfg = self.media_cache_config.clone();
+            let suspended = Arc::clone(&self.suspend_jobs);
             let remote = viewer.remote.clone();
             let folder_path = parent_path(&entry.path);
             let tx = self.tx.clone();
@@ -3929,7 +4052,7 @@ impl DesktopAppState {
                         decoded: decoded_arc,
                     },
                 );
-                if cached_path.is_none() && media_cfg.enabled {
+                if cached_path.is_none() && media_cfg.enabled && !suspended.load(Ordering::Relaxed) {
                     if let Some(src_file) = source_path {
                         let tx_m = tx.clone();
                         let notify_m = notify.clone();
@@ -3982,6 +4105,7 @@ impl DesktopAppState {
         let tx = self.tx.clone();
         let notify = self.on_notify.clone();
         let target_px: u32 = 180;
+        let suspended = Arc::clone(&self.suspend_jobs);
 
         self.rt.spawn(async move {
             let total = viewer.entries.len();
@@ -4065,6 +4189,9 @@ impl DesktopAppState {
 
                         if gen_ref.load(Ordering::Relaxed) != gen {
                             break;
+                        }
+                        if suspended.load(Ordering::Relaxed) {
+                            continue;
                         }
                         let tx_m = tx.clone();
                         let notify_m = notify.clone();

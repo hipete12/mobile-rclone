@@ -38,6 +38,8 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
+private val ONLINE = listOf("cloud", "gdrive_crypt", "s3-custom", "public-http").map(::CacheLocation)
+
 class FolderMediaCacheManagerTest {
 
     private class MockMediaBackend(
@@ -247,7 +249,7 @@ class FolderMediaCacheManagerTest {
             backend.putFile("gdrive_crypt", "Vacation/notes.txt", "ignore me".toByteArray(), modTimeMillis = 5_000L)
 
             val cfg = MediaCacheConfig(
-                enabled = true,
+                enabled = true, locations = ONLINE,
                 imageAlgorithm = ImageCompressionAlgorithm.WEBP_LOSSY,
                 imageQualityPercent = 60,
                 videoAlgorithm = VideoCompressionAlgorithm.H264_AVC,
@@ -326,7 +328,7 @@ class FolderMediaCacheManagerTest {
             backend.putDir("cloud", "Photos/.img")
             backend.putFile("cloud", "Photos/.img/nested.jpg", ByteArray(1024))
 
-            val cfg = MediaCacheConfig(enabled = true)
+            val cfg = MediaCacheConfig(enabled = true, locations = ONLINE)
             manager.syncFolder("cloud", "Docs", backend.list("cloud", "Docs"), cfg)
             assertFalse(backend.list("cloud", "Docs").any { it.name == ".img" })
 
@@ -359,7 +361,7 @@ class FolderMediaCacheManagerTest {
             )
 
             val cfg = MediaCacheConfig(
-                enabled = true,
+                enabled = true, locations = ONLINE,
                 videoAlgorithm = VideoCompressionAlgorithm.H265_HEVC,
                 maxVideoSourceSizeMb = 100
             )
@@ -412,7 +414,7 @@ class FolderMediaCacheManagerTest {
                 "shared/" to "googleapi: Error 403: The user does not have sufficient permissions for this file."
             )
             suspend fun sync(folder: String) =
-                manager.syncFolder("cloud", folder, backend.list("cloud", folder), MediaCacheConfig(enabled = true))
+                manager.syncFolder("cloud", folder, backend.list("cloud", folder), MediaCacheConfig(enabled = true, locations = ONLINE))
             for (folder in listOf("busy", "slow")) {
                 val status = sync(folder)
                 assertNull(folder, status.refusal)
@@ -443,7 +445,7 @@ class FolderMediaCacheManagerTest {
             val manager = FolderMediaCacheManager(backend, compressor, workRoot, ioDispatcher = Dispatchers.IO)
 
             backend.putFile("public-http", "pic.jpg", ByteArray(2048))
-            val cfg = MediaCacheConfig(enabled = true)
+            val cfg = MediaCacheConfig(enabled = true, locations = ONLINE)
             val status1 = manager.syncFolder("public-http", "", backend.list("public-http", ""), cfg)
             assertEquals(WriteRefusal.NOT_ALLOWED, status1.refusal)
             assertEquals(0, compressor.imageCompressCount.get())
@@ -483,7 +485,7 @@ class FolderMediaCacheManagerTest {
             val cfg = MediaCacheConfig(
                 enabled = true, locations = listOf(CacheLocation("local"), CacheLocation("sneaky"), CacheLocation("cloud"))
             )
-            for (config in listOf(cfg, cfg.copy(allRemotes = false))) {
+            for (config in listOf(cfg)) {
                 for (remote in listOf("local", "sneaky")) {
                     media.putDir(remote, "Album")
                     media.putFile(remote, "Album/a.jpg", ByteArray(4096))
@@ -516,13 +518,13 @@ class FolderMediaCacheManagerTest {
 
     @Test
     fun placesCoverWholeRemotesOrFolders() {
-        val everywhere = MediaCacheConfig(enabled = true)
+        assertFalse("has to be asked for", MediaCacheConfig(enabled = true).caches("cloud", ""))
+        val everywhere = MediaCacheConfig(enabled = true, locations = ONLINE + CacheLocation("local"))
         assertTrue(everywhere.caches("cloud", "") && everywhere.caches("cloud", "a/b"))
         assertFalse(everywhere.caches("local", "") || everywhere.copy(enabled = false).caches("cloud", ""))
 
         val chosen = MediaCacheConfig(
             enabled = true,
-            allRemotes = false,
             locations = listOf(
                 CacheLocation("photos"), CacheLocation("cloud", "/Albums/2025/"),
                 CacheLocation("cloud", "Albums/2025"), CacheLocation("local", "DCIM")
@@ -532,6 +534,21 @@ class FolderMediaCacheManagerTest {
         assertTrue(chosen.caches("photos", "x/y") && chosen.caches("cloud", "Albums/2025/May"))
         assertFalse(chosen.caches("cloud", "Albums") || chosen.caches("cloud", "Albums/2025-old"))
         assertFalse(chosen.caches("local", "DCIM") || chosen.caches("other", ""))
+
+        // Older versions cached every online remote when nothing was chosen.
+        val json = kotlinx.serialization.json.Json { ignoreUnknownKeys = true }
+        fun old(places: String) = json.decodeFromString<MediaCacheConfig>("""{"enabled":true,"allRemotes":true,"locations":[$places]}""")
+        assertFalse(old("").caches("cloud", "Albums"))
+        old("""{"remote":"cloud","path":"Albums"}""").run {
+            assertTrue(caches("cloud", "Albums/2025"))
+            assertFalse(caches("cloud", ""))
+        }
+
+        val place = CacheLocation("cloud", "Albums/2025")
+        fun moved(from: String, to: String) = place.afterMove(CacheLocation("cloud", from), CacheLocation("drive", to))
+        assertEquals(CacheLocation("drive", "Old/2025"), moved("Albums", "Old"))
+        assertEquals(CacheLocation("drive", "2026"), moved("Albums/2025/", "2026"))
+        assertEquals(listOf(place, place, place), listOf(moved("Album", "x"), moved("Albums/2025/May", "x"), moved("", "x")))
     }
 
     @Test
@@ -545,7 +562,7 @@ class FolderMediaCacheManagerTest {
             }
             val manager = FolderMediaCacheManager(backend, FakeCompressionEngine(), workRoot, ioDispatcher = Dispatchers.IO)
             val scheduler = manager.backgroundScheduler
-            val cfg = MediaCacheConfig(enabled = true, allRemotes = false, locations = listOf(CacheLocation("cloud", "yes")))
+            val cfg = MediaCacheConfig(enabled = true, locations = listOf(CacheLocation("cloud", "yes")))
             suspend fun waitFor(folder: String, file: String) {
                 val deadline = System.currentTimeMillis() + 5000L
                 while (manager.getCachedEntry("cloud", folder, file) == null) {
@@ -561,7 +578,7 @@ class FolderMediaCacheManagerTest {
             assertNull(manager.getCachedEntry("cloud", "", "top.jpg"))
             assertNull(manager.getCachedEntry("cloud", "no", "c.jpg"))
 
-            scheduler.updateConfig(cfg.copy(allRemotes = true))
+            scheduler.updateConfig(cfg.copy(locations = ONLINE))
             scheduler.openFolder("cloud", "", root)
             waitFor("", "top.jpg")
             waitFor("no", "c.jpg")
@@ -652,7 +669,7 @@ class FolderMediaCacheManagerTest {
 
             val manager = FolderMediaCacheManager(backend, slowCompressor, workRoot, ioDispatcher = Dispatchers.IO)
             val completionOrder = java.util.Collections.synchronizedList(mutableListOf<String>())
-            val cfg = MediaCacheConfig(enabled = true, backgroundCrawlEnabled = true, parallelJobs = 1)
+            val cfg = MediaCacheConfig(enabled = true, locations = ONLINE, backgroundCrawlEnabled = true, parallelJobs = 1)
             manager.backgroundScheduler.updateConfig(cfg)
 
             val collectJob = launch(Dispatchers.Default) {
@@ -740,7 +757,7 @@ class FolderMediaCacheManagerTest {
             backend.putFile("cloud", "gallery/a.jpg", ByteArray(1000), modTimeMillis = 1_700_000_000_000L)
             backend.putFile("cloud", "gallery/b.jpg", ByteArray(1200), modTimeMillis = 1_700_000_000_000L)
 
-            val cfg = MediaCacheConfig(enabled = true)
+            val cfg = MediaCacheConfig(enabled = true, locations = ONLINE)
             val manager = FolderMediaCacheManager(backend, countingCompressor, workRoot, ioDispatcher = Dispatchers.IO)
 
             // 1. On-demand single image cache (e.g. from image viewer strip) caches only `a.jpg`.
@@ -852,7 +869,7 @@ class FolderMediaCacheManagerTest {
                 backend.list("cloud", folder).also { backend.unreachable = failing }
             }
             FolderMediaCacheManager(backend, engine, workRoot, ioDispatcher = Dispatchers.IO)
-                .syncFolder("cloud", folder, entries, MediaCacheConfig(enabled = true), retry)
+                .syncFolder("cloud", folder, entries, MediaCacheConfig(enabled = true, locations = ONLINE), retry)
             return engine.calls.get() - before
         }
 
@@ -895,7 +912,7 @@ class FolderMediaCacheManagerTest {
     private fun withRig(
         files: List<String>,
         millis: Long,
-        config: MediaCacheConfig = MediaCacheConfig(enabled = true),
+        config: MediaCacheConfig = MediaCacheConfig(enabled = true, locations = ONLINE),
         test: suspend CacheRig.() -> Unit
     ) = runBlocking {
         val rig = CacheRig(files, millis, config)
@@ -921,7 +938,7 @@ class FolderMediaCacheManagerTest {
                 // A copy that was just written may not be known to the manager yet, so the storage decides.
                 val entry = backend.list("cloud", "trip")
                     .first { file -> !file.isDir && before.none { it.startsWith("trip/.img/${file.name}") } }
-                assertNull(manager.cacheSingleImageIfNeeded("cloud", "trip", entry, MediaCacheConfig(enabled = true)))
+                assertNull(manager.cacheSingleImageIfNeeded("cloud", "trip", entry, MediaCacheConfig(enabled = true, locations = ONLINE)))
                 open("other")
                 delay(250)
                 assertEquals(before, paths)
@@ -959,7 +976,7 @@ class FolderMediaCacheManagerTest {
 
             // Another client with other settings finds the copies, even without the manifest.
             val jpeg = MediaCacheConfig(
-                enabled = true, imageAlgorithm = ImageCompressionAlgorithm.JPEG, imageQualityPercent = 30
+                enabled = true, locations = ONLINE, imageAlgorithm = ImageCompressionAlgorithm.JPEG, imageQualityPercent = 30
             )
             backend.delete("cloud", "a/.img/.manifest.json", isDir = false)
             val otherRoot = Files.createTempDirectory("other_client").toFile()
@@ -1002,7 +1019,7 @@ class FolderMediaCacheManagerTest {
             assertEquals(18 to 18, status.processedFiles to status.totalFiles)
             assertEquals("18 of 18 files", status.summary)
         }
-        withRig(numbered("a", 5), 20, MediaCacheConfig(enabled = true, parallelJobs = 1)) {
+        withRig(numbered("a", 5), 20, MediaCacheConfig(enabled = true, locations = ONLINE, parallelJobs = 1)) {
             open("a")
             waitUntilIdle()
             assertEquals(1, engine.most.get())
@@ -1076,7 +1093,7 @@ class FolderMediaCacheManagerTest {
         for ((folderIsOpen, bothLook) in listOf(true to true, false to true, true to false)) {
             val what = "open $folderIsOpen, both look $bothLook"
             val count = 60
-            val config = MediaCacheConfig(enabled = true, parallelJobs = 2)
+            val config = MediaCacheConfig(enabled = true, locations = ONLINE, parallelJobs = 2)
             val a = CacheRig(numbered("top/trip", count), 40, config)
             val b = CacheRig(emptyList(), 40, config, a.backend)
             try {
@@ -1104,7 +1121,7 @@ class FolderMediaCacheManagerTest {
 
     @Test
     fun twoClientsAtTheSameSpeedNoticeEachOther() = withRig(numbered("trip", 60), 1) {
-        val config = MediaCacheConfig(enabled = true, parallelJobs = 1)
+        val config = MediaCacheConfig(enabled = true, locations = ONLINE, parallelJobs = 1)
         val entries = backend.list("cloud", "trip")
         val meeting = Meeting()
         val engines = List(2) { SlowEngine(15, meeting) }
@@ -1121,7 +1138,7 @@ class FolderMediaCacheManagerTest {
 
     @Test
     fun twoClientsThatStartTogetherHardlyMakeCopiesTwice() = runBlocking {
-        val config = MediaCacheConfig(enabled = true, parallelJobs = 1)
+        val config = MediaCacheConfig(enabled = true, locations = ONLINE, parallelJobs = 1)
         // Every picture takes equally long, and it is over before they look because of the time.
         val made = List(8) { n ->
             CoroutineScope(Dispatchers.IO).async {
@@ -1191,7 +1208,7 @@ class FolderMediaCacheManagerTest {
 
     @Test
     fun uploadsElsewhereGetNoCopies() {
-        val chosen = MediaCacheConfig(enabled = true, allRemotes = false, locations = listOf(CacheLocation("cloud", "yes")))
+        val chosen = MediaCacheConfig(enabled = true, locations = listOf(CacheLocation("cloud", "yes")))
         withRig(emptyList(), 1, chosen) {
             manager.lookEveryMillis = 20
             for (folder in listOf("yes", "no")) backend.putDir("cloud", folder)
@@ -1294,7 +1311,7 @@ class FolderMediaCacheManagerTest {
         backend.putDir("cloud", "in")
         val controller = MainController(
             backend, dispatcher = Dispatchers.Default, mediaCacheManager = manager,
-            initialMediaCacheConfig = MediaCacheConfig(enabled = true, backgroundCrawlEnabled = false)
+            initialMediaCacheConfig = MediaCacheConfig(enabled = true, locations = ONLINE, backgroundCrawlEnabled = false)
         )
         try {
             controller.start()
@@ -1338,7 +1355,7 @@ class FolderMediaCacheManagerTest {
         val manager = FolderMediaCacheManager(backend, engine, work)
         val scheduler = manager.backgroundScheduler
         try {
-            scheduler.updateConfig(MediaCacheConfig(enabled = true, allRemotes = true))
+            scheduler.updateConfig(MediaCacheConfig(enabled = true, locations = ONLINE))
             suspend fun open() {
                 scheduler.openFolder("cloud", "big", backend.list("cloud", "big"))
                 delay(50)

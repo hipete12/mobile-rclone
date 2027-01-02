@@ -1,6 +1,10 @@
 package com.mobilerclone.ui
 
+import com.mobilerclone.BackgroundJobs
+import com.mobilerclone.JobHold
+import com.mobilerclone.JobSettings
 import com.mobilerclone.cache.BackgroundCacheStatus
+import com.mobilerclone.cache.CacheLocation
 import com.mobilerclone.cache.CachePause
 import com.mobilerclone.cache.FolderCacheStatus
 import com.mobilerclone.cache.FolderMediaCacheManager
@@ -48,6 +52,7 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
@@ -182,6 +187,9 @@ data class MainUiState(
     val folderCacheStatus: FolderCacheStatus? = null,
     val backgroundCacheStatus: BackgroundCacheStatus = BackgroundCacheStatus(),
     val transferLimits: TransferLimits = TransferLimits(),
+    val jobSettings: JobSettings = JobSettings(),
+    /** Why background jobs wait now, if they do. */
+    val jobHold: JobHold? = null,
     val currentFolderCacheManifest: MediaCacheManifest = MediaCacheManifest(),
     val tags: ListedTags = ListedTags(),
     /** Set while the grid shows the pictures of all subfolders. [entries] are what was found then. */
@@ -260,6 +268,10 @@ data class MainUiState(
     /** Files are being uploaded, downloaded, copied or moved. */
     val isTransferring: Boolean
         get() = uploadBatches.any { it.isActive } || transfers.any { it.isUnfinished }
+
+    /** There is work that [jobHold] keeps from being done. */
+    val isSomethingHeld: Boolean
+        get() = jobHold != null && (isTransferring || backgroundCacheStatus.isVisible)
 
     /** The entries that can be shown, whatever their tags are. */
     private fun isShown(entry: FileEntry, query: String): Boolean =
@@ -353,6 +365,10 @@ class MainController(
     /** Where files are downloaded to when they are opened in another app. */
     private val openCacheDir: File? = null,
     private val onStreamStopped: () -> Unit = {},
+    private val jobs: BackgroundJobs = BackgroundJobs(),
+    /** The remote that was open when the app was used last. */
+    private val lastRemote: String? = null,
+    private val onRemoteOpened: (String) -> Unit = {},
     tagKeeper: TagKeeper = TagKeeper(backend, CoroutineScope(SupervisorJob() + dispatcher)),
     initialKnownTags: List<String> = emptyList(),
     onKnownTagsChanged: (List<String>) -> Unit = {},
@@ -368,7 +384,9 @@ class MainController(
             mediaCacheConfig = initialMediaCacheConfig.normalized(),
             transferLimits = initialTransferLimits.normalized(),
             uploadBatches = uploadQueueManager?.batches?.value ?: emptyList(),
-            tags = ListedTags(known = initialKnownTags)
+            tags = ListedTags(known = initialKnownTags),
+            jobSettings = jobs.settings.value,
+            jobHold = jobs.hold.value
         )
     )
     val state: StateFlow<MainUiState> = _state.asStateFlow()
@@ -391,6 +409,13 @@ class MainController(
 
     init {
         tagging.start()
+        scope.launch { jobs.settings.collect { settings -> _state.update { it.copy(jobSettings = settings) } } }
+        scope.launch { jobs.hold.collect { hold -> _state.update { it.copy(jobHold = hold) } } }
+        scope.launch {
+            // The one shown before the start is not a choice.
+            _state.filter { !it.isInitializing && it.remotes.isNotEmpty() }.map { it.currentRemote }.distinctUntilChanged()
+                .collect { onRemoteOpened(it) }
+        }
         mediaCacheManager?.backgroundScheduler?.let { scheduler ->
             scheduler.updateConfig(initialMediaCacheConfig.normalized())
             scope.launch {
@@ -489,6 +514,7 @@ class MainController(
                 val restoredValidRemote = restoreState?.currentRemote
                     ?.takeIf { target -> remotes.any { it.name == target } }
                 val initialRemote = restoredValidRemote
+                    ?: lastRemote?.takeIf { target -> remotes.any { it.name == target } }
                     ?: remotes.firstOrNull { it.isDefaultLocal }?.name
                     ?: remotes.firstOrNull()?.name
                     ?: "local"
@@ -665,6 +691,27 @@ class MainController(
                 )
             }
         }
+    }
+
+    /** Has a folder of the current remote take part in the media cache, with everything in it, or not any more. */
+    fun chooseFolder(path: String, takePart: Boolean) {
+        val s = _state.value
+        val place = CacheLocation(s.currentRemote, path).normalized()
+        val name = place.path.substringAfterLast('/')
+        updateMediaCacheConfig(s.mediaCacheConfig.run { if (takePart) withPlace(place) else withoutPlace(place) })
+        val message = if (takePart) {
+            "$name is cached from now on. Copies are made when you open it"
+        } else {
+            "$name isn't cached any more. Copies that are there stay"
+        }
+        _state.update { it.copy(statusMessage = message) }
+    }
+
+    /** Folders that were chosen for the cache stay so under their new name. */
+    private fun onFolderMoved(from: CacheLocation, to: CacheLocation) {
+        val config = _state.value.mediaCacheConfig
+        val places = config.locations.map { it.afterMove(from, to) }
+        if (places != config.locations) updateMediaCacheConfig(config.copy(locations = places))
     }
 
     private fun cacheOpenFolder() {
@@ -1036,6 +1083,9 @@ class MainController(
                     if (isDone && !item.entry.isDir) {
                         tagged += FileMove(Place(item.remote, item.entry.path), Place(dstRemote, paste.dstPath))
                     }
+                    if (isDone && isCut && item.entry.isDir) {
+                        onFolderMoved(CacheLocation(item.remote, item.entry.path), CacheLocation(dstRemote, paste.dstPath))
+                    }
                     // Files that were moved are not here any more.
                     val isStillHere = item.remote == MediaCacheConfig.LOCAL_REMOTE && !isCut
                     if (isStillHere && isDone) {
@@ -1171,6 +1221,7 @@ class MainController(
                     .onSuccess {
                         _state.update { it.copy(statusMessage = "Renamed to $trimmed") }
                         val move = FileMove(Place(s.currentRemote, entry.path), Place(s.currentRemote, newPath))
+                        if (entry.isDir) onFolderMoved(CacheLocation(s.currentRemote, entry.path), CacheLocation(s.currentRemote, newPath))
                         // The tags in a folder move with it.
                         val tagProblem = if (entry.isDir) null else tagging.carry(listOf(move), isCopy = false)
                         reload(s.currentRemote, s.currentPath, listOf(RcloneConfigHelper.parentPath(entry.path)))
@@ -1505,7 +1556,7 @@ class MainController(
     ) {
         val manager = mediaCacheManager ?: return
         val cfg = _state.value.mediaCacheConfig
-        if (!cfg.enabled) return
+        if (!cfg.enabled || jobs.hold.value != null) return
         manager.cacheSingleImageIfNeeded(
             remote = remote,
             folderPath = folderPath,
@@ -1770,6 +1821,11 @@ class MainController(
     }
 
     // --- Transfers ---
+
+    /** Stops all work in the background, or lets it go on. */
+    fun suspendJobs(on: Boolean) = jobs.change { it.copy(suspended = on) }
+
+    fun setWaitForWifi(on: Boolean) = jobs.change { it.copy(waitForWifi = on) }
 
     fun refreshTransfers() {
         scope.launch { refreshTransfersInternal() }

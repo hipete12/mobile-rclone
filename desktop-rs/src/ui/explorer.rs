@@ -932,11 +932,11 @@ fn render_view_controls(
     let tip = if state.is_local_storage(&state.current_remote) {
         "Media cache. Files on this device are never cached."
     } else if state.media_cache_config.enabled && !caching {
-        "Media cache is on, but not for this folder."
+        "Media cache. This folder doesn't take part."
     } else if caching {
         "Media cache is on. Small copies of pictures and videos load faster."
     } else {
-        "Media cache is off. Turn it on to keep small copies of pictures and videos."
+        "Media cache is off. Choose folders to keep small copies of their pictures and videos."
     };
     let cache = if roomy {
         Btn::tonal("Media cache").icon(icons::CACHE).tooltip(tip)
@@ -1049,6 +1049,8 @@ fn render_explorer_banners(
                 (TransferBatchStatus::Failed, false) => "Download failed at",
                 (TransferBatchStatus::Paused, true) => "Upload paused at",
                 (TransferBatchStatus::Paused, false) => "Download paused at",
+                (TransferBatchStatus::Waiting, true) => "Upload waiting at",
+                (TransferBatchStatus::Waiting, false) => "Download waiting at",
                 (TransferBatchStatus::Completed, _) => "Uploaded",
                 (_, true) if batch.only_changed => "Updating",
                 (_, true) => "Uploading",
@@ -1075,6 +1077,7 @@ fn render_explorer_banners(
             let (tone, icon) = match batch.status {
                 TransferBatchStatus::Failed => (Tone::Danger, icons::ERROR),
                 TransferBatchStatus::Paused => (Tone::Neutral, icons::PAUSE),
+                TransferBatchStatus::Waiting => (Tone::Neutral, icons::PENDING),
                 _ if batch.is_caching => (Tone::Neutral, icons::CACHE),
                 _ if upload => (Tone::Neutral, icons::UPLOAD),
                 _ => (Tone::Neutral, icons::DOWNLOAD),
@@ -2248,8 +2251,19 @@ fn render_entry_action_menu(
             state.refresh_folder_cache(&entry.path);
         }
         let remote = state.current_remote.clone();
-        if !state.is_local_storage(&remote) {
-            let place = CacheLocation::new(&remote, &entry.path);
+        let place = CacheLocation::new(&remote, &entry.path);
+        let takes_part = state.caches_folder(&remote, &entry.path);
+        if !state.is_local_storage(&remote) && !takes_part {
+            if clicked(ui, MenuItem::new(icons::CACHE, "Cache this folder")) {
+                state.choose_folder(&entry.path, true);
+            }
+        } else if takes_part && state.media_cache_config.locations.contains(&place) {
+            if clicked(ui, MenuItem::new(icons::CANCELLED, "Stop caching this folder")) {
+                state.choose_folder(&entry.path, false);
+            }
+        }
+        // Folders that don't take part are left out anyway.
+        if takes_part {
             let is_left_out = state.duplicate_config.excluded.contains(&place);
             let by_parent = !is_left_out && state.duplicate_config.excludes(&remote, &entry.path);
             let (icon, label) = if is_left_out {

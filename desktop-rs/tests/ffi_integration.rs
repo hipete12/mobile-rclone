@@ -1,4 +1,6 @@
 use image::{ImageBuffer, Rgb};
+mod common;
+
 use mobile_rclone_desktop::backend::{FfiRcloneBackend, RcloneBackend};
 use mobile_rclone_desktop::helpers::{is_hidden_media_cache_folder, MEDIA_CACHE_DIR_NAME};
 use mobile_rclone_desktop::media_cache::{FolderMediaCacheManager, RustMediaCompressor};
@@ -405,13 +407,13 @@ async fn live_ffi_bridge_full_end_to_end_suite() {
         &paths.cache_dir,
         Some(paths.default_local_root.clone()),
     );
+    let chosen = ["local", "local_crypt", "sneaky_alias", "cloud_crypt"];
     let cache_cfg = MediaCacheConfig {
-        enabled: true,
         image_quality_percent: 65,
         image_algorithm: ImageCompressionAlgorithm::WebpLossy,
         image_max_dimension_px: 1200,
         video_algorithm: VideoCompressionAlgorithm::ThumbnailOnly,
-        ..Default::default()
+        ..common::cached(&chosen)
     };
 
     // Files on this device are never cached, whatever the remote is called.
@@ -524,6 +526,28 @@ async fn live_ffi_bridge_full_end_to_end_suite() {
         !cleaned_entries.iter().any(is_hidden_media_cache_folder),
         ".img must be auto-removed when all media files are deleted"
     );
+}
+
+#[tokio::test]
+async fn jobs_of_the_engine_can_be_held() {
+    let backend = FfiRcloneBackend::load(Some(&bridge_lib_path())).expect("load FfiRcloneBackend");
+    let (data, local) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let vault = data.path().join("vault.pq");
+    backend.init(&vault.to_string_lossy(), "", &local.path().to_string_lossy()).await.expect("init");
+    std::fs::write(local.path().join("a.txt"), "a").unwrap();
+    backend.hold_transfers(true).await.unwrap();
+    let job = backend.start_transfer("copy", "local", "a.txt", "local", "b.txt", false).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert_eq!(backend.get_transfer(&job.id).await.unwrap().status, "pending");
+    assert!(!local.path().join("b.txt").exists());
+    backend.hold_transfers(false).await.unwrap();
+    for _ in 0..200 {
+        if backend.get_transfer(&job.id).await.unwrap().status == "completed" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(std::fs::read_to_string(local.path().join("b.txt")).unwrap(), "a");
 }
 
 /// Hundreds of transfers that are stuck must leave the app able to browse and to cancel them.

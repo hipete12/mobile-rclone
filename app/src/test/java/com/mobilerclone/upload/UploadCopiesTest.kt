@@ -13,7 +13,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class UploadCopiesTest {
-    private val config = MutableStateFlow(MediaCacheConfig(enabled = true))
+    private val config = MutableStateFlow(MediaCacheConfig(enabled = true, locations = listOf(CacheLocation("cloud"))))
     private val isWorking = MutableStateFlow(true)
     private val copies = UploadCopies(config, isWorking, emptyFlow())
 
@@ -39,12 +39,12 @@ class UploadCopiesTest {
             item(6, "夏/.img/1.webp"), item(7, "other/3.jpg", UploadItemStatus.PENDING)
         )
         assertEquals("0/3", countCopies(batch, copies).cachedCount)
-        config.value = MediaCacheConfig(enabled = true, allRemotes = false, locations = listOf(CacheLocation("cloud", "夏")))
+        config.value = MediaCacheConfig(enabled = true, locations = listOf(CacheLocation("cloud", "夏")))
         assertEquals("0/2", countCopies(batch, copies).cachedCount)
         config.value = MediaCacheConfig(enabled = false)
         assertNull(countCopies(batch, copies).cachedCount)
         // Uploads of older versions, and downloads.
-        config.value = MediaCacheConfig(enabled = true)
+        config.value = MediaCacheConfig(enabled = true, locations = listOf(CacheLocation("cloud")))
         assertNull(countCopies(batch.copy(followsCopies = false), copies).cachedCount)
         assertNull(countCopies(batch.copy(direction = TransferBatchDirection.DOWNLOAD), copies).cachedCount)
     }

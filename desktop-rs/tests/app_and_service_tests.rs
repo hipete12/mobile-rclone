@@ -37,7 +37,7 @@ async fn the_app_and_the_service_share_settings_and_remotes() {
     }
     let pc = Computer::with_remote("cloud", &cloud);
     pc.ok(&["cache", "add", "cloud:Photos"]);
-    pc.ok(&["duplicates", "config", "--min-pictures", "3"]);
+    pc.ok(&["duplicates", "config", "--min-pictures", "3", "--daily", "on"]);
 
     let paths = pc.paths();
     let backend: Arc<dyn RcloneBackend> = Arc::new(FfiRcloneBackend::load(None).unwrap());
@@ -83,6 +83,46 @@ async fn the_app_and_the_service_share_settings_and_remotes() {
     std::fs::write(&conf, cloud.conf("second")).unwrap();
     pc.ok(&["import", conf.to_str().unwrap()]);
     wait(&mut app, "the app doesn't notice the remote", |a| a.remotes.iter().any(|r| r.name == "second"));
+
+    // Suspended on one side, and resumed on the other.
+    app.suspend_jobs(true);
+    pc.wait_for("the service doesn't wait", || pc.ok(&["status"]).contains("Suspended"));
+    put(&cloud, "Photos/A/late.png", 99);
+    assert!(pc.fails(&["cache", "now"]).contains("mrc resume"));
+    assert!(pc.fails(&["duplicates", "check"]).contains("mrc resume"));
+    let late = || cloud.count("PUT", "Photos/A/.img/");
+    let before = late();
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(late(), before);
+    pc.ok(&["resume"]);
+    wait(&mut app, "the app doesn't go on", |a| !a.jobs_suspended());
+    pc.wait_for("the service doesn't go on", || !pc.ok(&["status"]).contains("Suspended"));
+    pc.ok(&["cache", "now"]);
+    assert!(late() > before);
+
+    // The app opens where it was.
+    app.open_remote("second", "Photos");
+    let restarted = || {
+        let backend: Arc<dyn RcloneBackend> = Arc::new(FfiRcloneBackend::load(None).unwrap());
+        let thumbnails = ThumbnailCache::new(Arc::clone(&backend), &paths.cache_dir, None, 2, 20, 1 << 20);
+        let compressor = Arc::new(RustMediaCompressor);
+        let manager = FolderMediaCacheManager::new(Arc::clone(&backend), compressor, &paths.cache_dir, None);
+        let mut app =
+            DesktopAppState::new(backend, paths.clone(), Handle::current(), Arc::new(thumbnails), Arc::new(manager));
+        app.start();
+        wait(&mut app, "the app doesn't start again", |a| !a.is_initializing && !a.is_loading_files);
+        app
+    };
+    let second = restarted();
+    assert_eq!((second.current_remote.as_str(), second.current_path.as_str()), ("second", ""));
+    assert!(second.entries.iter().any(|e| e.name == "Photos"), "{:?}", second.error_message);
+    drop(second);
+    wait(&mut app, "the folder doesn't open", |a| !a.is_loading_files);
+    app.delete_remote("second");
+    wait(&mut app, "the remote is still there", |a| a.remotes.iter().all(|r| r.name != "second"));
+    let usual = restarted();
+    assert!(usual.remotes.iter().any(|r| r.name == usual.current_remote && r.is_default_local));
+    drop(usual);
 
     pc.ok(&["stop"]);
     wait(&mut app, "the app doesn't notice the end of the service", |a| !a.service_running);

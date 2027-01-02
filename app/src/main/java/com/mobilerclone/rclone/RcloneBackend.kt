@@ -1,5 +1,7 @@
 package com.mobilerclone.rclone
 
+import com.mobilerclone.JobHold
+
 class RcloneException(message: String) : Exception(message)
 
 /**
@@ -105,6 +107,12 @@ interface RcloneBackend {
 
     /** Files beyond these limits wait. Applies to running transfers too. */
     suspend fun setTransferLimits(limits: TransferLimits) {}
+
+    /**
+     * Copies and moves of [startTransfer] wait while [hold] is not null, and go on afterwards. Uploads
+     * and downloads of single files don't, because their callers wait for them.
+     */
+    suspend fun holdTransfers(hold: JobHold?) {}
 
     suspend fun generateSecret(bits: Int = 256): GeneratedSecret
     suspend fun estimateEntropy(password: String): EntropyEstimate

@@ -58,6 +58,8 @@ import com.mobilerclone.ui.components.Tone
 import com.mobilerclone.ui.components.color
 import com.mobilerclone.ui.theme.Dimens
 import com.mobilerclone.ui.theme.tabular
+import com.mobilerclone.JobHold
+import com.mobilerclone.ui.explorer.JobHoldBanner
 import com.mobilerclone.ui.transfers.ErrorText
 import com.mobilerclone.ui.transfers.RouteLine
 import com.mobilerclone.ui.transfers.TransferView
@@ -144,6 +146,7 @@ fun TransfersScreen(
         if (filteredBatches.isEmpty() && filteredJobs.isEmpty()) {
             Column(Modifier.fillMaxSize().padding(padding)) {
                 if (low) filterChips(Modifier.padding(start = Dimens.gutter, end = Dimens.gutter, top = 8.dp))
+                JobHoldBanner(state, controller, Modifier.padding(start = Dimens.gutter, end = Dimens.gutter, top = 8.dp))
                 EmptyState(filter.emptyIcon, filter.emptyTitle, filter.emptyText, Modifier.weight(1f))
             }
         } else {
@@ -157,6 +160,9 @@ fun TransfersScreen(
                 verticalItemSpacing = 8.dp
             ) {
                 if (low) item(key = "filters", span = StaggeredGridItemSpan.FullLine) { filterChips(Modifier) }
+                if (state.jobHold == JobHold.SUSPENDED || state.isSomethingHeld) {
+                    item(key = "hold", span = StaggeredGridItemSpan.FullLine) { JobHoldBanner(state, controller) }
+                }
 
                 items(filteredBatches, key = { "batch:${it.id}" }, contentType = { "transfer" }) { batch ->
                     TransferCard(

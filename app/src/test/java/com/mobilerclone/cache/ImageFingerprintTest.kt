@@ -78,7 +78,7 @@ class ImageFingerprintTest {
         remote["trip/c.jpg"] = "not a picture".toByteArray()
         val context = ApplicationProvider.getApplicationContext<android.content.Context>()
         val manager = FolderMediaCacheManager(backend, AndroidMediaCompressor(context), File(dir, "work"))
-        val config = MediaCacheConfig(enabled = true, allRemotes = true)
+        val config = MediaCacheConfig(enabled = true, locations = listOf(CacheLocation("cloud")))
         suspend fun sync() = manager.syncFolder("cloud", "trip", backend.list("cloud", "trip"), config)
         fun saved(): PrintFile {
             val raw = remote.getValue("trip/.img/fingerprints/v1.json")!!

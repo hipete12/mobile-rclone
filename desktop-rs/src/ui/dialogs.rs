@@ -270,7 +270,7 @@ pub fn render_media_cache_modal(
         let mut cfg = dialogs.draft_media_cache.clone();
         cfg.enabled = true;
         if !cfg.covers(&state.current_remote, &state.current_path) {
-            cfg.locations.push(CacheLocation::new(&state.current_remote, &state.current_path));
+            cfg.add_place(CacheLocation::new(&state.current_remote, &state.current_path));
         }
         state.update_media_cache_config(cfg);
         if was_enabled {
@@ -317,15 +317,12 @@ fn media_cache_form(
         "Continue in the background",
         Some("Also caches visited folders and their subfolders, after the open one."),
     );
-    let places = if draft.all_remotes {
-        "All online remotes. Files on this device are never cached.".to_string()
-    } else {
-        format!(
-            "Only the places you chose ({}). Files on this device are never cached.",
-            draft.locations.len()
-        )
+    let places = match draft.locations.len() {
+        0 => "Nothing is chosen yet, so nothing is cached.".to_string(),
+        1 => "Only the folder or remote you chose, with everything in it.".to_string(),
+        n => format!("Only the {n} folders and remotes you chose, with everything in them."),
     };
-    field(ui, "Where to cache", Some(&places), None, |ui| {
+    field(ui, "Folders that take part", Some(&places), None, |ui| {
         clicks.places = Btn::tonal("Choose in Settings…")
             .icon(icons::SETTINGS)
             .tooltip("Saves these settings and opens the Settings page")
@@ -405,7 +402,7 @@ fn media_cache_form(
     if local {
         note(ui, Tone::Neutral, "This folder is on this device, so it is never cached.");
     } else if !covered {
-        note(ui, Tone::Neutral, "This folder is not one of the places you chose to cache.");
+        note(ui, Tone::Neutral, "This folder doesn't take part, so nothing is cached here.");
     } else if let Some(status) = &state.folder_cache_status {
         if let Some(refusal) = status.refusal {
             note(ui, Tone::Warn, &format!("Nothing new is cached, {}.", refusal.label()));
