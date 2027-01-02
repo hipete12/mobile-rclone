@@ -1,4 +1,4 @@
-use super::{edits_to_add, TagEdit, TagKeeper, TagTable, TAGS_FILE_NAME};
+use super::{edits_to_add, row_name, TagEdit, TagKeeper, TagTable, TAGS_FILE_NAME};
 use crate::helpers::parent_path;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -21,16 +21,17 @@ impl HostTags {
         }
     }
 
-    /// A single file that is uploaded into a folder.
+    /// A single file or folder that is uploaded into a folder.
     pub fn add_file(&mut self, file: &Path, to: &str) {
         let (Some(folder), Some(name)) = (file.parent(), file.file_name().and_then(|n| n.to_str())) else { return };
+        let name = row_name(name, file.is_dir());
         let known = self.uploads.iter_mut().find(|(from, _, names)| from == folder && names.is_some());
         match known {
             Some((_, _, Some(names))) => {
-                names.insert(name.to_string());
+                names.insert(name);
             }
             _ => {
-                let names = HashSet::from([name.to_string()]);
+                let names = HashSet::from([name]);
                 self.uploads.push((folder.to_path_buf(), to.to_string(), Some(names)));
             }
         }

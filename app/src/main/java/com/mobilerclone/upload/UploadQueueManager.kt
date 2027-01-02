@@ -789,18 +789,13 @@ class UploadQueueManager(
                 val dirs = linkedSetOf<String>()
                 val items = mutableListOf<UploadBatchItem>()
 
-                /** Names that differ only in what the phone can't store must not end up in the same file. */
-                fun localName(entry: FileEntry, taken: MutableSet<String>): String =
-                    RcloneConfigHelper.freeName(RcloneConfigHelper.localFileName(entry.name), taken).also(taken::add)
-
                 suspend fun walkRemoteDir(remoteDirPath: String, relPrefix: String) {
                     dirs += relPrefix
                     val children = backend.list(batch.srcRemote, remoteDirPath)
                         .filterNot { RcloneConfigHelper.isHiddenMediaCacheFolder(it) }
                         .sortedBy { it.name.lowercase() }
-                    val names = HashSet<String>()
-                    for (child in children) {
-                        val childRel = RcloneConfigHelper.joinPath(relPrefix, localName(child, names))
+                    for ((child, name) in localNames(children)) {
+                        val childRel = RcloneConfigHelper.joinPath(relPrefix, name)
                         if (child.isDir) {
                             walkRemoteDir(child.path, childRel)
                         } else {
@@ -815,15 +810,14 @@ class UploadQueueManager(
                     }
                 }
 
-                val names = HashSet<String>()
-                for (entry in batch.sourceRemoteEntries) {
+                for ((entry, name) in localNames(batch.sourceRemoteEntries)) {
                     if (entry.isDir) {
-                        walkRemoteDir(entry.path, localName(entry, names))
+                        walkRemoteDir(entry.path, name)
                     } else {
                         items += UploadBatchItem(
                             index = items.size,
                             displayName = entry.name,
-                            relativePath = localName(entry, names),
+                            relativePath = name,
                             remotePath = entry.path,
                             sizeBytes = entry.size.coerceAtLeast(0L)
                         )

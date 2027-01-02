@@ -1,5 +1,7 @@
 package com.mobilerclone.tags
 
+import com.mobilerclone.rclone.FileEntry
+
 sealed interface TagTest {
     data object Has : TagTest
     data object HasNot : TagTest
@@ -12,7 +14,7 @@ data class TagCondition(val tag: String, val test: TagTest)
 /** "0.85", and "1" for a whole number. */
 fun tagNumber(value: Double): String = "$value".removeSuffix(".0")
 
-/** Which files are shown. */
+/** Which files and folders are shown. */
 data class TagFilter(
     val conditions: List<TagCondition>,
     /** One condition is enough. */
@@ -40,6 +42,10 @@ data class TagFilter(
         }
         return if (any) conditions.any(::meets) else conditions.all(::meets)
     }
+
+    /** Folders without any tag are never shown: most have none, and "not blurry" is about pictures. */
+    fun shows(table: TagTable?, entry: FileEntry): Boolean =
+        matches(table, entry.rowName) && (!entry.isDir || table?.tagsOf(entry.rowName).orEmpty().isNotEmpty())
 
     /** For example "beach above 0.8 and not blurry". */
     val label: String

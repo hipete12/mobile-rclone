@@ -33,6 +33,8 @@ import com.mobilerclone.cache.AndroidMediaCompressor
 import com.mobilerclone.cache.CacheLocation
 import com.mobilerclone.cache.MediaCacheConfig
 import com.mobilerclone.rclone.TransferLimits
+import com.mobilerclone.tags.FAVORITE
+import com.mobilerclone.tags.tagProblem
 import com.mobilerclone.ui.components.AppCard
 import com.mobilerclone.ui.components.AppTopBar
 import com.mobilerclone.ui.components.ChoiceChips
@@ -44,6 +46,8 @@ import com.mobilerclone.ui.components.SelectField
 import com.mobilerclone.ui.components.SwitchRow
 import com.mobilerclone.ui.components.TonalButton
 import com.mobilerclone.ui.components.parseCount
+import com.mobilerclone.ui.explorer.OTHER_TAG
+import com.mobilerclone.ui.explorer.tagLabel
 import com.mobilerclone.ui.theme.AppThemeMode
 import com.mobilerclone.ui.theme.Dimens
 import kotlinx.coroutines.delay
@@ -68,6 +72,7 @@ fun SettingsScreen(state: MainUiState, controller: MainController) {
             // Takes the initial focus, which would otherwise go to the first box and open the keyboard.
             Section("Transfers", Modifier.focusable()) { Transfers(state.transferLimits, controller) }
             Section("Background jobs") { BackgroundJobSwitches(state, controller) }
+            Section("Grid") { GridTag(state.tags, controller) }
             Section("Media cache") { MediaCache(state, controller, onOpenFormats = { showFormats = true }) }
             Section("Appearance") { Appearance(state, controller) }
         }
@@ -219,6 +224,30 @@ private fun AddPlace(state: MainUiState, places: List<CacheLocation>, onAdd: (Ca
         enabled = place !in places,
         icon = Icons.Outlined.Add
     )
+}
+
+/** Chooses the tag that a double tap in the grid adds, from those that are known or by its name. */
+@Composable
+private fun GridTag(tags: ListedTags, controller: MainController) {
+    var typed by remember { mutableStateOf<String?>(null) }
+    val options = (listOf(FAVORITE, tags.gridTag) + tags.listed + tags.suggested).distinctBy { it.lowercase() }
+    SelectField(
+        "Double tap adds", if (typed == null) tags.gridTag else OTHER_TAG, options + OTHER_TAG,
+        { tag ->
+            typed = if (tag == OTHER_TAG) "" else null
+            controller.tagging.setGridTag(tag)
+        },
+        { if (it == OTHER_TAG) "Another tag…" else tagLabel(it) },
+        help = "Two quick taps on a picture or video in the grid add this tag. They never take it away."
+    )
+    val name = typed ?: return
+    FormField(
+        label = "Name of the tag",
+        value = name,
+        onValueChange = { typed = it },
+        error = if (name.isBlank()) null else tagProblem(name)
+    )
+    TonalButton("Use this tag", { controller.tagging.setGridTag(name); typed = null }, enabled = tagProblem(name) == null)
 }
 
 @Composable

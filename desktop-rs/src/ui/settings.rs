@@ -4,13 +4,14 @@ use crate::models::{
     CacheLocation, DuplicateConfig, MediaCacheConfig, ThemeMode, MAX_PARALLEL_FILES, SLIDER_PARALLEL_FILES,
 };
 use crate::state::DesktopAppState;
+use crate::tags::{clean_tag, same_tag, FAVORITE};
 use crate::theme::{
     regular, ThemePalette, CONTROL_H, FONT_BODY, FONT_ICON, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS,
 };
 use crate::ui::dialogs::{render_media_cache_modal, ExplorerDialogState};
 use crate::ui::icons;
 use crate::ui::widgets::{
-    card, checkbox_row, elided_label, field, gutter, help_text, icon_button, note, number_row, page_header,
+    card, checkbox_row, elided_label, field, gutter, help_text, icon_button, menu_separator, note, number_row, page_header,
     paint_icon, section_title, segmented_fill, select, split_row, switch_row, Btn,
     MenuItem, TextInput, Tone,
 };
@@ -27,6 +28,8 @@ pub struct SettingsPageState {
     /// The same for the folder that is left out of the search for duplicates.
     pub left_out_remote: String,
     pub left_out_path: String,
+    /// The name of a tag for the grid, while it is typed.
+    pub grid_tag: Option<String>,
 }
 
 pub fn render_settings_screen(
@@ -46,6 +49,7 @@ pub fn render_settings_screen(
                 ui.spacing_mut().item_spacing.y = SPACE_SM;
                 section(ui, "Transfers", |ui| transfers(ui, state));
                 section(ui, "Background jobs", |ui| background_jobs(ui, state));
+                section(ui, "Grid", |ui| grid(ui, state, page));
                 section(ui, "Media cache", |ui| media_cache(ui, state, page, dialogs));
                 section(ui, "Duplicates", |ui| duplicates(ui, state, page));
                 section(ui, "Appearance", |ui| appearance(ui, state));
@@ -309,6 +313,54 @@ fn places(
             locations.push(open);
         }
     }
+}
+
+fn grid(ui: &mut Ui, state: &mut DesktopAppState, page: &mut SettingsPageState) {
+    let now = state.grid_tag().to_string();
+    let mut tags = vec![FAVORITE.to_string(), now.clone()];
+    tags.extend(state.tags_to_filter_by(true));
+    let mut seen = std::collections::HashSet::new();
+    tags.retain(|tag| seen.insert(tag.to_lowercase()));
+    let name = |tag: &str| if same_tag(tag, FAVORITE) { "Favorite".to_string() } else { tag.to_string() };
+
+    let help = "A click on the button of a tile adds this tag or removes it. In the list, the star is always for favorites.";
+    let problem = page.grid_tag.as_ref().filter(|typed| !typed.trim().is_empty()).and_then(|typed| clean_tag(typed).err());
+    field(ui, "Tag for the button on tiles", Some(help), problem, |ui| {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = SPACE_SM;
+            let shown = if page.grid_tag.is_some() { "Another tag…".to_string() } else { name(&now) };
+            select(ui, "grid_tag", &shown, 200.0, |ui| {
+                for tag in &tags {
+                    let chosen = page.grid_tag.is_none() && same_tag(tag, &now);
+                    if MenuItem::choice(chosen, name(tag)).show(ui).clicked() {
+                        page.grid_tag = None;
+                        state.set_grid_tag(tag);
+                    }
+                }
+                menu_separator(ui);
+                if MenuItem::new(icons::EDIT, "Another tag…").show(ui).clicked() {
+                    page.grid_tag = Some(String::new());
+                }
+            });
+            let Some(typed) = &mut page.grid_tag else { return };
+            let can_use = clean_tag(typed).is_ok();
+            let (entered, clicked) = split_row(
+                ui,
+                "typed_grid_tag",
+                CONTROL_H,
+                90.0,
+                |ui| {
+                    let edit = TextInput::new(typed).hint("Name of the tag").show(ui);
+                    edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                },
+                |ui| ui.add_enabled(can_use, Btn::tonal("Use")).clicked(),
+            );
+            if (entered || clicked) && can_use {
+                state.set_grid_tag(typed);
+                page.grid_tag = None;
+            }
+        });
+    });
 }
 
 fn appearance(ui: &mut Ui, state: &mut DesktopAppState) {

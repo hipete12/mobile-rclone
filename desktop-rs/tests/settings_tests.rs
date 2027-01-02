@@ -73,7 +73,8 @@ impl Page {
     fn step(&mut self, events: Vec<Event>) {
         self.time += 0.05;
         let input = RawInput {
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(900.0, 900.0))),
+            // High enough to show all numbers without scrolling.
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(900.0, 1200.0))),
             time: Some(self.time),
             events,
             ..Default::default()

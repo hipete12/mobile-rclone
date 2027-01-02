@@ -185,6 +185,9 @@ class NativeRcloneBackend : RcloneBackend {
             }
         )
 
+    override suspend fun topIsBuckets(name: String): Boolean =
+        call<Map<String, Boolean>>("top_is_buckets", buildJsonObject { put("name", name) })["buckets"] == true
+
     override suspend fun findFolders(remote: String, path: String, name: String, onSeen: (Int) -> Unit): List<String>? {
         val started: Map<String, String> = call(
             "find_folders",

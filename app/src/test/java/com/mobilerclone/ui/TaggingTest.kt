@@ -28,6 +28,9 @@ private class Cloud(val base: FakeRcloneBackend = FakeRcloneBackend()) : RcloneB
 
     /** Tells about a whole tree at once, as S3 does. */
     var listsTrees = false
+    var hasBuckets = false
+
+    override suspend fun topIsBuckets(name: String) = hasBuckets
 
     val files = base.files.getOrPut("cloud") { linkedMapOf() }
 
@@ -175,7 +178,7 @@ class TaggingTest {
         phone.selectAllVisible()
         phone.filterByTags(TagFilter.has("beach"))
         assertEquals(listOf("a.jpg", "b.jpg", "c.jpg"), phone.shown)
-        assertEquals(5, phone.now.run { filesWithoutTagFilter + entries.count { it.isDir } })
+        assertEquals(5, phone.now.countWithoutTagFilter)
         assertEquals(setOf("a.jpg", "b.jpg", "c.jpg"), phone.now.selectedPaths)
         phone.filterByTags(TagFilter(listOf(TagCondition("beach", TagTest.Above(0.8)), TagCondition("blurry", TagTest.Below(0.3)))))
         assertEquals(listOf("c.jpg"), phone.shown)
@@ -242,6 +245,72 @@ class TaggingTest {
         phone.deleteEntries(phone.now.entries.filter { it.name.endsWith(".jpg") })
         advanceUntilIdle()
         assertNull(cloud.tags("In"))
+        assertNull(phone.now.errorMessage)
+        phone.dispose()
+    }
+
+    @Test
+    fun `folders have tags of their own`() = runTest {
+        // Some storages can have a file and a folder with one name.
+        val cloud = Cloud().apply {
+            put("In/Trip/t.jpg", "In/Other/o.jpg", "In/x.jpg", "Out/y.jpg")
+            files["In/.tags.csv"] = "file,beach,blurry\nTrip,1,1\nx.jpg,,1\n".toByteArray()
+            files["In/Trip/.tags.csv"] = "file,night\nt.jpg,1\n".toByteArray()
+        }
+        val phone = device(cloud, "In")
+        assertTrue(phone.now.tags.otherTags(phone.entry("Trip")).isEmpty())
+        phone.tagging.set(listOf(phone.entry("Trip")), "beach", on = true)
+        phone.tagging.toggleFavorite(phone.entry("Trip"))
+        assertTrue(phone.now.tags.isFavorite(phone.entry("Trip")))
+        advanceUntilIdle()
+        assertEquals("file,beach,blurry,favorite\nTrip,1,1,\nTrip/,1,,1\nx.jpg,,1,\n", cloud.tags("In"))
+
+        // The filter shows the folder, and not what is in it. One without any tag never fits.
+        phone.filterByTags(TagFilter.has("beach"))
+        assertEquals(listOf("Trip"), phone.shown)
+        phone.filterByTags(TagFilter(listOf(TagCondition("blurry", TagTest.HasNot))))
+        assertEquals(listOf("Trip"), phone.shown)
+        phone.filterByTags(TagFilter.has("beach"), inSubfolders = true)
+        advanceUntilIdle()
+        assertTrue(phone.shown.isEmpty())
+        phone.showSubfolders(false)
+        advanceUntilIdle()
+
+        // They go along when it is renamed, copied and moved.
+        phone.renameEntry(phone.entry("Trip"), "Trip 2")
+        advanceUntilIdle()
+        assertEquals("file,beach,blurry,favorite\nTrip,1,1,\nTrip 2/,1,,1\nx.jpg,,1,\n", cloud.tags("In"))
+        assertEquals("file,night\nt.jpg,1\n", cloud.tags("In/Trip 2"))
+        for (mode in listOf(ClipboardMode.COPY, ClipboardMode.CUT)) {
+            phone.navigateToPath("In")
+            advanceUntilIdle()
+            phone.copySelectionToClipboard(mode, phone.entry("Trip 2"))
+            phone.navigateToPath("Out")
+            advanceUntilIdle()
+            phone.pasteClipboardHere()
+            advanceUntilIdle()
+            assertEquals("file,beach,favorite\nTrip 2/,1,1\n", cloud.tags("Out"))
+            assertEquals(mode == ClipboardMode.COPY, "Trip 2/" in cloud.tags("In")!!)
+            phone.deleteEntries(listOf(phone.entry("Trip 2")))
+            advanceUntilIdle()
+            assertNull(cloud.tags("Out"))
+        }
+        assertNull(phone.now.errorMessage)
+        phone.dispose()
+    }
+
+    @Test
+    fun `buckets can not have tags`() = runTest {
+        val cloud = Cloud().apply { put("photos/1.jpg", "old/2.jpg"); hasBuckets = true }
+        val phone = device(cloud)
+        phone.tagging.toggleFavorite(phone.entry("photos"))
+        advanceUntilIdle()
+        assertTrue(phone.now.errorMessage!!.startsWith("The tags were not saved: the folders here are buckets"))
+        assertFalse(phone.now.tags.isFavorite(phone.entry("photos")))
+        assertTrue(cloud.writes.isEmpty())
+        phone.clearMessages()
+        phone.deleteEntries(listOf(phone.entry("old")))
+        advanceUntilIdle()
         assertNull(phone.now.errorMessage)
         phone.dispose()
     }

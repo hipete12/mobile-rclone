@@ -29,10 +29,10 @@ A fast, native Android file explorer powered by an embedded **Go `rclone`** core
   - Pictures that are uploaded get their copy from the file on the device, while the upload is still running. They are not downloaded again for it.
   - Devices that work on the same folder at the same time look every 20 seconds which copies the others have made, and take other files.
 - **Tags and Favorites (Android & Desktop)**
-  - Any file can get tags, and a star makes it a favorite. A folder can be filtered by one tag or by several, for files that have all of them or any of them, or by values (`beach` above 0.8 and `blurry` below 0.3), and sorted by a tag.
-  - In the grid on Android, a double tap on a picture makes it a favorite.
-  - The tags of a folder are in the hidden file `.tags.csv` in it, which only exists while something is tagged: one row per file, one column per tag, with values from 0 to 1. Spreadsheets and scripts can read and write it. The apps write 0 and 1.
-  - Tags go along when files are renamed, moved, copied, uploaded or downloaded with these apps. Before saving, the file is read again and only the own changes are made to it, so devices don't undo each other. A file that can't be read is never overwritten.
+  - Any file or folder can get tags, and a star makes it a favorite. The tags of a folder are its own and not for what is in it. A folder can be filtered by one tag or by several, for files that have all of them or any of them, or by values (`beach` above 0.8 and `blurry` below 0.3), and sorted by a tag.
+  - In the grid, a double tap on a picture (Android) or a click on the star of a tile (desktop) makes it a favorite. Settings can choose another tag for this.
+  - The tags of a folder are in the hidden file `.tags.csv` in it, which only exists while something is tagged: one row per file, one column per tag, with values from 0 to 1. The row of a folder has a slash at the end (`Trips/`) and is in the `.tags.csv` next to the folder, not inside it. Scripts that write the file should keep these rows. Buckets can't have tags, because no file can be next to them. Spreadsheets and scripts can read and write it. The apps write 0 and 1.
+  - Tags go along when files and folders are renamed, moved, copied, uploaded or downloaded with these apps. Before saving, the file is read again and only the own changes are made to it, so devices don't undo each other. A file that can't be read is never overwritten.
 - **Pictures from Subfolders (Android & Desktop)**
   - The grid can show the pictures and videos of a folder and everything below it, by folder or in random order, up to 10,000.
   - The tag filter can search the subfolders too: it shows only the pictures and videos that fit, and only these count towards the limit. Storages that list a whole tree at once (such as S3, Backblaze B2, Google Drive and pCloud) are asked only for the folders with tags, others folder by folder.

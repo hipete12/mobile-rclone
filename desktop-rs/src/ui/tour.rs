@@ -347,6 +347,12 @@ const STATE_STEPS: &[Step] = &[
         app.state.enter_grid_view(GridViewConfig { columns: 4, ..TOUR_GRID }, false);
         true
     }),
+    Step::new("45b_grid_other_tag.png", |app| {
+        inject_tags(app);
+        app.state.grid_tag = "beach".into();
+        app.state.enter_grid_view(GridViewConfig { columns: 4, ..TOUR_GRID }, false);
+        true
+    }),
     Step::new("46_subfolders.png", |app| {
         inject_tags(app);
         app.state.enter_grid_view(GridViewConfig { columns: 5, ..TOUR_GRID }, false);
@@ -462,6 +468,11 @@ const STATE_STEPS: &[Step] = &[
     Step::new("80_settings.png", |app| {
         app.state.remotes = many_remotes();
         app.state.active_tab = AppTab::Settings;
+        true
+    }),
+    Step::new("80g_settings_grid_tag.png", |app| {
+        app.state.active_tab = AppTab::Settings;
+        app.settings_page.grid_tag = Some("file".into());
         true
     }),
     Step::new("80e_settings_nothing_chosen.png", |app| {
@@ -864,6 +875,10 @@ fn inject_tags(app: &mut DesktopApp) {
         let some: Vec<FileEntry> = files.iter().step_by(every).cloned().collect();
         app.state.set_tag(&some, tag, true);
     }
+    let folder: Vec<FileEntry> = app.state.entries.iter().filter(|e| e.is_dir).take(1).cloned().collect();
+    for tag in [FAVORITE, "beach"] {
+        app.state.set_tag(&folder, tag, true);
+    }
 }
 
 /// The pictures of the open folder, next to made up smaller copies.
@@ -1201,6 +1216,7 @@ fn open_video(app: &mut DesktopApp, name: &str) -> bool {
 fn reset(app: &mut DesktopApp, baseline: &Baseline) {
     app.explorer_dialogs = Default::default();
     app.remotes_dialogs = Default::default();
+    app.settings_page = Default::default();
     let s = &mut app.state;
     if s.jobs_suspended() {
         s.suspend_jobs(false);
@@ -1212,6 +1228,7 @@ fn reset(app: &mut DesktopApp, baseline: &Baseline) {
     s.exit_grid_view();
     s.tag_dialog = None;
     s.leave_tags();
+    s.grid_tag = FAVORITE.to_string();
     s.sort_by(SortOrder::NameAsc);
     s.active_tab = AppTab::Explorer;
     s.view_mode = ExplorerViewMode::List;

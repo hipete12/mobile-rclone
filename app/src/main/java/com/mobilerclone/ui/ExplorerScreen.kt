@@ -140,7 +140,7 @@ fun ExplorerScreen(
                     showSearch = showSearch,
                     selected = selected,
                     onDownload = { if (selected.isNotEmpty()) onPickDownloadFolder(selected) },
-                    onTags = { tagTargets = selected.filterNot { it.isDir } },
+                    onTags = { tagTargets = selected },
                     onDelete = { if (selected.isNotEmpty()) deleteTargets = selected }
                 )
             } else if (!fullScreen) {

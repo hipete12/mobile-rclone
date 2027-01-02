@@ -4,6 +4,7 @@ import androidx.compose.ui.test.click
 import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.compose.ui.test.performTouchInput
+import com.mobilerclone.tags.FAVORITE
 import com.mobilerclone.ui.ExplorerViewMode
 import com.mobilerclone.ui.theme.AppThemeMode
 import org.junit.After
@@ -51,6 +52,23 @@ class DoubleTapTest {
             assertEquals(listOf("harbour.jpg"), favorites)
             assertNull(state.imageViewer)
         }
+    }
+
+    @Test
+    fun `another tag can be chosen for it`() {
+        robot.controller.tagging.setGridTag(" to   print")
+        robot.controller.tagging.setGridTag("file")
+        robot.settle()
+        assertEquals("to print", state.tags.gridTag)
+        repeat(2) { robot.doubleTap("harbour.jpg") }
+        assertEquals(listOf("to print"), state.tags.otherTags(state.entries.first { it.name == "harbour.jpg" }))
+        assertTrue(favorites.isEmpty())
+        assertEquals(1, rule.onAllNodes(hasContentDescription("to print")).fetchSemanticsNodes().size)
+        robot.controller.navigateToPath("")
+        robot.settle()
+        assertEquals("it stays when the folder is left", "to print", state.tags.gridTag)
+        robot.controller.tagging.setGridTag("Favorite")
+        assertEquals(FAVORITE, state.tags.gridTag)
     }
 
     @Test

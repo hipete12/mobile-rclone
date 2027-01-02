@@ -989,6 +989,48 @@ fn exported_remotes_are_shown_on_the_page_with_the_button() {
     }
 }
 
+#[test]
+fn the_tag_for_the_grid_is_chosen_in_the_settings() {
+    use mobile_rclone_desktop::models::AppTab;
+    let harness = Harness::new();
+    let ctx = Context::default();
+    let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+    let _guard = harness.rt.enter();
+    let mut app = DesktopApp::new(&cc, harness.state, None);
+    let mut frame = eframe::Frame::_new_kittest();
+    let mut time = 0.0;
+    let mut draw = |app: &mut DesktopApp, events: Vec<Event>| {
+        time += 0.1;
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(1240.0, 2400.0));
+        let input = RawInput { screen_rect: Some(screen), time: Some(time), events, ..Default::default() };
+        ctx.run(input, |ctx| eframe::App::update(app, ctx, &mut frame))
+    };
+    let mut click = |app: &mut DesktopApp, text: &str, then: Option<&str>| {
+        draw(app, vec![]);
+        let out = draw(app, vec![]);
+        let pos = find_text_center(&out, text).unwrap_or_else(|| panic!("{text} is not shown"));
+        for pressed in [true, false] {
+            let button = PointerButton::Primary;
+            let click = Event::PointerButton { pos, button, pressed, modifiers: Modifiers::NONE };
+            draw(app, vec![Event::PointerMoved(pos), click]);
+        }
+        if let Some(typed) = then {
+            draw(app, vec![Event::Text(typed.into())]);
+        }
+    };
+    app.state.active_tab = AppTab::Settings;
+    app.state.known_tags = vec!["beach".into()];
+    click(&mut app, "Favorite", None);
+    click(&mut app, "beach", None);
+    assert_eq!(app.state.grid_tag(), "beach");
+    click(&mut app, "beach", None);
+    click(&mut app, "Another tag…", None);
+    click(&mut app, "Name of the tag", Some("To print"));
+    assert_eq!(app.state.grid_tag(), "beach", "not before it is confirmed");
+    click(&mut app, "Use", None);
+    assert_eq!(app.state.grid_tag(), "To print");
+}
+
 /// The banner reacts to clicks as a whole; that must not swallow the clicks on its own buttons.
 #[test]
 fn banner_buttons_act_themselves_and_the_rest_of_the_banner_opens_details() {
@@ -1366,7 +1408,7 @@ fn a_click_on_the_star_and_the_filter_button() {
     h.click_at(find_text_center(&out, "Filter").unwrap(), Modifiers::NONE);
     let out = h.step(vec![], Modifiers::NONE, 0.05);
     assert!(find_text_center(&out, "notes.txt").is_some() && find_text_center(&out, "README.md").is_none());
-    assert!(find_text_center(&out, "Filtered by favorite: 1 of 2 files").is_some());
+    assert!(find_text_center(&out, "Filtered by favorite: 1 of 4 items").is_some());
     h.click_at(find_text_center(&out, "Show all files").unwrap(), Modifiers::NONE);
     let out = h.step(vec![], Modifiers::NONE, 0.05);
     assert!(find_text_center(&out, "README.md").is_some());
@@ -1375,6 +1417,38 @@ fn a_click_on_the_star_and_the_filter_button() {
     let keeper = Arc::clone(&h.state.tag_keeper);
     h.rt.block_on(keeper.save_all());
     assert!(h.backend.has_file(".tags.csv"));
+}
+
+#[test]
+fn the_button_on_tiles_is_for_the_chosen_tag() {
+    let mut h = Harness::new();
+    h.state.set_grid_tag("  to   print ");
+    h.state.set_grid_tag("");
+    assert_eq!(h.state.grid_tag(), "to print");
+    h.state.view_mode = ExplorerViewMode::Grid;
+    h.step(vec![], Modifiers::NONE, 0.05);
+    let out = h.step(vec![], Modifiers::NONE, 0.05);
+    let name = find_text_center(&out, "notes.txt").unwrap();
+    let notes = h.state.entries.iter().find(|e| e.name == "notes.txt").unwrap().clone();
+    // The button is somewhere to the right of the name.
+    let has_tag = |h: &Harness| h.state.other_tags(&notes) == ["to print"];
+    let x = (0..60).map(|i| name.x + 30.0 + i as f32 * 8.0).find(|x| {
+        h.click_at(egui::pos2(*x, name.y + 9.0), Modifiers::NONE);
+        has_tag(&h)
+    });
+    let button = egui::pos2(x.expect("a button"), name.y + 9.0);
+    assert!(!h.state.is_favorite(&notes));
+    h.step(vec![], Modifiers::NONE, 1.0);
+    h.click_at(button, Modifiers::NONE);
+    assert!(!has_tag(&h), "another click takes it away");
+
+    // The star in the list stays for favorites.
+    h.state.view_mode = ExplorerViewMode::List;
+    h.step(vec![], Modifiers::NONE, 1.0);
+    let out = h.step(vec![], Modifiers::NONE, 0.05);
+    let row = find_text_center(&out, "notes.txt").unwrap();
+    h.click_at(egui::pos2(1100.0 - 8.0 - 20.0 - 32.0 * 1.5, row.y), Modifiers::NONE);
+    assert!(h.state.is_favorite(&notes) && !has_tag(&h));
 }
 
 #[test]

@@ -1,4 +1,4 @@
-//! The star, the window for the tags of files, and the filter by tags.
+//! The star, the window for the tags of files and folders, and the filter by tags.
 
 use crate::helpers::parent_path;
 use crate::models::{FileEntry, SortOrder};
@@ -49,8 +49,14 @@ fn star_tip(on: bool) -> &'static str {
     if on { "Remove from favorites" } else { "Add to favorites" }
 }
 
-/// The star on a file of the list or the grid. While it is off it only shows under the pointer.
-pub fn entry_star(
+/// The star on a file or folder of the list. While it is off it only shows under the pointer.
+pub fn entry_star(ui: &mut egui::Ui, center: egui::Pos2, entry: &FileEntry, state: &mut DesktopAppState, hovered: bool) {
+    tag_button(ui, center, entry, state, FAVORITE, hovered, false);
+}
+
+/// The button on a tile of the grid, for the tag that is chosen in the settings. With another tag
+/// than the favorite one, a star next to it still tells the favorites.
+pub fn tile_button(
     ui: &mut egui::Ui,
     center: egui::Pos2,
     entry: &FileEntry,
@@ -58,32 +64,67 @@ pub fn entry_star(
     hovered: bool,
     on_picture: bool,
 ) {
-    let on = state.is_favorite(entry);
+    let tag = state.grid_tag().to_string();
+    if has_second_mark(state, entry) {
+        let center = center - vec2(CONTROL_H_SM, 0.0);
+        let p = ThemePalette::of(ui);
+        if on_picture {
+            ui.painter().circle_filled(center, 14.0, p.media_scrim);
+        }
+        paint_star(ui, center, 18.0, true, star_color(if on_picture { &ThemePalette::DARK } else { &p }));
+    }
+    tag_button(ui, center, entry, state, &tag, hovered, on_picture);
+}
+
+/// Whether a tile has a star next to its button.
+pub fn has_second_mark(state: &DesktopAppState, entry: &FileEntry) -> bool {
+    !same_tag(state.grid_tag(), FAVORITE) && state.is_favorite(entry)
+}
+
+fn tag_button(
+    ui: &mut egui::Ui,
+    center: egui::Pos2,
+    entry: &FileEntry,
+    state: &mut DesktopAppState,
+    tag: &str,
+    hovered: bool,
+    on_picture: bool,
+) {
+    let is_star = same_tag(tag, FAVORITE);
+    let on = state.tag_value(entry, tag) > 0.0;
     let rect = Rect::from_center_size(center, Vec2::splat(CONTROL_H_SM));
     let star_ui = ui.new_child(UiBuilder::new().max_rect(rect).id_salt(("star", &entry.path)));
     let resp = star_ui.interact(rect, Id::new(("explorer_star", &entry.path)), Sense::click());
     resp.widget_info(|| {
-        egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, on, format!("Favorite: {}", entry.name))
+        let label = if is_star { "Favorite" } else { tag };
+        egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, on, format!("{label}: {}", entry.name))
     });
     let p = ThemePalette::of(ui);
     if on || hovered || resp.has_focus() {
-        if on_picture {
+        if on && !is_star {
+            ui.painter().circle_filled(center, 13.0, p.accent_primary_btn);
+        } else if on_picture {
             ui.painter().circle_filled(center, 14.0, p.media_scrim);
         } else if resp.hovered() {
             ui.painter().rect_filled(rect, RADIUS_CONTROL, p.hover);
         }
-        let color = match on {
-            true if on_picture => star_color(&ThemePalette::DARK),
-            true => star_color(&p),
-            false if on_picture => p.on_media,
-            false => p.text_muted,
-        };
-        paint_star(ui, center, 18.0, on, color);
+        let off = if on_picture { p.on_media } else { p.text_muted };
+        if is_star {
+            let lit = star_color(if on_picture { &ThemePalette::DARK } else { &p });
+            paint_star(ui, center, 18.0, on, if on { lit } else { off });
+        } else {
+            paint_icon(ui, center, icons::TAG, 16.0, if on { p.on_accent } else { off });
+        }
     }
     if resp.clicked() {
-        state.toggle_favorite(entry);
+        state.toggle_tag(entry, tag);
     }
-    resp.on_hover_text(star_tip(on));
+    let tip = match (is_star, on) {
+        (true, _) => star_tip(on).to_string(),
+        (false, true) => format!("Remove the tag {tag}"),
+        (false, false) => format!("Add the tag {tag}"),
+    };
+    resp.on_hover_text(tip);
 }
 
 /// The star in the bar of the picture viewer and the video player.
@@ -99,12 +140,12 @@ pub fn bar_star(ui: &mut egui::Ui, on: bool) -> Response {
     resp.on_hover_text(star_tip(on))
 }
 
-/// Shows and changes the tags of one or more files. It can be open over every screen.
+/// Shows and changes the tags of one or more files and folders. It can be open over every screen.
 pub fn render_tag_dialog(ctx: &egui::Context, state: &mut DesktopAppState) {
     let Some(TagDialog { files, mut new_tag }) = state.tag_dialog.take() else { return };
     let title = match files.as_slice() {
         [one] => format!("Tags of {}", one.name),
-        many => format!("Tags of {} files", many.len()),
+        many => format!("Tags of {}", count(many.len(), noun(many))),
     };
     let mut change: Option<(String, bool)> = None;
     let mut forget: Option<String> = None;
@@ -281,9 +322,9 @@ pub fn render_tag_filter_button(
 ) {
     let active = state.tags.filter.is_some();
     let button = if roomy {
-        Btn::tonal("Tags").icon(icons::TAG).tooltip("Show only files with a tag")
+        Btn::tonal("Tags").icon(icons::TAG).tooltip("Show only what has a tag")
     } else {
-        Btn::icon_only(BtnKind::Tonal, icons::TAG, "Show only files with a tag")
+        Btn::icon_only(BtnKind::Tonal, icons::TAG, "Show only what has a tag")
     };
     button.active(active).menu(ui, |ui| {
         let mut below = state.filters_subfolders();
@@ -296,7 +337,7 @@ pub fn render_tag_filter_button(
         }
         let tags = state.tags_to_filter_by(below);
         if tags.is_empty() && !below {
-            let text = egui::RichText::new("No file here has a tag yet").color(ThemePalette::of(ui).text_muted);
+            let text = egui::RichText::new("Nothing here has a tag yet").color(ThemePalette::of(ui).text_muted);
             ui.add_space(SPACE_XS);
             ui.label(text);
             ui.add_space(SPACE_XS);
@@ -372,8 +413,9 @@ pub fn render_sort_items(ui: &mut egui::Ui, state: &mut DesktopAppState) {
 pub fn render_filter_banner(ui: &mut egui::Ui, state: &mut DesktopAppState, draft: &mut Option<FilterDraft>) {
     let Some(filter) = state.tags.filter.clone().filter(|_| state.subfolders.is_none()) else { return };
     let shown = state.visible_entries().len();
-    let all = state.files_without_tag_filter();
-    let title = format!("Filtered by {}: {shown} of {}", filter.label(), count(all, "file"));
+    let all = state.count_without_tag_filter();
+    let noun = noun(&state.entries);
+    let title = format!("Filtered by {}: {shown} of {}", filter.label(), count(all, noun));
     banner(ui, "tag_filter", Tone::Warn, icons::FILTER, &title, None, |ui| {
         ui.spacing_mut().item_spacing.x = SPACE_XS;
         if Btn::ghost("Change…").small().show(ui).clicked() {
@@ -383,6 +425,11 @@ pub fn render_filter_banner(ui: &mut egui::Ui, state: &mut DesktopAppState, draf
             state.set_tag_filter(None);
         }
     });
+}
+
+/// Files, unless there are folders too.
+fn noun(entries: &[FileEntry]) -> &'static str {
+    if entries.iter().any(|e| e.is_dir) { "item" } else { "file" }
 }
 
 /// "1 file", "3 files".

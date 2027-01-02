@@ -13,6 +13,7 @@ import com.mobilerclone.tags.TagTable
 import com.mobilerclone.tags.attempt
 import com.mobilerclone.tags.cleanTag
 import com.mobilerclone.tags.isTagsFile
+import com.mobilerclone.tags.rowName
 import com.mobilerclone.tags.sameTag
 import com.mobilerclone.tags.tagNumber
 import com.mobilerclone.tags.tagProblem
@@ -34,16 +35,21 @@ data class ListedTags(
     /** Highest value first. */
     val sortBy: String? = null,
     /** Tags of all folders that were opened on this device. */
-    val known: List<String> = emptyList()
+    val known: List<String> = emptyList(),
+    /** What a double tap in the grid adds. */
+    val gridTag: String = FAVORITE
 ) {
     fun tableOf(entry: FileEntry): TagTable? = tables[RcloneConfigHelper.parentPath(entry.path)]
 
-    fun value(entry: FileEntry, tag: String): Double = tableOf(entry)?.value(entry.name, tag) ?: 0.0
+    fun value(entry: FileEntry, tag: String): Double = tableOf(entry)?.value(entry.rowName, tag) ?: 0.0
 
-    fun isFavorite(entry: FileEntry): Boolean = !entry.isDir && value(entry, FAVORITE) > 0.0
+    fun isFavorite(entry: FileEntry): Boolean = value(entry, FAVORITE) > 0.0
+
+    /** Another tag than the favorite one is chosen for the grid, and this file has it. */
+    fun hasOtherGridTag(entry: FileEntry): Boolean = !sameTag(gridTag, FAVORITE) && value(entry, gridTag) > 0.0
 
     /** The names of all tags of a file, without the favorite one. */
-    fun otherTags(entry: FileEntry): List<String> = tableOf(entry)?.tagsOf(entry.name).orEmpty()
+    fun otherTags(entry: FileEntry): List<String> = tableOf(entry)?.tagsOf(entry.rowName).orEmpty()
         .filterNot { sameTag(it.first, FAVORITE) }
         .map { (tag, value) -> if (value < 1.0) "$tag ${tagNumber(value)}" else tag }
 
@@ -71,12 +77,17 @@ data class ListedTags(
         tags.distinctBy { it.lowercase() }.sortedWith(compareBy({ !sameTag(it, FAVORITE) }, { it.lowercase() }))
 }
 
-/** Shows and changes the tags of the files that are listed. Only used from the main thread. */
+/** The favorite tag in place of a name that no tag can have. */
+internal fun usableGridTag(tag: String?): String =
+    if (tag == null || tagProblem(tag) != null || sameTag(cleanTag(tag), FAVORITE)) FAVORITE else cleanTag(tag)
+
+/** Shows and changes the tags of the files and folders that are listed. Only used from the main thread. */
 class Tagging internal constructor(
     private val state: MutableStateFlow<MainUiState>,
     private val scope: CoroutineScope,
     private val keeper: TagKeeper,
-    private val onKnownChanged: (List<String>) -> Unit
+    private val onKnownChanged: (List<String>) -> Unit,
+    private val onGridTagChanged: (String) -> Unit
 ) {
     /** Size and time of the files that were read, by folder. */
     private val read = HashMap<String, Pair<Long, Long>>()
@@ -91,14 +102,14 @@ class Tagging internal constructor(
         scope.launch { keeper.saved.collect(::onSaved) }
     }
 
-    /** Adds or removes a tag of files, whether or not they have it. */
+    /** Adds or removes a tag of files and folders, whether or not they have it. That of a folder is not for what is in it. */
     fun set(files: List<FileEntry>, tag: String, on: Boolean) {
         val problem = tagProblem(tag)
         if (problem != null) return fail(problem)
         val name = cleanTag(tag)
         val now = state.value
-        val byFolder = files.filterNot { it.isDir }.groupBy { RcloneConfigHelper.parentPath(it.path) }
-            .mapValues { (_, entries) -> entries.map { TagEdit.Set(it.name, name, on) } }
+        val byFolder = files.groupBy { RcloneConfigHelper.parentPath(it.path) }
+            .mapValues { (_, entries) -> entries.map { TagEdit.Set(it.rowName, name, on) } }
         byFolder.keys.firstNotNullOfOrNull { now.tags.errors[it] }?.let { return fail("Nothing was changed: $it") }
         val changed = byFolder.mapValues { (folder, edits) -> (now.tags.tables[folder] ?: TagTable()).with(edits) }
         show { it.copy(tables = it.tables + changed) }
@@ -108,14 +119,22 @@ class Tagging internal constructor(
 
     /** Makes all of them favorites, or none when all are. */
     fun toggleFavorite(files: List<FileEntry>) {
-        val some = files.filterNot { it.isDir }
-        if (some.isNotEmpty()) set(some, FAVORITE, on = state.value.tags.share(some, FAVORITE) != TagShare.ALL)
+        if (files.isNotEmpty()) set(files, FAVORITE, on = state.value.tags.share(files, FAVORITE) != TagShare.ALL)
     }
 
-    /** Never takes the star away. True if the file has it now. */
-    fun favorite(entry: FileEntry): Boolean {
-        if (!state.value.tags.isFavorite(entry)) set(listOf(entry), FAVORITE, on = true)
-        return state.value.tags.isFavorite(entry)
+    /** Adds the tag that is chosen for the grid, and never takes it away. True if the file has it now. */
+    fun addGridTag(entry: FileEntry): Boolean {
+        fun hasIt() = state.value.tags.run { value(entry, gridTag) > 0.0 }
+        if (!hasIt()) set(listOf(entry), state.value.tags.gridTag, on = true)
+        return hasIt()
+    }
+
+    /** Chooses what a double tap in the grid adds. An unusable name changes nothing. */
+    fun setGridTag(tag: String) {
+        if (tagProblem(tag) != null) return
+        val name = usableGridTag(tag)
+        show { it.copy(gridTag = name) }
+        onGridTagChanged(name)
     }
 
     fun toggleFavorite(entry: FileEntry) = toggleFavorite(listOf(entry))

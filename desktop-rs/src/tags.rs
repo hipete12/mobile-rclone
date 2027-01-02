@@ -1,5 +1,6 @@
-//! Tags of files. Every folder with a tagged file has a `.tags.csv`: one row per file, one column
-//! per tag, and a number from 0 to 1 in between. Folders without tags have no such file.
+//! Tags of files and folders. Every folder with something tagged in it has a `.tags.csv`: one row per
+//! file, one column per tag, and a number from 0 to 1 in between. The row of a folder has a slash at
+//! the end. Folders without tags in them have no such file.
 
 mod filter;
 mod host;
@@ -7,14 +8,24 @@ mod keeper;
 
 pub use filter::{TagCondition, TagFilter, TagTest};
 pub use host::HostTags;
-pub use keeper::{edits_to_add, is_tags_file, no_callback, FileMove, TagKeeper, TagsCallback};
+pub use keeper::{edits_to_add, is_tags_file, no_callback, tagged, FileMove, TagKeeper, TagsCallback};
 
+use crate::models::FileEntry;
 use std::collections::BTreeMap;
 
 pub const TAGS_FILE_NAME: &str = ".tags.csv";
 pub const FAVORITE: &str = "favorite";
 const FILE_COLUMN: &str = "file";
 const MAX_TAG_CHARS: usize = 40;
+
+/// What a file or a folder is called in the table. Some storages can have both with one name.
+pub fn row_name(name: &str, is_dir: bool) -> String {
+    if is_dir { format!("{name}/") } else { name.to_string() }
+}
+
+pub fn row_of(entry: &FileEntry) -> String {
+    row_name(&entry.name, entry.is_dir)
+}
 
 /// What the `.tags.csv` of a folder says.
 #[derive(Debug, Clone, PartialEq)]

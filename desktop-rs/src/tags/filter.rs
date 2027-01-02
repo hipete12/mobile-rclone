@@ -1,4 +1,5 @@
-use super::TagTable;
+use super::{row_of, TagTable};
+use crate::models::FileEntry;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum TagTest {
@@ -14,7 +15,7 @@ pub struct TagCondition {
     pub test: TagTest,
 }
 
-/// Which files are shown.
+/// Which files and folders are shown.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct TagFilter {
     pub conditions: Vec<TagCondition>,
@@ -60,6 +61,12 @@ impl TagFilter {
         } else {
             self.conditions.iter().all(meets)
         }
+    }
+
+    /// Folders without any tag are never shown: most have none, and “not blurry” is about pictures.
+    pub fn shows(&self, table: Option<&TagTable>, entry: &FileEntry) -> bool {
+        let row = row_of(entry);
+        self.matches(table, &row) && (!entry.is_dir || table.is_some_and(|table| !table.tags_of(&row).is_empty()))
     }
 
     /// For example "beach above 0.8 and not blurry".

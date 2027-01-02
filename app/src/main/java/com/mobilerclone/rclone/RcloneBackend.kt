@@ -28,6 +28,9 @@ interface RcloneBackend {
     suspend fun deleteRemote(name: String)
     suspend fun testRemote(name: String)
 
+    /** Whether the folders at the top of a remote are buckets, where no file can be. */
+    suspend fun topIsBuckets(name: String): Boolean = false
+
     suspend fun importConf(content: String, merge: Boolean): Int
     suspend fun exportConf(): String
     suspend fun exportPqVault(passphrase: String): String

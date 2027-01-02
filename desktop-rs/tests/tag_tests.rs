@@ -245,6 +245,125 @@ fn tags_go_along_with_files() {
 }
 
 #[test]
+fn folders_have_tags_of_their_own() {
+    // Some storages can have a file and a folder with one name.
+    let cloud = cloud(&["a/trip/1.jpg", "a/trip/2.jpg", "a/other/3.jpg", "a/x.jpg", "b/y.jpg"]);
+    write(&cloud, "a/.tags.csv", "file,beach,blurry\ntrip,1,1\nx.jpg,,1\n");
+    write(&cloud, "a/trip/.tags.csv", "file,night\n1.jpg,1\n");
+    let mut pc = Device::new(&cloud);
+    pc.open("a");
+    let trip = pc.entries(&["a/trip"]).remove(0);
+    assert!(pc.state.other_tags(&trip).is_empty(), "the row without a slash is for a file");
+    pc.tag(&["a/trip"], "beach", true);
+    pc.state.toggle_favorite(&trip);
+    pc.save();
+    let csv = text(&cloud, "a/.tags.csv").unwrap();
+    assert_eq!(csv, "\u{feff}file,beach,blurry,favorite\ntrip,1,1,\ntrip/,1,,1\nx.jpg,,1,\n");
+    assert!(pc.state.is_favorite(&trip));
+
+    // The filter shows the folder, and not what is in it. One without any tag never fits.
+    let not = TagCondition { tag: "blurry".into(), test: TagTest::HasNot };
+    let not = TagFilter { conditions: vec![not], ..Default::default() };
+    for (filter, shown) in [(TagFilter::has("beach"), vec!["a/trip"]), (not, vec!["a/trip"]), (TagFilter::has("blurry"), vec!["a/x.jpg"])] {
+        pc.state.set_tag_filter(Some(filter));
+        assert_eq!(pc.shown(), shown);
+    }
+    pc.state.set_tag_filter(None);
+    pc.state.sort_by_tag(Some("beach".into()));
+    assert_eq!(pc.shown(), ["a/trip", "a/other", "a/x.jpg"]);
+    pc.state.filter_by_tags(Some(TagFilter::has("beach")), true);
+    pc.wait("search", |s| s.subfolders.as_ref().is_some_and(|view| !view.is_running()));
+    assert!(pc.shown().is_empty(), "pictures in it are not tagged");
+    pc.state.show_subfolders(false);
+    pc.wait("folder", |s| !s.is_loading_files);
+    pc.settle();
+
+    // They go along when it is renamed, moved and copied, and when that is undone.
+    pc.state.rename_entry(trip, "Trip 2");
+    pc.wait("renamed", |_| table(&cloud, "a").has("Trip 2/", "beach") && !table(&cloud, "a").has("trip/", "beach"));
+    assert!(table(&cloud, "a").has("trip", "beach") && table(&cloud, "a/Trip 2").has("1.jpg", "night"));
+    pc.settle();
+    let folder = pc.entries(&["a/Trip 2"]);
+    pc.state.move_entries_to_folder(folder, "b");
+    pc.wait("moved", |_| !table(&cloud, "a").has("Trip 2/", "beach"));
+    assert!(table(&cloud, "b").has("Trip 2/", FAVORITE));
+    pc.settle();
+    pc.state.undo_last_action();
+    pc.wait("moved back", |_| table(&cloud, "a").has("Trip 2/", FAVORITE) && text(&cloud, "b/.tags.csv").is_none());
+    pc.settle();
+    pc.state.undo_last_action();
+    pc.wait("old name", |_| table(&cloud, "a").has("trip/", FAVORITE));
+    pc.settle();
+    for (mode, is_left) in [(ClipboardMode::Copy, true), (ClipboardMode::Cut, false)] {
+        pc.open("a");
+        let folder = pc.entries(&["a/trip"]).remove(0);
+        pc.state.copy_selection_to_clipboard(mode, Some(folder));
+        pc.open("b");
+        pc.state.paste_clipboard_here();
+        pc.wait("pasted", |_| table(&cloud, "b").has("trip/", FAVORITE) && table(&cloud, "a").has("trip/", FAVORITE) == is_left);
+        pc.settle();
+        if is_left {
+            pc.state.undo_last_action();
+            pc.wait("gone", |_| text(&cloud, "b/.tags.csv").is_none());
+            pc.settle();
+        }
+    }
+    let folder = pc.entries(&["b/trip"]);
+    pc.state.delete_entries(folder);
+    pc.wait("deleted", |_| text(&cloud, "b/.tags.csv").is_none());
+
+    // An upload brings them too, also of the folders inside.
+    let host = pc.dir.path().join("host");
+    std::fs::create_dir_all(host.join("new/in")).unwrap();
+    std::fs::write(host.join("new/in/1.jpg"), b"x").unwrap();
+    std::fs::write(host.join(".tags.csv"), "file,city\nnew/,1\nnew,1\n").unwrap();
+    std::fs::write(host.join("new/.tags.csv"), "file,city\nin/,1\n").unwrap();
+    pc.state.upload_host_paths(vec![host.join("new")]);
+    pc.wait("uploaded", |_| table(&cloud, "b").has("new/", "city") && table(&cloud, "b/new").has("in/", "city"));
+    assert!(!table(&cloud, "b").has("new", "city"));
+    pc.settle();
+    assert!(pc.state.error_message.is_none(), "{:?}", pc.state.error_message);
+}
+
+#[test]
+fn the_tag_for_the_grid_is_kept() {
+    let cloud = cloud(&["a/1.jpg"]);
+    let mut pc = Device::new(&cloud);
+    assert_eq!(pc.state.grid_tag(), FAVORITE);
+    pc.state.set_grid_tag("Print 打印");
+    let paths = DesktopPaths::resolve(Some(pc.dir.path()), Some(&pc.dir.path().join("local")));
+    assert_eq!(paths.load_settings().grid_tag, "Print 打印");
+    pc.state.set_grid_tag("FAVORITE");
+    assert_eq!(paths.load_settings().grid_tag, FAVORITE);
+    let old: mobile_rclone_desktop::models::DesktopSettings = serde_json::from_str("{}").unwrap();
+    assert_eq!(old.grid_tag, FAVORITE, "settings of older versions");
+}
+
+#[test]
+fn buckets_can_not_have_tags() {
+    let cloud = cloud(&["photos/1.jpg", "old/2.jpg"]);
+    cloud.has_buckets.store(true, std::sync::atomic::Ordering::SeqCst);
+    let mut pc = Device::new(&cloud);
+    pc.open("");
+    pc.tag(&["photos"], "beach", true);
+    pc.save();
+    let why = pc.state.error_message.take().unwrap();
+    assert!(why.starts_with("The tags were not saved: the folders here are buckets"), "{why}");
+    assert_eq!(text(&cloud, ".tags.csv"), None);
+    assert!(pc.state.other_tags(&pc.entries(&["photos"])[0]).is_empty(), "shows what is really there");
+    let gone = pc.entries(&["old"]);
+    pc.state.delete_entries(gone);
+    pc.wait("deleted", |s| s.entries.len() == 1);
+    pc.settle();
+    assert_eq!(pc.state.error_message, None, "nothing to forget");
+
+    pc.open("photos");
+    pc.tag(&["1.jpg"], "beach", true);
+    pc.save();
+    assert!(table(&cloud, "photos").has("1.jpg", "beach"));
+}
+
+#[test]
 fn tags_go_along_with_uploads_and_downloads() {
     let cloud = cloud(&["a/trip/1.jpg", "a/trip/2.jpg"]);
     write(&cloud, "a/trip/.tags.csv", "file,beach\n1.jpg,1\n2.jpg,0\n");
@@ -281,7 +400,7 @@ fn filtering_and_sorting_by_tags() {
     pc.state.set_tag_filter(Some(TagFilter::has("beach")));
     assert_eq!(pc.shown(), ["a/1.jpg", "a/3.jpg", "a/4.jpg"]);
     assert_eq!(pc.state.selected_paths.len(), 3, "nothing hidden stays selected");
-    assert_eq!(pc.state.files_without_tag_filter(), 4);
+    assert_eq!(pc.state.count_without_tag_filter(), 5);
     pc.state.selected_paths.insert("a/2.jpg".into());
     pc.state.copy_selection_to_clipboard(ClipboardMode::Copy, None);
     assert_eq!(pc.state.clipboard.as_ref().unwrap().items.len(), 3);

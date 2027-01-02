@@ -72,7 +72,7 @@ internal fun NoMatches(query: String, onClear: () -> Unit) = EmptyState(
 internal fun NoTaggedFiles(inSubfolders: Boolean, onClear: () -> Unit) = EmptyState(
     Icons.Outlined.FilterAlt,
     "No matching files",
-    if (inSubfolders) "No picture or video in this folder and the folders below it has these tags." else "No file here has these tags.",
+    if (inSubfolders) "No picture or video in this folder and the folders below it has these tags." else "Nothing here has these tags.",
     actionLabel = if (inSubfolders) "Show this folder" else "Show all files",
     onAction = onClear
 )

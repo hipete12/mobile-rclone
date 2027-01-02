@@ -247,6 +247,8 @@ class FakeRcloneBackend : RcloneBackend {
         val map = files[remote] ?: return
         val data = map.remove(oldPath.trim('/'))
         map[newPath.trim('/')] = data
+        val inside = map.keys.filter { isDir && it.startsWith(oldPath.trim('/') + "/") }
+        for (path in inside) map[newPath.trim('/') + path.removePrefix(oldPath.trim('/'))] = map.remove(path)
     }
 
     override suspend fun copy(srcRemote: String, srcPath: String, dstRemote: String, dstPath: String, isDir: Boolean) {

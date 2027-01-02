@@ -1369,6 +1369,13 @@ pub struct DesktopSettings {
     /// The remote that was open last, for the next start.
     #[serde(default)]
     pub last_remote: String,
+    /// The tag that the button on the tiles of the grid adds and removes.
+    #[serde(default = "default_grid_tag")]
+    pub grid_tag: String,
+}
+
+fn default_grid_tag() -> String {
+    crate::tags::FAVORITE.to_string()
 }
 
 pub const DEFAULT_SCAN_MINUTES: u32 = 6 * 60;
@@ -1395,6 +1402,7 @@ impl Default for DesktopSettings {
             known_tags: Vec::new(),
             suspend_jobs: false,
             last_remote: String::new(),
+            grid_tag: default_grid_tag(),
         }
     }
 }

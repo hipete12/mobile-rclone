@@ -19,7 +19,7 @@ use crate::ui::dialogs::{
 };
 use crate::ui::icons::{self, FileKind};
 use crate::ui::tags::{
-    entry_star, paint_tags, render_filter_banner, render_sort_items, render_tag_filter_button, render_tag_filter_dialog,
+    entry_star, has_second_mark, paint_tags, render_filter_banner, render_sort_items, render_tag_filter_button, render_tag_filter_dialog, tile_button,
     FilterDraft,
 };
 use crate::ui::widgets::{
@@ -542,7 +542,6 @@ fn render_selection_bar(
     }
     let selected = state.selected_entries();
     let single = selected.len() == 1;
-    let files: Vec<FileEntry> = selected.iter().filter(|e| !e.is_dir).cloned().collect();
     let roomy = ui.available_width() >= ROOMY_BAR_W;
     let title = format!("{} selected", state.selected_paths.len());
     let action = |ui: &mut egui::Ui, icon, label: &str, tip: &str| {
@@ -573,8 +572,8 @@ fn render_selection_bar(
         if action(ui, icons::CUT, "Cut", "Cut (Ctrl+X)") {
             state.copy_selection_to_clipboard(ClipboardMode::Cut, None);
         }
-        if selected.iter().any(|e| !e.is_dir) {
-            let share = state.tag_share(&files, FAVORITE);
+        if !selected.is_empty() {
+            let share = state.tag_share(&selected, FAVORITE);
             let tip = if share == TagShare::All { "Remove from favorites" } else { "Add to favorites" };
             if Btn::icon_only(BtnKind::Ghost, icons::STAR, tip)
                 .active(share == TagShare::All)
@@ -582,10 +581,10 @@ fn render_selection_bar(
                 .show(ui)
                 .clicked()
             {
-                state.toggle_favorites(&files);
+                state.toggle_favorites(&selected);
             }
             if action(ui, icons::TAG, "Tags…", "Show and change tags") {
-                state.open_tag_dialog(files.clone());
+                state.open_tag_dialog(selected.clone());
             }
         }
         if single && action(ui, icons::EDIT, "Rename", "Rename (F2)") {
@@ -1617,9 +1616,7 @@ fn render_list_row(
             }
         },
     );
-    if !entry.is_dir {
-        entry_star(ui, pos2(cols.star, cy), entry, state, hovered || is_selected, false);
-    }
+    entry_star(ui, pos2(cols.star, cy), entry, state, hovered || is_selected);
     controls.scope_builder(
         UiBuilder::new().max_rect(Rect::from_center_size(
             pos2(content.right() - CONTROL_H_SM * 0.5, cy),
@@ -2091,7 +2088,7 @@ fn render_masonry_tile(
         resp.on_hover_text_at_pointer(tip);
     }
 
-    entry_star(ui, media_rect.right_bottom() - Vec2::splat(20.0), entry, state, hovered, true);
+    tile_button(ui, media_rect.right_bottom() - Vec2::splat(20.0), entry, state, hovered, true);
     // Without room in the caption the menu button floats over the picture on hover.
     let button_center = if caption_menu {
         pos2(rect.right() - SPACE_XS - CONTROL_H_SM * 0.5, rect.bottom() - style.caption_h * 0.5)
@@ -2159,20 +2156,16 @@ fn render_compact_tile(
         paint_selected_mark(ui, icon_rect.right_bottom() - Vec2::splat(6.0), 8.0);
     }
 
-    let stars = if entry.is_dir { 0.0 } else { CONTROL_H_SM };
-    let text = egui::Rangef::new(rect.left() + 58.0, rect.right() - CONTROL_H_SM - stars - 10.0);
+    let buttons = if has_second_mark(state, entry) { 3.0 } else { 2.0 };
+    let text = egui::Rangef::new(rect.left() + 58.0, rect.right() - CONTROL_H_SM * buttons - 10.0);
     let line = |cy: f32, text_str: &str, font, color| {
         let r = Rect::from_x_y_ranges(text, egui::Rangef::new(cy - 10.0, cy + 10.0));
         paint_text(ui, r, text_str, font, with_alpha(color, alpha), Align::Min)
     };
     let name_elided = line(cy - 9.0, &entry.name, medium(13.0), p.text_primary);
-    let tags = state.other_tags(entry);
-    let sub = match () {
-        _ if entry.is_dir => "Folder".to_owned(),
-        _ if tags.is_empty() => format_bytes(entry.size),
-        _ => format!("{}, {}", format_bytes(entry.size), tags.join(", ")),
-    };
-    line(cy + 9.0, &sub, regular(FONT_ROW_META), p.text_muted);
+    let mut sub = vec![if entry.is_dir { "Folder".to_owned() } else { format_bytes(entry.size) }];
+    sub.extend(state.other_tags(entry));
+    line(cy + 9.0, &sub.join(", "), regular(FONT_ROW_META), p.text_muted);
 
     handle_entry_pointer_interaction(&resp, entry, visible, state);
     resp.context_menu(|ui| {
@@ -2185,11 +2178,9 @@ fn render_compact_tile(
         resp.on_hover_text_at_pointer(tip);
     }
 
-    if !entry.is_dir {
-        let center = pos2(rect.right() - 6.0 - CONTROL_H_SM * 1.5, cy);
-        let hovered = ui.rect_contains_pointer(rect);
-        entry_star(ui, center, entry, state, hovered || is_selected, false);
-    }
+    let center = pos2(rect.right() - 6.0 - CONTROL_H_SM * 1.5, cy);
+    let hovered = ui.rect_contains_pointer(rect);
+    tile_button(ui, center, entry, state, hovered || is_selected, false);
     let button = Rect::from_center_size(
         pos2(rect.right() - 6.0 - CONTROL_H_SM * 0.5, cy),
         Vec2::splat(CONTROL_H_SM),
@@ -2308,15 +2299,13 @@ fn render_entry_action_menu(
             }
         }
     }
-    if !entry.is_dir {
-        menu_separator(ui);
-        let label = if state.is_favorite(entry) { "Remove from favorites" } else { "Add to favorites" };
-        if clicked(ui, MenuItem::new(icons::STAR, label)) {
-            state.toggle_favorite(entry);
-        }
-        if clicked(ui, MenuItem::new(icons::TAG, "Tags…")) {
-            state.open_tag_dialog(vec![entry.clone()]);
-        }
+    menu_separator(ui);
+    let label = if state.is_favorite(entry) { "Remove from favorites" } else { "Add to favorites" };
+    if clicked(ui, MenuItem::new(icons::STAR, label)) {
+        state.toggle_favorite(entry);
+    }
+    if clicked(ui, MenuItem::new(icons::TAG, "Tags…")) {
+        state.open_tag_dialog(vec![entry.clone()]);
     }
     menu_separator(ui);
     let select = if state.selected_paths.contains(&entry.path) { "Deselect" } else { "Select" };

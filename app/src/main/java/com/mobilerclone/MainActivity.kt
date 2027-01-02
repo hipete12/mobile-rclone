@@ -171,7 +171,9 @@ class MainActivity : ComponentActivity() {
                 initialKnownTags = savedKnownTags,
                 onKnownTagsChanged = { tags ->
                     prefs.edit().putString(KEY_KNOWN_TAGS, prefsJson.encodeToString(tags)).apply()
-                }
+                },
+                initialGridTag = prefs.getString(KEY_GRID_TAG, null),
+                onGridTagChanged = { tag -> prefs.edit().putString(KEY_GRID_TAG, tag).apply() }
             )
         }
         controller = sessionController
@@ -443,6 +445,7 @@ class MainActivity : ComponentActivity() {
         private const val KEY_USE_BUILTIN_VIDEO_PLAYER = "use_builtin_video_player"
         private const val KEY_THEME_MODE = "theme_mode"
         private const val KEY_KNOWN_TAGS = "known_tags"
+        private const val KEY_GRID_TAG = "grid_tag"
         private const val KEY_LAST_REMOTE = "last_remote"
 
         private const val STATE_ACTIVE_TAB = "state_active_tab"
