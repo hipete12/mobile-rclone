@@ -552,6 +552,23 @@ async fn the_page_compares_and_deletes_but_only_what_it_shows() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_deleted_folder_takes_its_own_tags_with_it() {
+    let f = Fixture::new();
+    two_copies(&f).await;
+    let (parent, name) = SMALL.rsplit_once('/').unwrap_or(("", SMALL));
+    let tags = format!("{parent}/.tags.csv").trim_start_matches('/').to_string();
+    f.put(&tags, format!("file,beach\n{name}/,1\nother/,1\n").into_bytes());
+    let mut app = app(&f);
+    check(&app.duplicates).await;
+    app.compare_folders("cloud", "Trips/Oslo", SMALL);
+    until(&mut app, "compared", |a| a.comparison.as_ref().unwrap().data.is_some()).await;
+    app.delete_duplicates(Which::Right, true);
+    until(&mut app, "deleted", |a| a.comparison.is_none()).await;
+    let table = app.tag_keeper.read("cloud", parent).await.unwrap();
+    assert_eq!(table.files().collect::<Vec<_>>(), ["other/"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn deleting_or_renaming_in_the_explorer_removes_flags() {
     let f = Fixture::new();
     two_copies(&f).await;

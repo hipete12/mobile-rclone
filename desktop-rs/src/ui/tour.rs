@@ -864,6 +864,10 @@ fn inject_tags(app: &mut DesktopApp) {
         let some: Vec<FileEntry> = files.iter().step_by(every).cloned().collect();
         app.state.set_tag(&some, tag, true);
     }
+    let folder: Vec<FileEntry> = app.state.entries.iter().filter(|e| e.is_dir).take(1).cloned().collect();
+    for tag in [FAVORITE, "beach"] {
+        app.state.set_tag(&folder, tag, true);
+    }
 }
 
 /// The pictures of the open folder, next to made up smaller copies.

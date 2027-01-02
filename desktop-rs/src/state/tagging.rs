@@ -1,10 +1,10 @@
-//! Tags of the files that are listed.
+//! Tags of the files and folders that are listed.
 
 use super::{AppMessage, DesktopAppState};
 use crate::helpers::parent_path;
 use crate::models::FileEntry;
 use crate::tags::{
-    clean_tag, is_tags_file, same_tag, FileMove, TagEdit, TagFilter, TagKeeper, TagTable, FAVORITE,
+    clean_tag, is_tags_file, row_of, same_tag, FileMove, TagEdit, TagFilter, TagKeeper, TagTable, FAVORITE,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
@@ -61,7 +61,7 @@ impl DesktopAppState {
     }
 
     pub fn tag_value(&self, entry: &FileEntry, tag: &str) -> f64 {
-        self.table_of(entry).map_or(0.0, |table| table.value(&entry.name, tag))
+        self.table_of(entry).map_or(0.0, |table| table.value(&row_of(entry), tag))
     }
 
     pub fn is_favorite(&self, entry: &FileEntry) -> bool {
@@ -71,7 +71,8 @@ impl DesktopAppState {
     /// The names of all tags of a file, without the favorite one.
     pub fn other_tags(&self, entry: &FileEntry) -> Vec<String> {
         let Some(table) = self.table_of(entry) else { return Vec::new() };
-        let tags = table.tags_of(&entry.name).into_iter().filter(|(tag, _)| !same_tag(tag, FAVORITE));
+        let row = row_of(entry);
+        let tags = table.tags_of(&row).into_iter().filter(|(tag, _)| !same_tag(tag, FAVORITE));
         tags.map(|(tag, value)| if value < 1.0 { format!("{tag} {value}") } else { tag.to_string() }).collect()
     }
 
@@ -144,8 +145,8 @@ impl DesktopAppState {
             }
         };
         let mut by_folder: BTreeMap<String, Vec<TagEdit>> = BTreeMap::new();
-        for entry in files.iter().filter(|e| !e.is_dir) {
-            let edit = TagEdit::Set { file: entry.name.clone(), tag: tag.clone(), on };
+        for entry in files {
+            let edit = TagEdit::Set { file: row_of(entry), tag: tag.clone(), on };
             by_folder.entry(parent_path(&entry.path)).or_default().push(edit);
         }
         if let Some(why) = by_folder.keys().find_map(|folder| self.tags.errors.get(folder)) {
@@ -163,9 +164,8 @@ impl DesktopAppState {
         self.tags_changed();
     }
 
-    /// Opens the window for the tags of files. Folders have none.
-    pub fn open_tag_dialog(&mut self, mut files: Vec<FileEntry>) {
-        files.retain(|e| !e.is_dir);
+    /// Opens the window for the tags of files and folders. Those of a folder are not for what is in it.
+    pub fn open_tag_dialog(&mut self, files: Vec<FileEntry>) {
         if !files.is_empty() {
             self.tag_dialog = Some(TagDialog { files, new_tag: String::new() });
         }
@@ -178,10 +178,9 @@ impl DesktopAppState {
 
     /// Makes all of them favorites, or none when all are.
     pub fn toggle_favorites(&mut self, files: &[FileEntry]) {
-        let files: Vec<FileEntry> = files.iter().filter(|e| !e.is_dir).cloned().collect();
         if !files.is_empty() {
-            let on = self.tag_share(&files, FAVORITE) != TagShare::All;
-            self.set_tag(&files, FAVORITE, on);
+            let on = self.tag_share(files, FAVORITE) != TagShare::All;
+            self.set_tag(files, FAVORITE, on);
         }
     }
 
@@ -206,11 +205,11 @@ impl DesktopAppState {
         }
     }
 
-    /// How many files there are without the filter for tags.
-    pub fn files_without_tag_filter(&self) -> usize {
+    /// How many files and folders there are without the filter for tags.
+    pub fn count_without_tag_filter(&self) -> usize {
         let q = self.search_query.trim().to_ascii_lowercase();
-        let files = self.entries.iter().filter(|e| !e.is_dir && self.is_shown(e));
-        files.filter(|e| q.is_empty() || e.name.to_ascii_lowercase().contains(&q)).count()
+        let shown = self.entries.iter().filter(|e| self.is_shown(e));
+        shown.filter(|e| q.is_empty() || e.name.to_ascii_lowercase().contains(&q)).count()
     }
 
     /// Another folder is opened. The filter ends with the folder.

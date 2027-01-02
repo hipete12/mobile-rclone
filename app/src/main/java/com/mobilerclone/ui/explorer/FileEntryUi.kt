@@ -190,15 +190,15 @@ internal fun ColumnScope.FileMenuItems(
             icon = Icons.Outlined.EditNote
         )
         HorizontalDivider(Modifier.padding(vertical = 4.dp))
-        val isFavorite = controller.state.value.tags.isFavorite(entry)
-        AppMenuItem(
-            favoriteLabel(isFavorite),
-            { close(); controller.tagging.toggleFavorite(entry) },
-            icon = if (isFavorite) Icons.Filled.Star else Icons.Outlined.StarBorder
-        )
-        AppMenuItem("Tags…", { close(); actions.onTags(entry) }, icon = TagIcon)
-        HorizontalDivider(Modifier.padding(vertical = 4.dp))
     }
+    val isFavorite = controller.state.value.tags.isFavorite(entry)
+    AppMenuItem(
+        favoriteLabel(isFavorite),
+        { close(); controller.tagging.toggleFavorite(entry) },
+        icon = if (isFavorite) Icons.Filled.Star else Icons.Outlined.StarBorder
+    )
+    AppMenuItem("Tags…", { close(); actions.onTags(entry) }, icon = TagIcon)
+    HorizontalDivider(Modifier.padding(vertical = 4.dp))
     AppMenuItem(
         if (entry.isDir) "Download folder…" else "Download…",
         { close(); actions.onDownload(entry) },

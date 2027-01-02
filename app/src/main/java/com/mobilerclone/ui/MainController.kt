@@ -278,10 +278,10 @@ data class MainUiState(
         (mediaCacheConfig.showHiddenCacheFolders || !RcloneConfigHelper.isHiddenAppEntry(entry)) &&
             (query.isEmpty() || query in entry.name.lowercase())
 
-    /** How many files there are without the filter for tags. */
-    val filesWithoutTagFilter: Int by lazy(LazyThreadSafetyMode.PUBLICATION) {
+    /** How many files and folders there are without the filter for tags. */
+    val countWithoutTagFilter: Int by lazy(LazyThreadSafetyMode.PUBLICATION) {
         val query = searchQuery.trim().lowercase()
-        entries.count { !it.isDir && isShown(it, query) }
+        entries.count { isShown(it, query) }
     }
 
     /** What is shown in random order. A tag to sort by wins. */
@@ -292,7 +292,7 @@ data class MainUiState(
     val visibleEntries: List<FileEntry> by lazy(LazyThreadSafetyMode.PUBLICATION) {
         val query = searchQuery.trim().lowercase()
         val shown = entries.withIndex().filter { (_, entry) ->
-            isShown(entry, query) && (tags.filter == null || !entry.isDir && tags.filter.matches(tags.tableOf(entry), entry.name))
+            isShown(entry, query) && (tags.filter == null || tags.filter.shows(tags.tableOf(entry), entry))
         }
         // By folder, unless all are mixed.
         val folders = if (subfolders == null || isMixed) {
@@ -1080,8 +1080,9 @@ class MainController(
                     }
                     tagging.restore(paste.replaced)
                     val isDone = job?.status == "completed"
-                    if (isDone && !item.entry.isDir) {
-                        tagged += FileMove(Place(item.remote, item.entry.path), Place(dstRemote, paste.dstPath))
+                    if (isDone) {
+                        val isDir = item.entry.isDir
+                        tagged += FileMove(Place.tagged(item.remote, item.entry.path, isDir), Place.tagged(dstRemote, paste.dstPath, isDir))
                     }
                     if (isDone && isCut && item.entry.isDir) {
                         onFolderMoved(CacheLocation(item.remote, item.entry.path), CacheLocation(dstRemote, paste.dstPath))
@@ -1220,10 +1221,9 @@ class MainController(
                 runCatching { backend.rename(s.currentRemote, entry.path, newPath, entry.isDir) }
                     .onSuccess {
                         _state.update { it.copy(statusMessage = "Renamed to $trimmed") }
-                        val move = FileMove(Place(s.currentRemote, entry.path), Place(s.currentRemote, newPath))
+                        val move = FileMove(Place.tagged(s.currentRemote, entry.path, entry.isDir), Place.tagged(s.currentRemote, newPath, entry.isDir))
                         if (entry.isDir) onFolderMoved(CacheLocation(s.currentRemote, entry.path), CacheLocation(s.currentRemote, newPath))
-                        // The tags in a folder move with it.
-                        val tagProblem = if (entry.isDir) null else tagging.carry(listOf(move), isCopy = false)
+                        val tagProblem = tagging.carry(listOf(move), isCopy = false)
                         reload(s.currentRemote, s.currentPath, listOf(RcloneConfigHelper.parentPath(entry.path)))
                         tagProblem?.let(::postError)
                     }
@@ -1246,7 +1246,7 @@ class MainController(
                     runCatching { backend.delete(s.currentRemote, entry.path, entry.isDir) }
                         .onSuccess {
                             deleted++
-                            if (!entry.isDir) gone += Place(s.currentRemote, entry.path)
+                            gone += Place.tagged(s.currentRemote, entry.path, entry.isDir)
                         }
                         .onFailure { err -> if (firstError == null) firstError = err.message }
                 }

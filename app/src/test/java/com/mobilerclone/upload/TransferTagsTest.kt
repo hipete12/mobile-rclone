@@ -153,4 +153,23 @@ class TransferTagsTest {
         assertEquals(setOf(".tags.csv", "a_1.jpg", "a_1 (1).jpg"), target.list()!!.toSet())
         assertEquals("file,night,q\na_1 (1).jpg,,1\na_1.jpg,1,\n", text(File(target, ".tags.csv").readBytes()))
     }
+
+    @Test
+    fun `folders bring their own tags`() {
+        put("local", "DCIM/Trip/a.jpg" to "a", "DCIM/.tags.csv" to "file,favorite\nTrip,1\nTrip/,1\n")
+        finish(queue.enqueueLocalEntries(listOf(entry("DCIM/Trip", isDir = true)), "cloud", "Photos"))
+        assertEquals("file,favorite\nTrip/,1\n", text(base.files["cloud"]!!["Photos/.tags.csv"]))
+
+        // Back, with names that the phone can't store.
+        put(
+            "cloud", "P/a:b/c:d/x.jpg" to "x", "P/a_b/y.jpg" to "y",
+            "P/.tags.csv" to "file,favorite,night\na:b/,1,\na_b/,,1\n", "P/a:b/.tags.csv" to "file,beach\nc:d/,1\n"
+        )
+        notices.clear()
+        val target = File(dir, "target")
+        finish(queue.enqueueRemoteDownload("cloud", "", listOf(entry("P/a:b", isDir = true), entry("P/a_b", isDir = true)), destLocalDirPath = target.path))
+        assertEquals("file,favorite,night\na_b (1)/,,1\na_b/,1,\n", text(File(target, ".tags.csv").readBytes()))
+        assertEquals("file,beach\nc_d/,1\n", text(File(target, "a_b/.tags.csv").readBytes()))
+        assertFalse(notices.any { it.isError })
+    }
 }

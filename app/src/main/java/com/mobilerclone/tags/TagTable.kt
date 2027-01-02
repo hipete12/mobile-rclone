@@ -8,6 +8,11 @@ private const val FILE_COLUMN = "file"
 private const val MAX_TAG_CHARS = 40
 private const val BOM = '\uFEFF'
 
+/** What a file or a folder is called in the table. Some storages can have both with one name. */
+fun rowName(name: String, isDir: Boolean): String = if (isDir) "$name/" else name
+
+val FileEntry.rowName: String get() = rowName(name, isDir)
+
 fun isTagsFile(entry: FileEntry): Boolean = !entry.isDir && entry.name == TAGS_FILE_NAME
 
 fun sameTag(a: String, b: String): Boolean = a.lowercase() == b.lowercase()
@@ -55,7 +60,7 @@ private fun number(cell: String): Double {
 
 /**
  * What the `.tags.csv` of a folder says: one row per file, one column per tag, and a number from 0 to 1
- * in between. Folders without tags have no such file. The desktop app reads and writes the same files.
+ * in between. The row of a folder has a slash at the end. Folders without tags in them have no such file. The desktop app reads and writes the same files.
  */
 class TagTable private constructor(
     private val separator: Char,

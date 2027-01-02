@@ -164,12 +164,11 @@ internal fun SelectionTopBar(
     onTags: () -> Unit,
     onDelete: () -> Unit
 ) {
-    val files = selected.filterNot { it.isDir }
-    val tagActions = if (files.isEmpty()) {
+    val tagActions = if (selected.isEmpty()) {
         emptyList()
     } else {
         listOf(
-            favoriteAction(state.tags.share(files, FAVORITE) == TagShare.ALL) { controller.tagging.toggleFavorite(files) },
+            favoriteAction(state.tags.share(selected, FAVORITE) == TagShare.ALL) { controller.tagging.toggleFavorite(selected) },
             BarAction(TagIcon, "Tags…", onTags)
         )
     }

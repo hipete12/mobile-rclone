@@ -1366,7 +1366,7 @@ fn a_click_on_the_star_and_the_filter_button() {
     h.click_at(find_text_center(&out, "Filter").unwrap(), Modifiers::NONE);
     let out = h.step(vec![], Modifiers::NONE, 0.05);
     assert!(find_text_center(&out, "notes.txt").is_some() && find_text_center(&out, "README.md").is_none());
-    assert!(find_text_center(&out, "Filtered by favorite: 1 of 2 files").is_some());
+    assert!(find_text_center(&out, "Filtered by favorite: 1 of 4 items").is_some());
     h.click_at(find_text_center(&out, "Show all files").unwrap(), Modifiers::NONE);
     let out = h.step(vec![], Modifiers::NONE, 0.05);
     assert!(find_text_center(&out, "README.md").is_some());

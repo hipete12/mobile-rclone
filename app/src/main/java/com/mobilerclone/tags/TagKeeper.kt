@@ -3,6 +3,7 @@ package com.mobilerclone.tags
 import com.mobilerclone.rclone.RcloneBackend
 import com.mobilerclone.rclone.RcloneConfigHelper.joinPath
 import com.mobilerclone.rclone.RcloneConfigHelper.parentPath
+import com.mobilerclone.rclone.RcloneException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.async
@@ -19,10 +20,17 @@ import kotlinx.coroutines.sync.withLock
 /** A file or folder on a remote. */
 data class Place(val remote: String, val path: String) {
     val folder: Place get() = Place(remote, parentPath(path))
-    val name: String get() = path.trim('/').substringAfterLast('/')
+
+    /** Its row in the table of [folder]. The path of a folder that has tags itself ends with a slash. */
+    val name: String get() = rowName(path.trim('/').substringAfterLast('/'), isDir = path.endsWith('/'))
+
+    companion object {
+        /** A file or folder whose own tags are meant. */
+        fun tagged(remote: String, path: String, isDir: Boolean) = Place(remote, rowName(path.trim('/'), isDir))
+    }
 }
 
-/** A file that was moved, renamed or copied. */
+/** A file or folder that was moved, renamed or copied, both [tagged][Place.tagged]. */
 data class FileMove(val from: Place, val to: Place)
 
 /** What the tags of a folder are after saving, or why that failed. */
@@ -65,8 +73,13 @@ class TagKeeper(private val backend: RcloneBackend, private val scope: Coroutine
         }
     }
 
+    /** Whether only buckets can be here, and no file with tags. */
+    private suspend fun hasNoPlace(folder: Place): Boolean =
+        folder.path.isEmpty() && attempt { backend.topIsBuckets(folder.remote) }.getOrDefault(false)
+
     /** What is written, or null when there is no file. */
     private suspend fun stored(folder: Place): TagTable? {
+        if (hasNoPlace(folder)) return null
         val text = attempt { backend.readText(folder.remote, joinPath(folder.path, TAGS_FILE_NAME), MAX_BYTES) }
             .getOrElse { if (isMissing(it)) return null else throw it }
         return TagTable.parse(text)
@@ -122,6 +135,7 @@ class TagKeeper(private val backend: RcloneBackend, private val scope: Coroutine
         val path = joinPath(folder.path, TAGS_FILE_NAME)
         when {
             table == before -> Unit
+            !table.isEmpty && hasNoPlace(folder) -> throw RcloneException(ONLY_BUCKETS)
             !table.isEmpty -> backend.writeText(folder.remote, path, table.toCsv())
             stored != null -> backend.delete(folder.remote, path, isDir = false)
         }
@@ -149,7 +163,7 @@ class TagKeeper(private val backend: RcloneBackend, private val scope: Coroutine
     }
 
     /**
-     * Takes the tags of files along that were moved or renamed, or copied with [isCopy]. Without
+     * Takes the tags of files and folders along that were moved or renamed, or copied with [isCopy]. Without
      * [replace], tags that the target has already stay.
      */
     suspend fun carry(files: List<FileMove>, isCopy: Boolean, replace: Boolean = true) {
@@ -173,7 +187,7 @@ class TagKeeper(private val backend: RcloneBackend, private val scope: Coroutine
         }
     }
 
-    /** Forgets the tags of files that were deleted. */
+    /** Forgets the tags of files and folders that were deleted. */
     suspend fun forget(files: List<Place>) {
         for ((folder, gone) in files.groupBy { it.folder }) {
             // Most folders have no tags, and their file is not there to be read.
@@ -210,6 +224,7 @@ class TagKeeper(private val backend: RcloneBackend, private val scope: Coroutine
 
     private companion object {
         const val MAX_BYTES = 32L * 1024 * 1024
+        const val ONLY_BUCKETS = "the folders here are buckets, and there is no place for a file next to them"
         const val CALM_MS = 800L
     }
 }

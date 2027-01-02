@@ -79,7 +79,7 @@ private fun FileRow(
 ) {
     val selected = entry.path in state.selectedPaths
     val cached = hasCachedVersion(state.manifestOf(entry), entry)
-    val tags = if (entry.isDir) emptyList() else state.tags.otherTags(entry)
+    val tags = state.tags.otherTags(entry)
     val date = entryDate(entry)
     var menu by remember { mutableStateOf(false) }
     val density = LocalDensity.current
@@ -106,13 +106,11 @@ private fun FileRow(
                     ValueColumn(entrySize(entry), with(density) { 80.sp.toDp() })
                     ValueColumn(date, with(density) { 120.sp.toDp() })
                 }
-                if (!entry.isDir) {
-                    val isFavorite = state.tags.isFavorite(entry)
-                    if (state.selectedPaths.isEmpty()) {
-                        FavoriteButton(isFavorite) { controller.tagging.toggleFavorite(entry) }
-                    } else if (isFavorite) {
-                        FavoriteMark()
-                    }
+                val isFavorite = state.tags.isFavorite(entry)
+                if (state.selectedPaths.isEmpty()) {
+                    FavoriteButton(isFavorite) { controller.tagging.toggleFavorite(entry) }
+                } else if (isFavorite) {
+                    FavoriteMark()
                 }
                 Box {
                     AppIconButton(Icons.Outlined.MoreVert, "Actions", { menu = true })

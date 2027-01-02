@@ -1,4 +1,4 @@
-//! The star, the window for the tags of files, and the filter by tags.
+//! The star, the window for the tags of files and folders, and the filter by tags.
 
 use crate::helpers::parent_path;
 use crate::models::{FileEntry, SortOrder};
@@ -49,7 +49,7 @@ fn star_tip(on: bool) -> &'static str {
     if on { "Remove from favorites" } else { "Add to favorites" }
 }
 
-/// The star on a file of the list or the grid. While it is off it only shows under the pointer.
+/// The star on a file or folder of the list or the grid. While it is off it only shows under the pointer.
 pub fn entry_star(
     ui: &mut egui::Ui,
     center: egui::Pos2,
@@ -99,12 +99,12 @@ pub fn bar_star(ui: &mut egui::Ui, on: bool) -> Response {
     resp.on_hover_text(star_tip(on))
 }
 
-/// Shows and changes the tags of one or more files. It can be open over every screen.
+/// Shows and changes the tags of one or more files and folders. It can be open over every screen.
 pub fn render_tag_dialog(ctx: &egui::Context, state: &mut DesktopAppState) {
     let Some(TagDialog { files, mut new_tag }) = state.tag_dialog.take() else { return };
     let title = match files.as_slice() {
         [one] => format!("Tags of {}", one.name),
-        many => format!("Tags of {} files", many.len()),
+        many => format!("Tags of {}", count(many.len(), noun(many))),
     };
     let mut change: Option<(String, bool)> = None;
     let mut forget: Option<String> = None;
@@ -281,9 +281,9 @@ pub fn render_tag_filter_button(
 ) {
     let active = state.tags.filter.is_some();
     let button = if roomy {
-        Btn::tonal("Tags").icon(icons::TAG).tooltip("Show only files with a tag")
+        Btn::tonal("Tags").icon(icons::TAG).tooltip("Show only what has a tag")
     } else {
-        Btn::icon_only(BtnKind::Tonal, icons::TAG, "Show only files with a tag")
+        Btn::icon_only(BtnKind::Tonal, icons::TAG, "Show only what has a tag")
     };
     button.active(active).menu(ui, |ui| {
         let mut below = state.filters_subfolders();
@@ -296,7 +296,7 @@ pub fn render_tag_filter_button(
         }
         let tags = state.tags_to_filter_by(below);
         if tags.is_empty() && !below {
-            let text = egui::RichText::new("No file here has a tag yet").color(ThemePalette::of(ui).text_muted);
+            let text = egui::RichText::new("Nothing here has a tag yet").color(ThemePalette::of(ui).text_muted);
             ui.add_space(SPACE_XS);
             ui.label(text);
             ui.add_space(SPACE_XS);
@@ -372,8 +372,9 @@ pub fn render_sort_items(ui: &mut egui::Ui, state: &mut DesktopAppState) {
 pub fn render_filter_banner(ui: &mut egui::Ui, state: &mut DesktopAppState, draft: &mut Option<FilterDraft>) {
     let Some(filter) = state.tags.filter.clone().filter(|_| state.subfolders.is_none()) else { return };
     let shown = state.visible_entries().len();
-    let all = state.files_without_tag_filter();
-    let title = format!("Filtered by {}: {shown} of {}", filter.label(), count(all, "file"));
+    let all = state.count_without_tag_filter();
+    let noun = noun(&state.entries);
+    let title = format!("Filtered by {}: {shown} of {}", filter.label(), count(all, noun));
     banner(ui, "tag_filter", Tone::Warn, icons::FILTER, &title, None, |ui| {
         ui.spacing_mut().item_spacing.x = SPACE_XS;
         if Btn::ghost("Change…").small().show(ui).clicked() {
@@ -383,6 +384,11 @@ pub fn render_filter_banner(ui: &mut egui::Ui, state: &mut DesktopAppState, draf
             state.set_tag_filter(None);
         }
     });
+}
+
+/// Files, unless there are folders too.
+fn noun(entries: &[FileEntry]) -> &'static str {
+    if entries.iter().any(|e| e.is_dir) { "item" } else { "file" }
 }
 
 /// "1 file", "3 files".

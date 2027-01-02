@@ -1,4 +1,4 @@
-use super::{TagEdit, TagTable, TAGS_FILE_NAME};
+use super::{row_name, TagEdit, TagTable, TAGS_FILE_NAME};
 use crate::backend::RcloneBackend;
 use crate::helpers::{join_path, parent_path};
 use crate::media_cache::is_missing_error;
@@ -12,6 +12,9 @@ const MAX_BYTES: i64 = 32 * 1024 * 1024;
 /// Several clicks in a row are saved together.
 const CALM: Duration = Duration::from_millis(800);
 
+/// Why nothing can be tagged at the top of some storages.
+const ONLY_BUCKETS: &str = "the folders here are buckets, and there is no place for a file next to them";
+
 /// Remote and path.
 type Folder = (String, String);
 
@@ -23,17 +26,29 @@ pub fn no_callback() -> TagsCallback {
 /// Called with the remote, the folder and what its tags are after saving, or why that failed.
 pub type TagsCallback = Arc<dyn Fn(String, String, Result<TagTable, String>) + Send + Sync>;
 
-/// A file that was moved, renamed or copied.
+/// A file or folder that was moved, renamed or copied. The path of a folder ends with a slash.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileMove {
-    pub from: Folder,
-    pub to: Folder,
+    from: Folder,
+    to: Folder,
 }
 
+impl FileMove {
+    pub fn new(from: &Folder, to: &Folder, is_dir: bool) -> Self {
+        Self { from: tagged(&from.0, &from.1, is_dir), to: tagged(&to.0, &to.1, is_dir) }
+    }
+}
+
+/// A file or folder as [`TagKeeper::forget`] takes it.
+pub fn tagged(remote: &str, path: &str, is_dir: bool) -> Folder {
+    (remote.to_string(), row_name(path.trim_matches('/'), is_dir))
+}
+
+/// The folder it is in, and its row there.
 fn split(path: &Folder) -> (Folder, String) {
     let clean = path.1.trim_matches('/');
-    let name = clean.rsplit('/').next().unwrap_or_default().to_string();
-    ((path.0.clone(), parent_path(clean)), name)
+    let name = clean.rsplit('/').next().unwrap_or_default();
+    ((path.0.clone(), parent_path(clean)), row_name(name, path.1.ends_with('/')))
 }
 
 /// Reads and writes the tags of folders. Before writing, a file is always read again and only the
@@ -59,8 +74,16 @@ impl TagKeeper {
         Arc::clone(locks.entry(folder.clone()).or_default())
     }
 
+    /// Whether only buckets can be here, and no file with tags.
+    async fn has_no_place(&self, folder: &Folder) -> bool {
+        folder.1.is_empty() && self.backend.top_is_buckets(&folder.0).await.unwrap_or(false)
+    }
+
     /// What is written, and whether there is a file.
     async fn stored(&self, folder: &Folder) -> Result<(TagTable, bool), String> {
+        if self.has_no_place(folder).await {
+            return Ok((TagTable::default(), false));
+        }
         let path = join_path(&folder.1, TAGS_FILE_NAME);
         match self.backend.read_text(&folder.0, &path, MAX_BYTES).await {
             Ok(text) => match TagTable::parse(&text) {
@@ -133,6 +156,8 @@ impl TagKeeper {
         let path = join_path(&folder.1, TAGS_FILE_NAME);
         let saved = if table == stored {
             Ok(())
+        } else if !table.is_empty() && self.has_no_place(folder).await {
+            return Err(ONLY_BUCKETS.to_string());
         } else if !table.is_empty() {
             self.backend.write_text(&folder.0, &path, &table.to_csv()).await
         } else if exists {
@@ -173,7 +198,7 @@ impl TagKeeper {
         }
     }
 
-    /// Takes the tags of files along that were moved or renamed, or copied with `is_copy`.
+    /// Takes the tags of files and folders along that were moved or renamed, or copied with `is_copy`.
     pub async fn carry(&self, files: &[FileMove], is_copy: bool) -> Result<(), String> {
         let mut by_source: BTreeMap<Folder, Vec<&FileMove>> = BTreeMap::new();
         for file in files {
@@ -209,7 +234,7 @@ impl TagKeeper {
         Ok(())
     }
 
-    /// Forgets the tags of files that were deleted.
+    /// Forgets the tags of files and folders that were deleted.
     pub async fn forget(&self, files: &[Folder]) -> Result<(), String> {
         let mut by_folder: BTreeMap<Folder, Vec<TagEdit>> = BTreeMap::new();
         for file in files {

@@ -212,7 +212,7 @@ private fun gridCells(media: List<FileEntry>, withHeadings: Boolean): List<GridC
 
 /** "3.0 MB, beach, sunset". */
 private fun details(state: MainUiState, entry: FileEntry): String =
-    if (entry.isDir) entrySize(entry) else (listOf(entrySize(entry)) + state.tags.otherTags(entry)).joinToString(", ")
+    (listOf(entrySize(entry)) + state.tags.otherTags(entry)).joinToString(", ")
 
 private fun open(state: MainUiState, controller: MainController, entry: FileEntry) =
     if (state.selectedPaths.isNotEmpty()) controller.toggleSelection(entry) else controller.openFile(entry)

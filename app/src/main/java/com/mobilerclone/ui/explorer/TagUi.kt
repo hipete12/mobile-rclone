@@ -103,7 +103,7 @@ internal fun TagFilterBanner(state: MainUiState, shown: Int, controller: MainCon
         LowRow(
             Icons.Outlined.FilterAlt,
             "Filtered by ${filter.label}",
-            detail = "$shown of ${counted(state.filesWithoutTagFilter, "file")}",
+            detail = "$shown of ${counted(state.countWithoutTagFilter, noun(state.entries))}",
             tone = Tone.WARN,
             titleMaxLines = 2,
             onClick = onChange
@@ -113,7 +113,10 @@ internal fun TagFilterBanner(state: MainUiState, shown: Int, controller: MainCon
     }
 }
 
-/** Shows the tags of these files, and adds or removes them. */
+/** Files, unless there are folders too. */
+private fun noun(entries: List<FileEntry>) = if (entries.any { it.isDir }) "item" else "file"
+
+/** Shows the tags of these files and folders, and adds or removes them. */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun TagDialog(files: List<FileEntry>, tags: ListedTags, controller: MainController, onDismiss: () -> Unit) {
@@ -128,7 +131,7 @@ internal fun TagDialog(files: List<FileEntry>, tags: ListedTags, controller: Mai
         name = ""
     }
     AppDialog(
-        title = if (single != null) "Tags" else "Tags of ${files.size} files",
+        title = if (single != null) "Tags" else "Tags of ${counted(files.size, noun(files))}",
         onDismissRequest = onDismiss,
         confirmLabel = "Done",
         dismissLabel = null,
@@ -298,7 +301,7 @@ internal fun TagFilterDialog(
             if (names.isEmpty()) {
                 DialogText(
                     if (below) "This device knows no tags yet. Type one that other devices or programs have set."
-                    else "No file here has a tag yet. Tap the star of a file, or choose “Tags…” in its menu."
+                    else "Nothing here has a tag yet. Tap the star of a file or folder, or choose “Tags…” in its menu."
                 )
             } else {
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {

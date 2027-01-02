@@ -145,6 +145,8 @@ pub struct FakeBackend {
     pub listed: Mutex<Vec<String>>,
     /// Tells about a whole tree at once, as S3 does.
     pub lists_trees: AtomicBool,
+    /// The folders at the top are buckets, and no file can be next to them.
+    pub has_buckets: AtomicBool,
 }
 
 impl FakeBackend {
@@ -159,6 +161,7 @@ impl FakeBackend {
             unreachable: Mutex::new(None),
             listed: Mutex::default(),
             lists_trees: AtomicBool::new(false),
+            has_buckets: AtomicBool::new(false),
         }
     }
 
@@ -209,6 +212,9 @@ impl RcloneBackend for FakeBackend {
     }
     async fn import_conf(&self, _: &str, _: bool) -> BackendResult<usize> {
         Ok(0)
+    }
+    async fn top_is_buckets(&self, _: &str) -> BackendResult<bool> {
+        Ok(self.has_buckets.load(Ordering::SeqCst))
     }
     async fn export_conf(&self) -> BackendResult<String> {
         Ok(String::new())

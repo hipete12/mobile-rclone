@@ -18,7 +18,7 @@ use crate::models::{
     move_places, StreamRegistration, StreamStatus, ThemeMode, TransferBatchDirection, TransferBatchItemStatus,
     TransferBatchStatus, TransferJob, ValidationResult, LOCAL_REMOTE, MAX_PARALLEL_FILES,
 };
-use crate::tags::{is_tags_file, FileMove, HostTags, TagKeeper, TagTable, TAGS_FILE_NAME};
+use crate::tags::{is_tags_file, row_name, tagged, FileMove, HostTags, TagKeeper, TagTable, TAGS_FILE_NAME};
 use crate::thumbnail_cache::{decode_sampled_image, DecodedThumb, ThumbnailCache};
 use crate::vault_seed::{DesktopPaths, FileWatch};
 use crate::video_player::VideoPlayer;
@@ -989,7 +989,7 @@ impl DesktopAppState {
         let q = self.search_query.trim().to_ascii_lowercase();
         let filter = self.tags.filter.as_ref();
         let has_tag = |e: &FileEntry| {
-            filter.is_none_or(|f| !e.is_dir && f.matches(self.table_of(e), &e.name))
+            filter.is_none_or(|f| f.shows(self.table_of(e), e))
         };
         let is_grid = self.view_mode == ExplorerViewMode::Grid;
         let (seed, mixed) = self.shuffle;
@@ -2040,7 +2040,7 @@ impl DesktopAppState {
             let mut merged = 0usize;
             let mut first_err = None;
             let there = names_in(&*backend, &remote, &clean_dst).await;
-            let mut tagged = Vec::new();
+            let mut carried = Vec::new();
             let mut names = HashSet::new();
             for (entry, mut new_path) in moves {
                 // Files from several folders can have the same name.
@@ -2053,16 +2053,14 @@ impl DesktopAppState {
                 }
                 let (from, to) = ((remote.clone(), entry.path.clone()), (remote.clone(), new_path.clone()));
                 let mut replaced = Vec::new();
-                if !entry.is_dir {
-                    tagged.push(FileMove { from, to });
-                } else if is_taken(&there, &entry.name) {
+                if entry.is_dir && is_taken(&there, &entry.name) {
                     replaced = keeper.before_overwriting(&from, &to).await;
                 }
                 let result = backend
                     .move_item(&remote, &entry.path, &remote, &new_path, entry.is_dir)
                     .await;
-                if result.is_err() {
-                    tagged.retain(|file| file.from.1 != entry.path);
+                if result.is_ok() {
+                    carried.push(FileMove::new(&from, &to, entry.is_dir));
                 }
                 keeper.restore(replaced).await;
                 if result.is_ok() && entry.is_dir {
@@ -2113,7 +2111,7 @@ impl DesktopAppState {
                 Self::emit_from(&tx, &notify, AppMessage::Error(err));
             }
             Self::emit_from(&tx, &notify, AppMessage::RefreshDirectory);
-            carry_tags(&keeper, &tx, &notify, &tagged, false).await;
+            carry_tags(&keeper, &tx, &notify, &carried, false).await;
             duplicates.forget_if_gone(folders).await;
         });
     }
@@ -2135,7 +2133,7 @@ impl DesktopAppState {
         self.touch_folders_of(paths.iter().map(|(_, path)| path));
         self.rt.spawn(async move {
             keeper.save_all().await;
-            let mut tagged = Vec::new();
+            let mut carried = Vec::new();
             let mut gone = Vec::new();
             let _waiting = scheduler.begin_file_operation(paths.clone()).await;
             let res: Result<String, String> = match action {
@@ -2163,10 +2161,9 @@ impl DesktopAppState {
                                 restored += 1;
                                 if is_dir {
                                     folder_moved(&tx, &notify, (&dst_remote, &dst_path), (&src_remote, &src_path));
-                                } else {
-                                    let (from, to) = ((dst_remote, dst_path), (src_remote, src_path));
-                                    tagged.push(FileMove { from, to });
                                 }
+                                let (from, to) = ((dst_remote, dst_path), (src_remote, src_path));
+                                carried.push(FileMove::new(&from, &to, is_dir));
                             }
                             Err(err) => {
                                 if first_err.is_none() {
@@ -2188,9 +2185,7 @@ impl DesktopAppState {
                         match backend.delete(&dst_remote, &dst_path, is_dir).await {
                             Ok(()) => {
                                 removed += 1;
-                                if !is_dir {
-                                    gone.push((dst_remote, dst_path));
-                                }
+                                gone.push(tagged(&dst_remote, &dst_path, is_dir));
                             }
                             Err(err) => {
                                 if first_err.is_none() {
@@ -2214,10 +2209,9 @@ impl DesktopAppState {
                     Ok(()) => {
                         if is_dir {
                             folder_moved(&tx, &notify, (&remote, &new_path), (&remote, &old_path));
-                        } else {
-                            let (from, to) = ((remote.clone(), new_path), (remote, old_path.clone()));
-                            tagged.push(FileMove { from, to });
                         }
+                        let (from, to) = ((remote.clone(), new_path), (remote, old_path.clone()));
+                        carried.push(FileMove::new(&from, &to, is_dir));
                         let restored_name = old_path.rsplit('/').next().unwrap_or(&old_path);
                         Ok(format!("Undid rename -> {}", restored_name))
                     }
@@ -2230,7 +2224,10 @@ impl DesktopAppState {
                         Err(err) => Err(err.to_string()),
                     };
                     match removed {
-                        Ok(()) => Ok(format!("Undid new folder {}", path)),
+                        Ok(()) => {
+                            gone.push(tagged(&remote, &path, true));
+                            Ok(format!("Undid new folder {}", path))
+                        }
                         Err(err) => Err(format!("Undo new folder failed: {}", err)),
                     }
                 }
@@ -2241,7 +2238,7 @@ impl DesktopAppState {
                 Err(err) => Self::emit_from(&tx, &notify, AppMessage::Error(err)),
             }
             Self::emit_from(&tx, &notify, AppMessage::RefreshDirectory);
-            carry_tags(&keeper, &tx, &notify, &tagged, false).await;
+            carry_tags(&keeper, &tx, &notify, &carried, false).await;
             forget_tags(&keeper, &tx, &notify, &gone).await;
             duplicates.forget_if_gone(paths).await;
         });
@@ -2326,7 +2323,7 @@ impl DesktopAppState {
                 {
                     Ok(job) => {
                         started += 1;
-                        jobs.push((job.id, FileMove { from, to }, item.entry.is_dir, replaced));
+                        jobs.push((job.id, from, to, item.entry.is_dir, replaced));
                         if !is_new {
                             continue;
                         }
@@ -2377,26 +2374,26 @@ impl DesktopAppState {
             Self::emit_from(&tx, &notify, AppMessage::RefreshDirectory);
 
             // The jobs run in the engine. The media cache stays away until they are done.
-            let mut tagged = Vec::new();
-            for (id, file, is_dir, replaced) in jobs {
+            let mut carried = Vec::new();
+            for (id, from, to, is_dir, replaced) in jobs {
                 let is_done = wait_for_job(&*backend, &id).await;
                 keeper.restore(replaced).await;
                 // Files that were moved are not here any more.
-                if is_done && !is_cut && file.from.0 == "local" {
-                    scheduler.add_uploaded_from_storage(&file.from.1, &dst_remote, &file.to.1).await;
+                if is_done && !is_cut && from.0 == "local" {
+                    scheduler.add_uploaded_from_storage(&from.1, &dst_remote, &to.1).await;
                 }
                 if is_done && is_dir && is_cut {
-                    let (from, to) = (&file.from, &file.to);
                     folder_moved(&tx, &notify, (&from.0, &from.1), (&to.0, &to.1));
-                } else if is_done && !is_dir {
-                    tagged.push(file);
+                }
+                if is_done {
+                    carried.push(FileMove::new(&from, &to, is_dir));
                 }
             }
             scheduler.finish_uploads(&dst_remote);
             if started > 0 {
                 Self::emit_from(&tx, &notify, AppMessage::RefreshDirectory);
             }
-            carry_tags(&keeper, &tx, &notify, &tagged, !is_cut).await;
+            carry_tags(&keeper, &tx, &notify, &carried, !is_cut).await;
             duplicates.forget_if_gone(folders).await;
         });
     }
@@ -2608,9 +2605,12 @@ impl DesktopAppState {
         self.rt.spawn(async move {
             keeper.save_all().await;
             let result = duplicates.delete(&data, which, folder).await;
-            if result.is_ok() && !folder {
-                let gone = data.matching(which).into_iter();
-                let gone: Vec<_> = gone.map(|p| (data.remote.clone(), p.entry.path.clone())).collect();
+            if result.is_ok() {
+                let gone: Vec<_> = if folder {
+                    vec![tagged(&data.remote, &data.side(which).path, true)]
+                } else {
+                    data.matching(which).into_iter().map(|p| tagged(&data.remote, &p.entry.path, false)).collect()
+                };
                 forget_tags(&keeper, &tx, &notify, &gone).await;
             }
             let done = AppMessage::DuplicatesDeleted { request, which, folder, result };
@@ -2727,11 +2727,11 @@ impl DesktopAppState {
                         folder_moved(&tx, &notify, (&remote, &old_path), (&remote, &new_path));
                     }
                     Self::emit_from(&tx, &notify, AppMessage::RefreshDirectory);
+                    let (from, to) = ((remote.clone(), old_path), (remote, new_path));
+                    let moved = FileMove::new(&from, &to, entry.is_dir);
+                    carry_tags(&keeper, &tx, &notify, &[moved], false).await;
                     if entry.is_dir {
-                        duplicates.forget_if_gone(vec![(remote, old_path)]).await;
-                    } else {
-                        let file = FileMove { from: (remote.clone(), old_path), to: (remote, new_path) };
-                        carry_tags(&keeper, &tx, &notify, &[file], false).await;
+                        duplicates.forget_if_gone(vec![from]).await;
                     }
                 }
                 Err(err) => Self::emit_from(&tx, &notify, AppMessage::Error(err.to_string())),
@@ -2767,9 +2767,7 @@ impl DesktopAppState {
                 match backend.delete(&remote, &entry.path, entry.is_dir).await {
                     Ok(()) => {
                         deleted += 1;
-                        if !entry.is_dir {
-                            gone.push((remote.clone(), entry.path));
-                        }
+                        gone.push(tagged(&remote, &entry.path, entry.is_dir));
                     }
                     Err(err) => {
                         if first_err.is_none() {
@@ -3321,6 +3319,9 @@ impl DesktopAppState {
                 let Some(root_name) = root_path.file_name().and_then(|s| s.to_str()) else {
                     continue;
                 };
+                if root_name != TAGS_FILE_NAME {
+                    tags.add_file(&root_path, &dst_dir);
+                }
                 if root_path.is_dir() {
                     let remote_root = join_path(&dst_dir, root_name);
                     dirs_to_create.push(remote_root.clone());
@@ -3361,7 +3362,6 @@ impl DesktopAppState {
                 } else if root_name == TAGS_FILE_NAME {
                     tags.add_folder(&root_path, &join_path(&dst_dir, root_name));
                 } else {
-                    tags.add_file(&root_path, &dst_dir);
                     let target = join_path(&dst_dir, root_name);
                     let sz = root_path.metadata().map(|m| m.len() as i64).unwrap_or(0);
                     total_bytes += sz;
@@ -3492,7 +3492,7 @@ impl DesktopAppState {
                 {
                     Ok(job) => {
                         started += 1;
-                        jobs.push((job.id, FileMove { from, to }, entry.is_dir, replaced));
+                        jobs.push((job.id, from, to, entry.is_dir, replaced));
                     }
                     Err(err) => {
                         if first_err.is_none() {
@@ -3518,19 +3518,17 @@ impl DesktopAppState {
             }
             Self::emit_from(&tx, &notify, AppMessage::RefreshDirectory);
 
-            let mut tagged = Vec::new();
-            for (id, file, is_dir, replaced) in jobs {
+            let mut carried = Vec::new();
+            for (id, from, to, is_dir, replaced) in jobs {
                 let is_done = wait_for_job(&*backend, &id).await;
                 keeper.restore(replaced).await;
                 if is_done {
-                    cache.add_uploaded_from_storage(&file.from.1, &dst_remote, &file.to.1).await;
-                    if !is_dir {
-                        tagged.push(file);
-                    }
+                    cache.add_uploaded_from_storage(&from.1, &dst_remote, &to.1).await;
+                    carried.push(FileMove::new(&from, &to, is_dir));
                 }
             }
             cache.finish_uploads(&dst_remote);
-            carry_tags(&keeper, &tx, &notify, &tagged, true).await;
+            carry_tags(&keeper, &tx, &notify, &carried, true).await;
         });
     }
 
@@ -3636,7 +3634,7 @@ impl DesktopAppState {
                                     let local_name = names.free(&child.name);
                                     let child_local = dir_local_path.join(&local_name);
                                     if local_name != child.name {
-                                        stored_as.insert(child.name.clone(), local_name);
+                                        stored_as.insert(row_name(&child.name, child.is_dir), row_name(&local_name, child.is_dir));
                                     }
                                     if child.is_dir {
                                         dirs_to_create.push(child_local.clone());

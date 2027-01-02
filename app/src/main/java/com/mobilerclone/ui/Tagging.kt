@@ -13,6 +13,7 @@ import com.mobilerclone.tags.TagTable
 import com.mobilerclone.tags.attempt
 import com.mobilerclone.tags.cleanTag
 import com.mobilerclone.tags.isTagsFile
+import com.mobilerclone.tags.rowName
 import com.mobilerclone.tags.sameTag
 import com.mobilerclone.tags.tagNumber
 import com.mobilerclone.tags.tagProblem
@@ -38,12 +39,12 @@ data class ListedTags(
 ) {
     fun tableOf(entry: FileEntry): TagTable? = tables[RcloneConfigHelper.parentPath(entry.path)]
 
-    fun value(entry: FileEntry, tag: String): Double = tableOf(entry)?.value(entry.name, tag) ?: 0.0
+    fun value(entry: FileEntry, tag: String): Double = tableOf(entry)?.value(entry.rowName, tag) ?: 0.0
 
-    fun isFavorite(entry: FileEntry): Boolean = !entry.isDir && value(entry, FAVORITE) > 0.0
+    fun isFavorite(entry: FileEntry): Boolean = value(entry, FAVORITE) > 0.0
 
     /** The names of all tags of a file, without the favorite one. */
-    fun otherTags(entry: FileEntry): List<String> = tableOf(entry)?.tagsOf(entry.name).orEmpty()
+    fun otherTags(entry: FileEntry): List<String> = tableOf(entry)?.tagsOf(entry.rowName).orEmpty()
         .filterNot { sameTag(it.first, FAVORITE) }
         .map { (tag, value) -> if (value < 1.0) "$tag ${tagNumber(value)}" else tag }
 
@@ -71,7 +72,7 @@ data class ListedTags(
         tags.distinctBy { it.lowercase() }.sortedWith(compareBy({ !sameTag(it, FAVORITE) }, { it.lowercase() }))
 }
 
-/** Shows and changes the tags of the files that are listed. Only used from the main thread. */
+/** Shows and changes the tags of the files and folders that are listed. Only used from the main thread. */
 class Tagging internal constructor(
     private val state: MutableStateFlow<MainUiState>,
     private val scope: CoroutineScope,
@@ -91,14 +92,14 @@ class Tagging internal constructor(
         scope.launch { keeper.saved.collect(::onSaved) }
     }
 
-    /** Adds or removes a tag of files, whether or not they have it. */
+    /** Adds or removes a tag of files and folders, whether or not they have it. That of a folder is not for what is in it. */
     fun set(files: List<FileEntry>, tag: String, on: Boolean) {
         val problem = tagProblem(tag)
         if (problem != null) return fail(problem)
         val name = cleanTag(tag)
         val now = state.value
-        val byFolder = files.filterNot { it.isDir }.groupBy { RcloneConfigHelper.parentPath(it.path) }
-            .mapValues { (_, entries) -> entries.map { TagEdit.Set(it.name, name, on) } }
+        val byFolder = files.groupBy { RcloneConfigHelper.parentPath(it.path) }
+            .mapValues { (_, entries) -> entries.map { TagEdit.Set(it.rowName, name, on) } }
         byFolder.keys.firstNotNullOfOrNull { now.tags.errors[it] }?.let { return fail("Nothing was changed: $it") }
         val changed = byFolder.mapValues { (folder, edits) -> (now.tags.tables[folder] ?: TagTable()).with(edits) }
         show { it.copy(tables = it.tables + changed) }
@@ -108,8 +109,7 @@ class Tagging internal constructor(
 
     /** Makes all of them favorites, or none when all are. */
     fun toggleFavorite(files: List<FileEntry>) {
-        val some = files.filterNot { it.isDir }
-        if (some.isNotEmpty()) set(some, FAVORITE, on = state.value.tags.share(some, FAVORITE) != TagShare.ALL)
+        if (files.isNotEmpty()) set(files, FAVORITE, on = state.value.tags.share(files, FAVORITE) != TagShare.ALL)
     }
 
     /** Never takes the star away. True if the file has it now. */
