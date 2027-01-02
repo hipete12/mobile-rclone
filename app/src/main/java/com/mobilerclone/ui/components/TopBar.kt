@@ -61,7 +61,7 @@ val topBarInsets: WindowInsets
         .only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal)
 
 /**
- * The bar at the top of every screen: 64dp high (more with very large text), a one-line title and an
+ * The bar at the top of every screen: 56dp high (more with very large text), a one-line title and an
  * optional one-line subtitle, both starting on the page gutter. It extends under the status bar.
  *
  * Actions are shown while the title keeps a usable width; the rest move into a "More options" menu,

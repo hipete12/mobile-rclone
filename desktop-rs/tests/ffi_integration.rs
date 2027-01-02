@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::sync::Arc;
 use tempfile::TempDir;
 
@@ -253,6 +253,18 @@ async fn live_ffi_bridge_full_end_to_end_suite() {
         .delete("local", "renamed_hello.txt", false)
         .await
         .expect("delete");
+
+    // A storage that lists a whole tree at once tells which folders have a file.
+    backend.save_remote("mem", "memory", &BTreeMap::new(), &[]).await.expect("save memory remote");
+    for file in ["a/b/.tags.csv", "a/.tags.csv", "a/c/1.jpg", "a/.img/.tags.csv", "d/.tags.csv"] {
+        backend.write_text("mem", file, "file,beach\n").await.expect("write_text to memory");
+    }
+    let seen = AtomicUsize::new(0);
+    let mut found = backend.find_folders("mem", "a", ".tags.csv", &seen).await.unwrap().expect("memory lists trees");
+    found.sort();
+    assert_eq!(found, ["a", "a/b"]);
+    assert!(seen.into_inner() >= 2);
+    assert!(backend.find_folders("local", "", ".tags.csv", &AtomicUsize::new(0)).await.unwrap().is_none());
 
     // 8. Live HTTP Byte-Range streaming from crypt remote!
     let reg = backend

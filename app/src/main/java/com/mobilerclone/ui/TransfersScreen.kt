@@ -9,8 +9,8 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.staggeredgrid.LazyVerticalStaggeredGrid
 import androidx.compose.foundation.lazy.staggeredgrid.StaggeredGridCells
 import androidx.compose.foundation.lazy.staggeredgrid.StaggeredGridItemSpan
@@ -23,6 +23,7 @@ import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material.icons.outlined.Pause
 import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.Refresh
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
@@ -59,7 +60,6 @@ import com.mobilerclone.ui.theme.Dimens
 import com.mobilerclone.ui.theme.tabular
 import com.mobilerclone.ui.transfers.ErrorText
 import com.mobilerclone.ui.transfers.RouteLine
-import com.mobilerclone.ui.transfers.StatusBadge
 import com.mobilerclone.ui.transfers.TransferView
 import com.mobilerclone.ui.transfers.toView
 import com.mobilerclone.upload.UploadBatchStatus
@@ -151,7 +151,7 @@ fun TransfersScreen(
                 columns = StaggeredGridCells.Adaptive(300.dp),
                 modifier = Modifier.fillMaxSize().padding(padding),
                 contentPadding = PaddingValues(
-                    start = Dimens.gutter, end = Dimens.gutter, top = if (low) 8.dp else 16.dp, bottom = 16.dp
+                    start = Dimens.gutter, end = Dimens.gutter, top = 8.dp, bottom = 16.dp
                 ),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalItemSpacing = 8.dp
@@ -216,7 +216,8 @@ private fun transfersSummary(state: MainUiState): String {
     }.joinToString(", ")
 }
 
-/** One transfer: what goes where, how far it is, and its status beside the buttons. */
+/** One transfer: what goes where, and how far it is, beside the buttons. */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun TransferCard(
     view: TransferView,
@@ -226,58 +227,71 @@ private fun TransferCard(
     val unfinished = view.active || view.status.tone == Tone.WARN || view.status.tone == Tone.DANGER
     AppCard(
         onClick = onOpenDetail,
-        contentPadding = PaddingValues(top = 12.dp),
+        contentPadding = PaddingValues(top = 10.dp),
         modifier = Modifier.semantics { onClick(label = "Show details", action = null) }
     ) {
         val side = Modifier.padding(horizontal = 12.dp)
         Row(side, verticalAlignment = Alignment.CenterVertically) {
-            IconTile(view.icon, contentDescription = view.verb)
+            IconTile(view.icon, contentDescription = view.verb, size = 36.dp)
             Column(Modifier.weight(1f).padding(start = 12.dp)) {
                 Text(
                     view.title,
-                    style = MaterialTheme.typography.titleMedium,
+                    style = MaterialTheme.typography.titleSmall,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
-                RouteLine(view.from, view.to, Modifier.padding(top = 2.dp))
+                RouteLine(view.from, view.to)
             }
         }
-
         if (unfinished) {
             AppProgressBar(
                 // A transfer that rests has no moving bar, even if its size is not known.
                 progress = view.fraction ?: if (view.active) null else 0f,
-                modifier = side.padding(top = 12.dp),
+                modifier = side.padding(top = 8.dp),
                 color = view.status.tone.color()
             )
-            Column(side.padding(top = 8.dp)) {
-                StatPair(view.percent, view.amount, view.speed.ifEmpty { null })
-                StatPair(null, listOfNotNull(view.files, view.cached).joinToString(", ").ifEmpty { null }, view.timeLeft?.let { "$it left" })
-            }
         }
-        if (view.error.isNotBlank()) ErrorText(view.error, side.padding(top = 8.dp), maxLines = 4)
-
         Row(
-            Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(start = 12.dp),
+            Modifier.fillMaxWidth().padding(start = 12.dp, end = if (actions == null) 12.dp else 4.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            FinishedFacts(view, showFacts = !unfinished, Modifier.weight(1f).padding(vertical = 8.dp))
+            Column(Modifier.weight(1f).padding(top = 6.dp, bottom = 8.dp)) {
+                StatusLine(view)
+                // Speed and time stay together when there is no room for everything.
+                val facts = if (unfinished) {
+                    listOfNotNull(
+                        listOfNotNull(view.files, view.cached).joinToString(", ").ifEmpty { null },
+                        listOfNotNull(view.speed.ifEmpty { null }, view.timeLeft?.let { "$it left" }).joinToString(", ").ifEmpty { null }
+                    )
+                } else {
+                    listOfNotNull(view.files, view.cached, view.speed.ifEmpty { null }?.let { "$it on average" }).joinToString(", ")
+                        .ifEmpty { null }.let(::listOfNotNull)
+                }
+                if (facts.isNotEmpty()) {
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) { facts.forEach { StatText(it, maxLines = 2) } }
+                }
+            }
             actions?.invoke()
         }
+        if (view.error.isNotBlank()) ErrorText(view.error, side.padding(bottom = 10.dp), maxLines = 3)
     }
 }
 
-/** Progress on the left, speed or time on the right. What does not fit moves to a line of its own. */
+/** "31%  197.0 MB of 640.0 MB". A transfer that isn't simply running starts with its status. */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun StatPair(strong: String?, start: String?, end: String?) {
-    if (strong == null && start == null && end == null) return
-    FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-        Row(Modifier.padding(end = 12.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            if (strong != null) StatText(strong, weight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.onSurface)
-            StatText(start.orEmpty())
+private fun StatusLine(view: TransferView) {
+    val amount = if (view.transferred == view.total && view.total > 0L) RcloneConfigHelper.formatBytes(view.total) else view.amount
+    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        if (view.status.word != "Running") {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(view.status.icon, null, Modifier.size(14.dp), tint = view.status.tone.color())
+                StatText(view.status.word, Modifier.padding(start = 4.dp), FontWeight.SemiBold, view.status.tone.color())
+            }
         }
-        if (end != null) StatText(end)
+        val isOver = view.status.tone == Tone.SECURE || view.status.tone == Tone.NEUTRAL
+        view.percent?.takeIf { !isOver }?.let { StatText(it, weight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.onSurface) }
+        amount?.let { StatText(it) }
     }
 }
 
@@ -286,30 +300,6 @@ private fun StatText(
     text: String,
     modifier: Modifier = Modifier,
     weight: FontWeight = FontWeight.Normal,
-    color: Color = MaterialTheme.colorScheme.onSurfaceVariant
-) = Text(text, style = MaterialTheme.typography.bodySmall.tabular(), fontWeight = weight, color = color, maxLines = 1, modifier = modifier)
-
-/** The status; for a transfer that is over also its size, file count and average speed. */
-@OptIn(ExperimentalLayoutApi::class)
-@Composable
-private fun FinishedFacts(view: TransferView, showFacts: Boolean, modifier: Modifier) {
-    FlowRow(
-        modifier,
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
-        verticalArrangement = Arrangement.spacedBy(4.dp)
-    ) {
-        StatusBadge(view.status)
-        if (showFacts) {
-            val centred = Modifier.align(Alignment.CenterVertically)
-            val amount = if (view.transferred == view.total && view.total > 0L) {
-                RcloneConfigHelper.formatBytes(view.total)
-            } else {
-                view.amount
-            }
-            amount?.let { StatText(it, centred) }
-            view.files?.let { StatText(it, centred) }
-            view.cached?.let { StatText(it, centred) }
-            view.speed.ifEmpty { null }?.let { StatText("$it on average", centred) }
-        }
-    }
-}
+    color: Color = MaterialTheme.colorScheme.onSurfaceVariant,
+    maxLines: Int = 1
+) = Text(text, style = MaterialTheme.typography.bodySmall.tabular(), fontWeight = weight, color = color, maxLines = maxLines, modifier = modifier)

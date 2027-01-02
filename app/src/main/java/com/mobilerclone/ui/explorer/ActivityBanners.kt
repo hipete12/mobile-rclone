@@ -1,14 +1,11 @@
 package com.mobilerclone.ui.explorer
 
 import androidx.compose.foundation.layout.PaddingValues
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.KeyboardArrowRight
+import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.ContentPaste
 import androidx.compose.material.icons.outlined.FileDownload
@@ -16,16 +13,12 @@ import androidx.compose.material.icons.outlined.FileUpload
 import androidx.compose.material.icons.outlined.PauseCircle
 import androidx.compose.material.icons.outlined.PhotoLibrary
 import androidx.compose.material.icons.outlined.Podcasts
-import androidx.compose.material.icons.filled.Stop
-import androidx.compose.material3.Icon
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.unit.dp
 import com.mobilerclone.cache.FolderCacheStatus
 import com.mobilerclone.rclone.ClipboardMode
@@ -36,14 +29,14 @@ import com.mobilerclone.ui.MainUiState
 import com.mobilerclone.ui.ProgressDetailTarget
 import com.mobilerclone.ui.components.AppCard
 import com.mobilerclone.ui.components.AppIconButton
-import com.mobilerclone.ui.components.AppProgressBar
 import com.mobilerclone.ui.components.Banner
 import com.mobilerclone.ui.components.EqualGrid
 import com.mobilerclone.ui.components.GhostButton
+import com.mobilerclone.ui.components.LowRow
 import com.mobilerclone.ui.components.Tone
 import com.mobilerclone.ui.components.color
+import com.mobilerclone.ui.components.softColor
 import com.mobilerclone.ui.theme.Dimens
-import com.mobilerclone.ui.theme.tabular
 import com.mobilerclone.upload.UploadBatch
 import com.mobilerclone.upload.UploadBatchStatus
 
@@ -57,7 +50,7 @@ private class Activity(
     val progress: Float? = null
 )
 
-/** What is going on right now, one line each: transfer, stream, media cache. Side by side on wide windows. */
+/** What is going on right now, one low line each: transfer, stream, media cache. Side by side on wide windows. */
 @Composable
 internal fun ActivityBanners(
     state: MainUiState,
@@ -76,11 +69,21 @@ internal fun ActivityBanners(
         cacheActivity(state, controller, onOpenMediaCache)
     )
     if (activities.isEmpty()) return
-    EqualGrid(
-        items = activities,
-        minCellWidth = 200.dp,
-        modifier = Modifier.padding(padding)
-    ) { activity, modifier -> ActivityBanner(activity, modifier) }
+    if (LocalConfiguration.current.screenWidthDp >= Dimens.wideLayout.value) {
+        EqualGrid(activities, minCellWidth = 200.dp, modifier = Modifier.padding(padding)) { activity, modifier ->
+            AppCard(modifier, contentPadding = PaddingValues()) { ActivityRow(activity) }
+        }
+        return
+    }
+    AppCard(Modifier.padding(padding), contentPadding = PaddingValues()) {
+        activities.forEachIndexed { i, activity ->
+            // A progress line separates as well.
+            if (i > 0 && activities[i - 1].progress == null) {
+                HorizontalDivider(Modifier.padding(start = 44.dp), thickness = 1.dp, color = MaterialTheme.colorScheme.outlineVariant)
+            }
+            ActivityRow(activity)
+        }
+    }
 }
 
 private fun transferActivity(batch: UploadBatch, controller: MainController): Activity {
@@ -158,25 +161,17 @@ private fun folderCacheText(status: FolderCacheStatus): String = when {
 }
 
 @Composable
-private fun ActivityBanner(activity: Activity, modifier: Modifier) {
-    AppCard(modifier, onClick = activity.onClick, contentPadding = PaddingValues(start = 12.dp)) {
-        Row(Modifier.heightIn(min = Dimens.touchTarget), verticalAlignment = Alignment.CenterVertically) {
-            Icon(activity.icon, null, Modifier.size(Dimens.iconSmall), tint = activity.tone.color())
-            Text(
-                activity.text,
-                style = MaterialTheme.typography.labelLarge.tabular(),
-                color = MaterialTheme.colorScheme.onSurface,
-                maxLines = if (LocalDensity.current.fontScale >= 1.2f) 2 else 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f).padding(start = 12.dp)
-            )
-            activity.button?.let { (label, action) -> GhostButton(label, action) }
-            activity.iconButton?.let { (icon, label, action) -> AppIconButton(icon, label, action) }
-            if (activity.iconButton == null && activity.button == null) Spacer(Modifier.width(12.dp))
-        }
-        activity.progress?.let { AppProgressBar(it, Modifier.padding(end = 12.dp, bottom = 8.dp)) }
+private fun ActivityRow(activity: Activity) = LowRow(
+    activity.icon,
+    activity.text,
+    tone = activity.tone,
+    progress = activity.progress,
+    onClick = activity.onClick,
+    trailing = {
+        activity.button?.let { (label, action) -> GhostButton(label, action) }
+        activity.iconButton?.let { (icon, label, action) -> AppIconButton(icon, label, action, Modifier.size(Dimens.lowRowHeight)) }
     }
-}
+)
 
 /** Shown on the device storage as long as the app may not read it. */
 @Composable
@@ -195,13 +190,14 @@ internal fun PermissionBanner(onRequest: () -> Unit, padding: PaddingValues) {
 @Composable
 internal fun ClipboardBar(clipboard: ClipboardState, controller: MainController, modifier: Modifier = Modifier) {
     val verb = if (clipboard.mode == ClipboardMode.COPY) "copy" else "move"
-    Banner(
-        title = "${counted(clipboard.items.size, "item")} to $verb",
-        tone = Tone.INFO,
-        icon = Icons.Outlined.ContentPaste,
-        actionLabel = "Paste here",
-        onAction = { controller.pasteClipboardHere() },
-        trailing = { AppIconButton(Icons.Outlined.Close, "Clear clipboard", { controller.clearClipboard() }) },
-        modifier = modifier.padding(horizontal = Dimens.gutter, vertical = 8.dp)
-    )
+    AppCard(
+        modifier.padding(horizontal = Dimens.gutter, vertical = 8.dp),
+        containerColor = Tone.INFO.softColor(),
+        contentPadding = PaddingValues(vertical = 4.dp)
+    ) {
+        LowRow(Icons.Outlined.ContentPaste, "${counted(clipboard.items.size, "item")} to $verb", tone = Tone.INFO) {
+            GhostButton("Paste here", { controller.pasteClipboardHere() })
+            AppIconButton(Icons.Outlined.Close, "Clear clipboard", { controller.clearClipboard() }, Modifier.size(Dimens.lowRowHeight))
+        }
+    }
 }

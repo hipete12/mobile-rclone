@@ -4,6 +4,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
@@ -41,6 +42,7 @@ import com.mobilerclone.tags.FAVORITE
 import com.mobilerclone.tags.TagCondition
 import com.mobilerclone.tags.TagFilter
 import com.mobilerclone.tags.TagTest
+import com.mobilerclone.tags.cleanTag
 import com.mobilerclone.tags.sameTag
 import com.mobilerclone.tags.tagNumber
 import com.mobilerclone.tags.tagProblem
@@ -48,20 +50,23 @@ import com.mobilerclone.ui.ListedTags
 import com.mobilerclone.ui.MainController
 import com.mobilerclone.ui.MainUiState
 import com.mobilerclone.ui.TagShare
+import com.mobilerclone.ui.components.AppCard
 import com.mobilerclone.ui.components.AppChip
 import com.mobilerclone.ui.components.AppDialog
 import com.mobilerclone.ui.components.AppIconButton
 import com.mobilerclone.ui.components.AppTextField
-import com.mobilerclone.ui.components.Banner
 import com.mobilerclone.ui.components.BarAction
 import com.mobilerclone.ui.components.ChoiceChips
 import com.mobilerclone.ui.components.DialogAction
 import com.mobilerclone.ui.components.DialogText
+import com.mobilerclone.ui.components.FieldFrame
 import com.mobilerclone.ui.components.GhostButton
+import com.mobilerclone.ui.components.LowRow
 import com.mobilerclone.ui.components.SelectField
 import com.mobilerclone.ui.components.SwitchRow
 import com.mobilerclone.ui.components.TonalButton
 import com.mobilerclone.ui.components.Tone
+import com.mobilerclone.ui.components.softColor
 import com.mobilerclone.ui.theme.Dimens
 import com.mobilerclone.ui.theme.appColors
 
@@ -94,16 +99,18 @@ internal fun FavoriteButton(isFavorite: Boolean, onToggle: () -> Unit) = AppIcon
 @Composable
 internal fun TagFilterBanner(state: MainUiState, shown: Int, controller: MainController, onChange: () -> Unit, modifier: Modifier = Modifier) {
     val filter = state.tags.filter ?: return
-    Banner(
-        title = "Filtered by ${filter.label}",
-        message = "$shown of ${counted(state.filesWithoutTagFilter, "file")}",
-        tone = Tone.WARN,
-        icon = Icons.Outlined.FilterAlt,
-        titleMaxLines = 2,
-        onClick = onChange,
-        trailing = { AppIconButton(Icons.Outlined.Close, "Show all files", { controller.tagging.setFilter(null) }) },
-        modifier = modifier
-    )
+    AppCard(modifier, containerColor = Tone.WARN.softColor(), contentPadding = PaddingValues()) {
+        LowRow(
+            Icons.Outlined.FilterAlt,
+            "Filtered by ${filter.label}",
+            detail = "$shown of ${counted(state.filesWithoutTagFilter, "file")}",
+            tone = Tone.WARN,
+            titleMaxLines = 2,
+            onClick = onChange
+        ) {
+            AppIconButton(Icons.Outlined.Close, "Show all files", { controller.filterByTags(null) }, Modifier.size(Dimens.lowRowHeight))
+        }
+    }
 }
 
 /** Shows the tags of these files, and adds or removes them. */
@@ -213,13 +220,20 @@ private fun SharedTag(tag: String, share: TagShare, count: Int, total: Int, onSe
 
 private enum class Test(val label: String) { HAS("has it"), HAS_NOT("does not have it"), ABOVE("is above"), BELOW("is below") }
 
-private data class Draft(val tag: String, val test: Test = Test.HAS, val limit: String = "0.5") {
+private data class Draft(
+    val tag: String,
+    val test: Test = Test.HAS,
+    val limit: String = "0.5",
+    /** The tag is not chosen from the list. */
+    val isTyped: Boolean = false
+) {
     /** Null when it is no number from 0 to 1. */
     val number: Double? get() = limit.trim().replace(',', '.').toDoubleOrNull()?.takeIf { it in 0.0..1.0 }
     val needsNumber: Boolean get() = test == Test.ABOVE || test == Test.BELOW
+    val isComplete: Boolean get() = tagProblem(tag) == null && (!needsNumber || number != null)
 
     fun toCondition() = TagCondition(
-        tag,
+        cleanTag(tag),
         when (test) {
             Test.HAS -> TagTest.Has
             Test.HAS_NOT -> TagTest.HasNot
@@ -238,64 +252,112 @@ private data class Draft(val tag: String, val test: Test = Test.HAS, val limit: 
     }
 }
 
-/** One tap on a tag is enough, and several conditions can be combined. */
+/**
+ * Several tags can be chosen with a tap each, and conditions with values can be put together.
+ * [inSubfolders] is null when there are none that could be searched too.
+ */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-internal fun TagFilterDialog(tags: ListedTags, onDismiss: () -> Unit, onApply: (TagFilter?) -> Unit) {
+internal fun TagFilterDialog(
+    tags: ListedTags,
+    inSubfolders: Boolean?,
+    onDismiss: () -> Unit,
+    onApply: (filter: TagFilter?, inSubfolders: Boolean) -> Unit
+) {
     val filter = tags.filter
-    val names = (tags.listed + filter?.conditions.orEmpty().map { it.tag }).distinctBy { it.lowercase() }
-    val single = filter?.singleTag
-    var drafts by remember { mutableStateOf(if (filter != null && single == null) filter.conditions.map(Draft::of) else null) }
+    // Without tags in this folder, it can only be for those below.
+    var below by remember { mutableStateOf(inSubfolders != null && (inSubfolders || tags.listed.isEmpty())) }
+    val names = (tags.listed + filter?.conditions.orEmpty().map { it.tag } + if (below) tags.suggested else emptyList())
+        .distinctBy { it.lowercase() }
+    val plain = filter?.plainTags
+    var picked by remember { mutableStateOf(plain.orEmpty()) }
+    var drafts by remember { mutableStateOf(if (filter != null && plain == null) filter.conditions.map(Draft::of) else null) }
     var any by remember { mutableStateOf(filter?.any ?: false) }
     var onlyKnown by remember { mutableStateOf(filter?.onlyKnown ?: false) }
-    val showAll = if (filter != null) DialogAction("Show all files", { onApply(null) }) else null
+    val showAll = if (filter != null) DialogAction("Show all", { onApply(null, below) }) else null
+    val scope = @Composable {
+        if (inSubfolders != null) {
+            SwitchRow(
+                "Also search subfolders", below, { below = it },
+                supporting = "Shows the pictures and videos that fit from all folders below this one."
+            )
+        }
+    }
 
     val conditions = drafts
-    if (names.isEmpty() || conditions == null) {
+    if (conditions == null) {
         AppDialog(
             title = "Filter by tags",
             onDismissRequest = onDismiss,
-            confirmLabel = null,
+            confirmLabel = if (names.isEmpty()) null else "Filter",
+            confirmEnabled = picked.isNotEmpty(),
             extraAction = showAll,
-            dismissLabel = if (names.isEmpty()) "Close" else "Cancel"
+            dismissLabel = if (names.isEmpty()) "Close" else "Cancel",
+            onConfirm = { onApply(TagFilter.has(picked, any), below) }
         ) {
             if (names.isEmpty()) {
-                DialogText("No file here has a tag yet. Tap the star of a file, or choose “Tags…” in its menu.")
+                DialogText(
+                    if (below) "This device knows no tags yet. Type one that other devices or programs have set."
+                    else "No file here has a tag yet. Tap the star of a file, or choose “Tags…” in its menu."
+                )
             } else {
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     names.forEach { tag ->
+                        val isPicked = picked.any { sameTag(it, tag) }
                         AppChip(
-                            tagLabel(tag), selected = single != null && sameTag(tag, single),
-                            onClick = { onApply(TagFilter.has(tag)) },
-                            icon = if (sameTag(tag, FAVORITE)) Icons.Filled.Star else null
+                            tagLabel(tag), selected = isPicked,
+                            onClick = { picked = if (isPicked) picked.filterNot { sameTag(it, tag) } else picked + tag },
+                            icon = if (sameTag(tag, FAVORITE) && !isPicked) Icons.Filled.Star else null
                         )
                     }
                 }
-                GhostButton("Values and several tags…", { drafts = listOf(Draft(single ?: names.first())) })
+                if (names.size > 1) AllOrAny(any, { any = it }, enabled = picked.size > 1)
+            }
+            scope()
+            if (names.isNotEmpty() || below) {
+                GhostButton(
+                    if (names.isEmpty()) "Type a tag…" else "Values and other tags…",
+                    { drafts = picked.map { Draft(it) }.ifEmpty { listOf(Draft(names.firstOrNull().orEmpty(), isTyped = names.isEmpty())) } }
+                )
             }
         }
         return
     }
 
+    val canBeUnknown = conditions.any { it.test == Test.HAS_NOT || it.test == Test.BELOW }
     AppDialog(
         title = "Filter by tags",
         onDismissRequest = onDismiss,
         confirmLabel = "Filter",
-        confirmEnabled = conditions.isNotEmpty() && conditions.all { !it.needsNumber || it.number != null },
+        confirmEnabled = conditions.isNotEmpty() && conditions.all { it.isComplete },
         extraAction = showAll,
-        onConfirm = { onApply(TagFilter(conditions.map { it.toCondition() }, any && conditions.size > 1, onlyKnown)) }
+        onConfirm = {
+            onApply(TagFilter(conditions.map { it.toCondition() }, any && conditions.size > 1, onlyKnown && canBeUnknown), below)
+        }
     ) {
         conditions.forEachIndexed { i, draft ->
             fun change(next: Draft) { drafts = conditions.toMutableList().also { it[i] = next } }
-            SelectField(
-                if (i == 0) "Show files whose tag" else if (any) "or whose tag" else "and whose tag",
-                draft.tag, names, { change(draft.copy(tag = it)) }, ::tagLabel,
-                labelTrailing = if (conditions.size > 1) {
-                    { AppIconButton(Icons.Outlined.Close, "Remove condition", { drafts = conditions.filterIndexed { at, _ -> at != i } }) }
-                } else {
-                    null
+            val label = if (i == 0) "Show files whose tag" else if (any) "or whose tag" else "and whose tag"
+            val remove: (@Composable () -> Unit)? = if (conditions.size > 1) {
+                { AppIconButton(Icons.Outlined.Close, "Remove condition", { drafts = conditions.filterIndexed { at, _ -> at != i } }) }
+            } else {
+                null
+            }
+            if (draft.isTyped) {
+                FieldFrame(label, labelTrailing = remove) {
+                    AppTextField(
+                        draft.tag, { change(draft.copy(tag = it)) }, label, placeholder = "Name of the tag",
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done)
+                    )
                 }
-            )
+            } else {
+                SelectField(
+                    label, draft.tag, names + OTHER_TAG,
+                    { change(if (it == OTHER_TAG) draft.copy(tag = "", isTyped = true) else draft.copy(tag = it)) },
+                    { if (it == OTHER_TAG) "Another tag…" else tagLabel(it) },
+                    labelTrailing = remove
+                )
+            }
             ChoiceChips(Test.entries, draft.test, { change(draft.copy(test = it)) }, Test::label)
             if (draft.needsNumber) {
                 Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -311,16 +373,29 @@ internal fun TagFilterDialog(tags: ListedTags, onDismiss: () -> Unit, onApply: (
                 }
             }
         }
-        GhostButton("Add a condition", { drafts = conditions + Draft(names.first()) }, icon = Icons.Outlined.Add)
-        if (conditions.size > 1) {
-            ChoiceChips(listOf(false, true), any, { any = it }, { if (it) "One is enough" else "All must fit" })
-        }
-        SwitchRow(
-            "Only files with a value", onlyKnown, { onlyKnown = it },
-            supporting = "A file that was never given one counts as 0. This leaves such files out."
+        GhostButton(
+            "Add a condition",
+            { drafts = conditions + Draft(names.firstOrNull().orEmpty(), isTyped = names.isEmpty()) },
+            icon = Icons.Outlined.Add
         )
+        if (conditions.size > 1) AllOrAny(any, { any = it })
+        if (canBeUnknown) {
+            SwitchRow(
+                "Only files with a value", onlyKnown, { onlyKnown = it },
+                supporting = "A file that was never given one counts as 0. This leaves such files out."
+            )
+        }
+        scope()
     }
 }
+
+/** No tag has an empty name. */
+private const val OTHER_TAG = ""
+
+/** Whether a file needs everything that was chosen, or one of it. */
+@Composable
+private fun AllOrAny(any: Boolean, onChange: (Boolean) -> Unit, enabled: Boolean = true) =
+    ChoiceChips(listOf(false, true), any, onChange, { if (it) "Any of them" else "All of them" }, enabled = enabled)
 
 /** A small star on a picture. */
 @Composable

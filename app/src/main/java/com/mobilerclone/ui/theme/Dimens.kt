@@ -22,7 +22,8 @@ object Dimens {
      */
     val gutterForIconButton = 4.dp
 
-    val topBarHeight = 64.dp
+    val topBarHeight = 56.dp
+    val bottomBarHeight = 64.dp
     val touchTarget = 48.dp
     val icon = 24.dp
     val iconSmall = 20.dp
@@ -32,7 +33,10 @@ object Dimens {
 
     /** Where text starts in a list row with a leading icon: gutter + icon container + gap. */
     val listTextStart = 72.dp
-    val progressHeight = 6.dp
+    val progressHeight = 4.dp
+
+    /** Lines that tell what is going on. They are often stacked above the files. */
+    val lowRowHeight = 40.dp
 
     /** Dialogs and forms do not grow beyond these widths. */
     val dialogMaxWidth = 480.dp

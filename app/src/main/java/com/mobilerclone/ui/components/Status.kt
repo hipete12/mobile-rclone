@@ -1,6 +1,7 @@
 package com.mobilerclone.ui.components
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -19,11 +20,14 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.WarningAmber
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.LocalMinimumInteractiveComponentSize
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -34,6 +38,7 @@ import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.mobilerclone.ui.theme.Dimens
 import com.mobilerclone.ui.theme.appColors
@@ -161,11 +166,69 @@ fun Banner(
     }
 }
 
-/** Rounded 6dp bar; `null` progress is indeterminate. */
+/**
+ * One thing that is going on or in place, as low as it can be: put one or more into an [AppCard] without
+ * padding. [progress] is a thin line along the lower edge, a value or -1 for an indeterminate one.
+ * Icon buttons in [trailing] are 40dp here.
+ */
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun AppProgressBar(progress: Float?, modifier: Modifier = Modifier, color: Color = MaterialTheme.colorScheme.primary) {
+fun LowRow(
+    icon: ImageVector,
+    title: String,
+    modifier: Modifier = Modifier,
+    detail: String? = null,
+    tone: Tone = Tone.NEUTRAL,
+    titleMaxLines: Int = if (LocalDensity.current.fontScale >= 1.2f) 2 else 1,
+    progress: Float? = null,
+    onClick: (() -> Unit)? = null,
+    trailing: (@Composable () -> Unit)? = null
+) {
+    Box(modifier.fillMaxWidth().then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier)) {
+        CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides Dimens.lowRowHeight) {
+            Row(
+                Modifier.fillMaxWidth().heightIn(min = Dimens.lowRowHeight)
+                    .padding(start = 12.dp, end = if (trailing != null) 4.dp else 12.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Icon(icon, null, Modifier.size(Dimens.iconSmall), tint = tone.color())
+                Column(Modifier.weight(1f).padding(start = 12.dp, top = 4.dp, bottom = 4.dp)) {
+                    Text(
+                        title,
+                        style = MaterialTheme.typography.labelLarge.tabular(),
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = titleMaxLines,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    if (!detail.isNullOrEmpty()) {
+                        Text(
+                            detail,
+                            style = MaterialTheme.typography.bodySmall.tabular(),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 6,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+                trailing?.invoke()
+            }
+        }
+        if (progress != null) {
+            AppProgressBar(progress.takeIf { it >= 0f }, Modifier.align(Alignment.BottomCenter), height = 2.dp)
+        }
+    }
+}
+
+/** Rounded 4dp bar; `null` progress is indeterminate. */
+@Composable
+fun AppProgressBar(
+    progress: Float?,
+    modifier: Modifier = Modifier,
+    color: Color = MaterialTheme.colorScheme.primary,
+    height: Dp = Dimens.progressHeight
+) {
     val track = MaterialTheme.colorScheme.outlineVariant
-    val bar = modifier.fillMaxWidth().height(Dimens.progressHeight).clip(CircleShape)
+    val bar = modifier.fillMaxWidth().height(height).clip(CircleShape)
     if (progress == null) {
         LinearProgressIndicator(bar, color = color, trackColor = track, strokeCap = StrokeCap.Round, gapSize = 0.dp)
     } else {
@@ -193,7 +256,7 @@ fun ProgressRow(
     Column(modifier.fillMaxWidth()) {
         AppProgressBar(progress, color = color)
         Row(
-            Modifier.fillMaxWidth().padding(top = 6.dp),
+            Modifier.fillMaxWidth().padding(top = 4.dp),
             horizontalArrangement = Arrangement.spacedBy(12.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {

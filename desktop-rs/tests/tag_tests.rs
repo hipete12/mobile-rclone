@@ -10,6 +10,7 @@ use mobile_rclone_desktop::state::{DesktopAppState, TagShare};
 use mobile_rclone_desktop::tags::{TagCondition, TagFilter, TagTable, TagTest, FAVORITE};
 use mobile_rclone_desktop::thumbnail_cache::ThumbnailCache;
 use mobile_rclone_desktop::vault_seed::DesktopPaths;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
@@ -409,4 +410,93 @@ fn very_many_pictures_are_cut_off_and_a_search_can_be_stopped() {
     pc.settle();
     assert!(pc.state.subfolders.is_none());
     assert_eq!(pc.shown().len(), 100);
+}
+
+#[test]
+fn a_tag_can_be_searched_for_in_a_whole_tree() {
+    for lists_trees in [false, true] {
+        let cloud = cloud(&["t/A/1.jpg", "t/A/2.jpg", "t/A/in/3.jpg", "t/b/4.jpg", "t/b/5.mp4", "t/b/n.txt", "t/c/6.jpg", "u/7.jpg"]);
+        for folder in 0..120 {
+            for file in 0..100 {
+                let path = format!("t/0/{folder:03}/{file:03}.jpg");
+                cloud.state.lock().unwrap().put_file("cloud", &path, vec![1], 1);
+            }
+        }
+        write(&cloud, "t/A/in/.tags.csv", "file,beach,night\n3.jpg,1,1\n");
+        write(&cloud, "t/b/.tags.csv", "file,beach,night\n4.jpg,1,0\n5.mp4,,1\nn.txt,1,1\n");
+        cloud.lists_trees.store(lists_trees, Ordering::SeqCst);
+        let mut pc = Device::new(&cloud);
+        let done = |s: &DesktopAppState| s.subfolders.as_ref().is_some_and(|view| !view.is_running());
+
+        // The tag is chosen before anything below is loaded. The limit is only for what fits.
+        pc.open("t");
+        assert!(pc.state.listed_tags().is_empty() && pc.state.filters_subfolders());
+        cloud.listed.lock().unwrap().clear();
+        pc.state.filter_by_tags(Some(TagFilter::has("beach")), true);
+        pc.wait("search", done);
+        assert_eq!(pc.shown(), ["t/A/in/3.jpg", "t/b/4.jpg"]);
+        assert_eq!(pc.state.entries.len(), 2);
+        let view = pc.state.subfolders.as_ref().unwrap();
+        assert!(!view.is_full);
+        assert_eq!(view.folder_count(), 126);
+        let listed = cloud.listed.lock().unwrap().clone();
+        assert_eq!(listed.len(), if lists_trees { 2 } else { 126 }, "{lists_trees}");
+
+        // Another filter is another search. All of the tags, or any of them.
+        let both = ["beach".to_string(), "night".to_string()];
+        pc.state.set_tag_filter(Some(TagFilter::has_tags(&both, false)));
+        pc.wait("search", done);
+        assert_eq!(pc.shown(), ["t/A/in/3.jpg"]);
+        pc.state.set_tag_filter(Some(TagFilter::has_tags(&both, true)));
+        pc.wait("search", done);
+        assert_eq!(pc.shown(), ["t/A/in/3.jpg", "t/b/4.jpg", "t/b/5.mp4"]);
+
+        // A change reads only the folders that it is about.
+        cloud.listed.lock().unwrap().clear();
+        let moved = pc.entries(&["5.mp4"]);
+        pc.state.move_entries_to_folder(moved, "t/c");
+        pc.wait("moved", |_| text(&cloud, "t/c/.tags.csv").is_some());
+        pc.wait("shown", |s| s.entries.iter().any(|e| e.path == "t/c/5.mp4"));
+        pc.settle();
+        assert_eq!(pc.shown(), ["t/A/in/3.jpg", "t/b/4.jpg", "t/c/5.mp4"]);
+        assert!(cloud.listed.lock().unwrap().len() < 8, "{:?}", cloud.listed.lock().unwrap());
+
+        // Files without tags fit too, so every folder is read.
+        let night = TagCondition { tag: "night".into(), test: TagTest::HasNot };
+        pc.state.set_tag_filter(Some(TagFilter { conditions: vec![night], ..Default::default() }));
+        pc.wait("search", done);
+        assert!(pc.state.subfolders.as_ref().unwrap().is_full);
+
+        // Back in the folder, nothing is filtered.
+        pc.state.show_subfolders(false);
+        pc.wait("folder", |s| !s.is_loading_files && !s.entries.is_empty());
+        assert!(pc.state.tags.filter.is_none() && pc.state.subfolders.is_none());
+    }
+}
+
+#[test]
+fn a_tree_that_can_not_be_listed_at_once_is_read_one_by_one() {
+    let cloud = cloud(&["t/A/1.jpg", "t/b/2.jpg"]);
+    write(&cloud, "t/A/.tags.csv", "file,beach\n1.jpg,1\n");
+    cloud.lists_trees.store(true, Ordering::SeqCst);
+    let mut pc = Device::new(&cloud);
+    pc.open("t");
+    // Not saved yet, and found nevertheless.
+    pc.state.show_subfolders(true);
+    let done = |s: &DesktopAppState| s.subfolders.as_ref().is_some_and(|view| !view.is_running());
+    pc.wait("search", done);
+    let two = pc.entries(&["2.jpg"]);
+    pc.state.set_tag(&two, "beach", true);
+    pc.state.set_tag_filter(Some(TagFilter::has("beach")));
+    // Everything was collected already, so nothing is read for it.
+    assert!(done(&pc.state));
+    assert_eq!(pc.shown(), ["t/A/1.jpg", "t/b/2.jpg"]);
+    *cloud.unreachable.lock().unwrap() = Some("t");
+    pc.state.refresh_current_directory();
+    pc.wait("search", done);
+    assert_eq!(pc.state.subfolders.as_ref().unwrap().failed.len(), 1);
+    *cloud.unreachable.lock().unwrap() = None;
+    pc.state.refresh_current_directory();
+    pc.wait("search", done);
+    assert_eq!(pc.shown(), ["t/A/1.jpg", "t/b/2.jpg"]);
 }

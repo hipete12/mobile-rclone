@@ -1,6 +1,10 @@
 package com.mobilerclone.ui.explorer
 
 import android.graphics.Bitmap
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -42,7 +46,9 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -52,6 +58,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
@@ -342,6 +349,8 @@ private fun MediaTile(
         ?.also { ratios[entry.path] = it }
         ?: ratios[entry.path] ?: 1f
 
+    var stars by remember { mutableIntStateOf(0) }
+
     // A narrow tile has room for the name only, and a very narrow one not even for that.
     val textScale = LocalDensity.current.fontScale
     val caption = config.showLabels && width / textScale >= 60.dp
@@ -362,7 +371,9 @@ private fun MediaTile(
             .then(if (selected) Modifier.border(2.dp, scheme.primary, shape) else Modifier)
             .combinedClickable(
                 onClick = { open(state, controller, entry) },
-                onLongClick = { controller.toggleSelection(entry) }
+                onLongClick = { controller.toggleSelection(entry) },
+                // Without it a single tap does not wait for a second one, so files are selected at once.
+                onDoubleClick = if (selecting) null else ({ if (controller.tagging.favorite(entry)) stars++ })
             )
             .semantics { if (selected) this.selected = true }
     ) {
@@ -402,10 +413,10 @@ private fun MediaTile(
                 OverImage(
                     Icons.Filled.Star, "Favorite", if (width < 80.dp) 20.dp else 24.dp,
                     Modifier.align(Alignment.BottomEnd).padding(if (width < 80.dp) 3.dp else 6.dp),
-                    // The disc is dark in both themes.
-                    tint = Color(0xFFF5B94A)
+                    tint = StarOverImage
                 )
             }
+            if (stars > 0) StarBurst(stars, (width * 0.5f).coerceIn(32.dp, 96.dp))
             if (!fullCaption && !selecting && (config.columns <= 4 || width >= 72.dp)) {
                 TileMenu(entry, cached, controller, actions, Modifier.align(Alignment.TopEnd)) { onOpen ->
                     Box(
@@ -454,6 +465,30 @@ private fun MediaTile(
 @Composable
 private fun TileName(entry: FileEntry, style: androidx.compose.ui.text.TextStyle) =
     Text(entry.name, style = style, color = MaterialTheme.colorScheme.onSurface, maxLines = 1, overflow = TextOverflow.Ellipsis)
+
+/** A star that pops up over the picture and fades, again for every new [count]. */
+@Composable
+private fun StarBurst(count: Int, size: Dp) {
+    val scale = remember { Animatable(0f) }
+    val alpha = remember { Animatable(0f) }
+    LaunchedEffect(count) {
+        scale.snapTo(0.3f)
+        alpha.snapTo(1f)
+        scale.animateTo(1f, spring(dampingRatio = 0.45f, stiffness = Spring.StiffnessMedium))
+        alpha.animateTo(0f, tween(durationMillis = 220, delayMillis = 120))
+    }
+    if (alpha.value == 0f) return
+    Box(
+        Modifier.graphicsLayer { scaleX = scale.value; scaleY = scale.value; this.alpha = alpha.value },
+        contentAlignment = Alignment.Center
+    ) {
+        Icon(Icons.Filled.Star, null, Modifier.size(size + 8.dp), tint = Color.Black.copy(alpha = 0.45f))
+        Icon(Icons.Filled.Star, null, Modifier.size(size), tint = StarOverImage)
+    }
+}
+
+/** For dark ground in both themes. */
+private val StarOverImage = Color(0xFFF5B94A)
 
 /** White glyph on a dark disc, readable on any picture. */
 @Composable

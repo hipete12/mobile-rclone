@@ -1,6 +1,7 @@
 package com.mobilerclone.rclone
 
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
@@ -8,6 +9,7 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.add
 import kotlinx.serialization.json.boolean
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.decodeFromJsonElement
@@ -181,6 +183,26 @@ class NativeRcloneBackend : RcloneBackend {
                 put("path", path)
             }
         )
+
+    override suspend fun findFolders(remote: String, path: String, name: String, onSeen: (Int) -> Unit): List<String>? {
+        val started: Map<String, String> = call(
+            "find_folders",
+            buildJsonObject {
+                put("remote", remote)
+                put("path", path)
+                put("name", name)
+                putJsonArray("skip") { RcloneConfigHelper.run { listOf(MEDIA_CACHE_DIR_NAME, APP_DIR_NAME) }.forEach { add(it) } }
+            }
+        )
+        val id = started["id"].orEmpty().ifEmpty { return null }
+        // The core ends a search by itself when it isn't asked for any more.
+        while (true) {
+            val status: FolderSearchStatus = call("found_folders", buildJsonObject { put("id", id) })
+            onSeen(status.foldersSeen)
+            if (status.done) return status.folders
+            delay(200)
+        }
+    }
 
     override suspend fun stat(remote: String, path: String): FileEntry =
         call(

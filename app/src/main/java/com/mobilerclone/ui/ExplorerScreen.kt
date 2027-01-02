@@ -42,6 +42,7 @@ import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.unit.dp
 import com.mobilerclone.rclone.FileEntry
+import com.mobilerclone.rclone.RcloneConfigHelper
 import com.mobilerclone.ui.components.AppIconButton
 import com.mobilerclone.ui.components.AppIcons
 import com.mobilerclone.ui.components.AppMenu
@@ -58,8 +59,8 @@ import com.mobilerclone.ui.explorer.FileActions
 import com.mobilerclone.ui.explorer.FileGrid
 import com.mobilerclone.ui.explorer.FileList
 import com.mobilerclone.ui.explorer.FolderError
-import com.mobilerclone.ui.explorer.GridLayoutDialog
 import com.mobilerclone.ui.explorer.FolderScroll
+import com.mobilerclone.ui.explorer.GridLayoutDialog
 import com.mobilerclone.ui.explorer.LoadingBar
 import com.mobilerclone.ui.explorer.LoadingFolder
 import com.mobilerclone.ui.explorer.NameDialog
@@ -188,7 +189,10 @@ fun ExplorerScreen(
             state.tags.errors.values.firstOrNull()?.let {
                 Banner("Tags can't be used here", Tone.WARN, Modifier.padding(padding), message = it)
             }
-            SubfolderBanner(state, controller, mix, padding)
+            // With a filter it stays above the list.
+            if (state.tags.filter == null) {
+                SubfolderBanner(state, visible.size, controller, mix, { showTagFilter = true }, Modifier.padding(padding))
+            }
             ActivityBanners(state, controller, onOpenMediaCache = { showMediaCache = true }, padding)
         }
         val bannerPadding = PaddingValues(start = Dimens.gutter, end = Dimens.gutter, top = 8.dp, bottom = 4.dp)
@@ -198,10 +202,11 @@ fun ExplorerScreen(
             val listError = if (subfolders == null) loadError else subfolders.failed[state.currentPath]?.takeIf { state.entries.isEmpty() }
             val showsEntries = visible.isNotEmpty() && listError == null
             // Does not scroll away, and is there on the full screen too.
-            TagFilterBanner(
-                state, visible.count { !it.isDir }, controller, onChange = { showTagFilter = true },
-                Modifier.padding(start = Dimens.gutter, end = Dimens.gutter, top = 8.dp, bottom = 4.dp)
-            )
+            if (state.tags.filter != null) {
+                val above = Modifier.padding(start = Dimens.gutter, end = Dimens.gutter, top = 8.dp, bottom = 4.dp)
+                if (subfolders != null) SubfolderBanner(state, visible.size, controller, mix, { showTagFilter = true }, above)
+                else TagFilterBanner(state, visible.count { !it.isDir }, controller, onChange = { showTagFilter = true }, above)
+            }
             if (!fullScreen && !showsEntries) banners(bannerPadding)
             Box(Modifier.weight(1f)) {
                 when {
@@ -210,8 +215,10 @@ fun ExplorerScreen(
                             state.isLoadingFiles -> LoadingFolder()
                             permissionMissing -> PermissionNeeded(onRequestStoragePermission)
                             listError != null -> FolderError(listError) { controller.refreshCurrentDirectory() }
-                            subfolders?.isRunning == true -> LoadingFolder("Looking for pictures and videos…")
-                            state.tags.filter != null -> NoTaggedFiles { controller.tagging.setFilter(null) }
+                            subfolders?.isRunning == true -> LoadingFolder(
+                                if (state.tags.filter == null) "Looking for pictures and videos…" else "Looking for files with these tags…"
+                            )
+                            state.tags.filter != null -> NoTaggedFiles(subfolders != null) { controller.filterByTags(null, inSubfolders = false) }
                             state.searchQuery.isNotBlank() -> NoMatches(state.searchQuery) { controller.setSearchQuery("") }
                             subfolders != null -> NoPictures { controller.showSubfolders(false) }
                             else -> EmptyFolder(onPickUploadFiles)
@@ -276,10 +283,16 @@ fun ExplorerScreen(
     tagTargets?.let { TagDialog(it, state.tags, controller, onDismiss = { tagTargets = null }) }
 
     if (showTagFilter) {
-        TagFilterDialog(state.tags, onDismiss = { showTagFilter = false }, onApply = {
-            showTagFilter = false
-            controller.tagging.setFilter(it)
-        })
+        val hasSubfolders = state.subfolders != null || state.entries.any { it.isDir && !RcloneConfigHelper.isHiddenAppEntry(it) }
+        TagFilterDialog(
+            state.tags,
+            inSubfolders = if (hasSubfolders) state.subfolders != null else null,
+            onDismiss = { showTagFilter = false },
+            onApply = { filter, inSubfolders ->
+                showTagFilter = false
+                controller.filterByTags(filter, inSubfolders)
+            }
+        )
     }
 
     if (showGridLayout) {

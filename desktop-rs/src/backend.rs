@@ -3,6 +3,7 @@ use crate::models::{
     HandleInfo, InitResult, OAuthStartResult, OAuthWaitResult, RemoteInfo, SecuritySummary,
     StreamRegistration, StreamStatus, TransferJob, ValidationResult,
 };
+use crate::helpers::{APP_DIR_NAME, MEDIA_CACHE_DIR_NAME};
 use async_trait::async_trait;
 #[cfg(not(feature = "static-bridge"))]
 use libloading::{Library, Symbol};
@@ -12,8 +13,9 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use thiserror::Error;
 use tokio::sync::oneshot;
 
@@ -92,6 +94,19 @@ pub trait RcloneBackend: Send + Sync {
     ) -> BackendResult<usize>;
 
     async fn list(&self, remote: &str, path: &str) -> BackendResult<Vec<FileEntry>>;
+
+    /// All folders at and below `path` that have a file called `name`, found without listing them
+    /// one by one. `None` when the storage can't do that. `seen` is how many folders it has told
+    /// about so far. Folders of the app itself are left out.
+    async fn find_folders(
+        &self,
+        _remote: &str,
+        _path: &str,
+        _name: &str,
+        _seen: &AtomicUsize,
+    ) -> BackendResult<Option<Vec<String>>> {
+        Ok(None)
+    }
     async fn stat(&self, remote: &str, path: &str) -> BackendResult<FileEntry>;
     async fn read_text(&self, remote: &str, path: &str, max_bytes: i64) -> BackendResult<String>;
     async fn write_text(&self, remote: &str, path: &str, content: &str) -> BackendResult<()>;
@@ -503,6 +518,14 @@ impl FfiRcloneBackend {
     }
 }
 
+/// How far a search for folders is.
+#[derive(Deserialize)]
+struct FolderSearchStatus {
+    folders_seen: usize,
+    done: bool,
+    folders: Vec<String>,
+}
+
 #[async_trait]
 impl RcloneBackend for FfiRcloneBackend {
     async fn init(
@@ -664,6 +687,30 @@ impl RcloneBackend for FfiRcloneBackend {
     async fn list(&self, remote: &str, path: &str) -> BackendResult<Vec<FileEntry>> {
         self.call("list", json!({ "remote": remote, "path": path }))
             .await
+    }
+
+    async fn find_folders(
+        &self,
+        remote: &str,
+        path: &str,
+        name: &str,
+        seen: &AtomicUsize,
+    ) -> BackendResult<Option<Vec<String>>> {
+        let skip = [MEDIA_CACHE_DIR_NAME, APP_DIR_NAME];
+        let payload = json!({ "remote": remote, "path": path, "name": name, "skip": skip });
+        let started = self.call_raw("find_folders", payload).await?;
+        let Some(id) = started.get("id").and_then(Value::as_str).filter(|id| !id.is_empty()) else {
+            return Ok(None);
+        };
+        // The core ends a search by itself when it isn't asked for any more.
+        loop {
+            let status: FolderSearchStatus = self.call("found_folders", json!({ "id": id })).await?;
+            seen.store(status.folders_seen, Ordering::Relaxed);
+            if status.done {
+                return Ok(Some(status.folders));
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
     }
 
     async fn stat(&self, remote: &str, path: &str) -> BackendResult<FileEntry> {

@@ -20,8 +20,11 @@ data class TagFilter(
     /** Leaves out files that nobody has given a value. They count as 0 otherwise. */
     val onlyKnown: Boolean = false
 ) {
-    /** The tag, when that is all the filter asks for. */
-    val singleTag: String? get() = conditions.singleOrNull()?.takeIf { it.test == TagTest.Has }?.tag
+    /** The tags, when having them is all the filter asks for. */
+    val plainTags: List<String>? get() = conditions.map { it.tag }.takeIf { conditions.all { it.test == TagTest.Has } }
+
+    /** Whether files without any tags fit too. */
+    val fitsUntagged: Boolean get() = matches(null, "")
 
     /** [table] is the one of the folder the file is in. */
     fun matches(table: TagTable?, file: String): Boolean {
@@ -51,5 +54,9 @@ data class TagFilter(
 
     companion object {
         fun has(tag: String) = TagFilter(listOf(TagCondition(tag, TagTest.Has)))
+
+        /** Files with all of these tags, or with [any] of them. */
+        fun has(tags: List<String>, any: Boolean) =
+            TagFilter(tags.map { TagCondition(it, TagTest.Has) }, any = any && tags.size > 1)
     }
 }

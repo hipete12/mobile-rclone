@@ -260,6 +260,26 @@ object Scenarios {
             it.tagged(grid = true, filter = TagFilter.has("beach")).copy(isGridFullScreen = true)
         }, act = { waitForImages() }),
         Scenario("106_tags_filter", state = { it.tagged(filter = TagFilter.has("beach")) }, act = { tapMenu("Filter by tags") }),
+        Scenario("106b_tags_filter_several", state = { it.tagged() }, act = { tapMenu("Filter by tags"); tap("beach"); tap("家人 family"); tap("Any of them") }),
+        Scenario("106c_tags_filter_subfolders", state = { s ->
+            s.tagged().copy(tags = ListedTags(known = demoTags.known))
+        }, act = { tapMenu("Filter by tags") }),
+        Scenario("106d_tags_filter_typed", state = { it.inAlbum() }, act = { tapMenu("Filter by tags"); tap("Type a tag…") }),
+        Scenario("119a_double_tap", state = { it.inAlbum(grid = true) }, act = { waitForImages(); doubleTap("harbour.jpg", frames = 4) }),
+        Scenario("119b_double_tap", state = { it.inAlbum(grid = true) }, act = { waitForImages(); doubleTap("harbour.jpg", frames = 10) }),
+        Scenario("119c_double_tap", state = { it.inAlbum(grid = true) }, act = { waitForImages(); doubleTap("harbour.jpg", frames = 28) }),
+        Scenario("118_tag_search", state = { s ->
+            s.withSubfolders { it.copy(filter = TagFilter.has("beach"), seen = 312, isOnlyTagged = true) }
+                .let { it.copy(tags = it.tags.copy(filter = TagFilter.has("beach"))) }
+        }, act = { waitForImages() }),
+        Scenario("118b_tag_search_running", state = { s ->
+            s.withSubfolders { it.copy(filter = TagFilter.has("beach"), seen = 312, isRunning = true) }
+                .let { it.copy(entries = emptyList(), sortOrder = SortOrder.RANDOM, tags = it.tags.copy(filter = TagFilter.has("beach"))) }
+        }),
+        Scenario("118c_tag_search_none", state = { s ->
+            s.withSubfolders { it.copy(filter = TagFilter.has("beach"), seen = 312) }
+                .let { it.copy(entries = emptyList(), tags = it.tags.copy(filter = TagFilter.has("beach"))) }
+        }),
         Scenario("107_tags_filter_values", state = {
             it.tagged(
                 filter = TagFilter(listOf(TagCondition("beach", TagTest.Above(0.8)), TagCondition("blurry", TagTest.Below(0.3))))

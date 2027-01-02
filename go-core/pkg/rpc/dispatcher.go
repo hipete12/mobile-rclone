@@ -409,6 +409,28 @@ func (d *Dispatcher) dispatchInner(method string, payload []byte) (any, error) {
 		}
 		return eng.List(ctx, req.Remote, req.Path)
 
+	case "find_folders":
+		var req struct {
+			Remote string   `json:"remote"`
+			Path   string   `json:"path"`
+			Name   string   `json:"name"`
+			Skip   []string `json:"skip"`
+		}
+		if err := unmarshalPayload(payload, &req); err != nil {
+			return nil, err
+		}
+		id, err := eng.FindFolders(ctx, req.Remote, req.Path, req.Name, req.Skip)
+		return map[string]any{"id": id}, err
+
+	case "found_folders":
+		var req struct {
+			ID string `json:"id"`
+		}
+		if err := unmarshalPayload(payload, &req); err != nil {
+			return nil, err
+		}
+		return eng.FoundFolders(req.ID)
+
 	case "stat":
 		var req struct {
 			Remote string `json:"remote"`
