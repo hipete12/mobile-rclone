@@ -574,7 +574,7 @@ impl PriorityMediaCacheScheduler {
                 return;
             }
             st.stopped = false;
-            if (old.all_remotes, &old.locations) != (cfg.all_remotes, &cfg.locations) {
+            if old.locations != cfg.locations {
                 // Folders that were left out may be wanted now.
                 st.seen.clear();
                 st.drop_waiting(|t| !cfg.covers(&t.remote, &t.path));

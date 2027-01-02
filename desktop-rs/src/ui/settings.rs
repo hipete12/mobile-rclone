@@ -117,18 +117,17 @@ fn media_cache(
     }
     ui.add_space(SPACE_XS);
 
-    field(ui, "Where to cache", None, None, |ui| {
-        let options = [(true, "All online remotes"), (false, "Only the places I choose")];
-        segmented_fill(ui, &mut config.all_remotes, &options);
-    });
-    if !config.all_remotes {
-        let form = (&mut page.new_remote, &mut page.new_path);
-        places(ui, state, "cache", CACHED_PLACES, form, &mut config.locations);
-        if config.locations.is_empty() {
-            note(ui, Tone::Warn, "Nothing is chosen, so nothing new is cached.");
-        }
-        ui.add_space(SPACE_XS);
+    section_title(ui, "Folders that take part", None);
+    help_text(ui, "Only these are cached and looked through for duplicates, with everything in them.");
+    let form = (&mut page.new_remote, &mut page.new_path);
+    let before = config.locations.len();
+    places(ui, state, "cache", CACHED_PLACES, form, &mut config.locations);
+    // Choosing something also turns the cache on.
+    config.enabled |= config.locations.len() > before;
+    if config.enabled && config.locations.is_empty() {
+        note(ui, Tone::Warn, "Nothing is chosen yet, so nothing is cached.");
     }
+    ui.add_space(SPACE_XS);
 
     number_row(
         ui,
@@ -164,7 +163,7 @@ fn duplicates(ui: &mut Ui, state: &mut DesktopAppState, page: &mut SettingsPageS
         ui,
         &mut config.background,
         "Look for duplicates once a day",
-        Some("While the app is open and has nothing else to do. The Duplicates page also has a button."),
+        Some("In the folders you chose above, while the app is open and has nothing else to do. The Duplicates page also has a button."),
     );
     note(ui, Tone::Secure, "Files on this device are never compared or deleted.");
     ui.add_space(SPACE_XS);

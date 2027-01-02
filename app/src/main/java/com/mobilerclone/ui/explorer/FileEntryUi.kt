@@ -19,6 +19,7 @@ import androidx.compose.material.icons.outlined.FileDownload
 import androidx.compose.material.icons.outlined.FileOpen
 import androidx.compose.material.icons.outlined.HighQuality
 import androidx.compose.material.icons.outlined.Podcasts
+import androidx.compose.material.icons.outlined.PhotoLibrary
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.StarBorder
 import androidx.compose.material3.HorizontalDivider
@@ -31,6 +32,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.unit.dp
+import com.mobilerclone.cache.CacheLocation
 import com.mobilerclone.cache.MediaCacheManifest
 import com.mobilerclone.rclone.ClipboardMode
 import com.mobilerclone.rclone.FileEntry
@@ -208,6 +210,22 @@ internal fun ColumnScope.FileMenuItems(
             { close(); controller.refreshFolderCache(entry.path) },
             icon = Icons.Outlined.Refresh
         )
+    }
+    if (entry.isDir && !controller.state.value.isOnThisDevice) {
+        val state = controller.state.value
+        if (!state.cachesFolder(entry.path)) {
+            AppMenuItem(
+                "Cache this folder",
+                { close(); controller.chooseFolder(entry.path, true) },
+                icon = Icons.Outlined.PhotoLibrary
+            )
+        } else if (CacheLocation(state.currentRemote, entry.path).normalized() in state.mediaCacheConfig.locations) {
+            AppMenuItem(
+                "Stop caching this folder",
+                { close(); controller.chooseFolder(entry.path, false) },
+                icon = Icons.Outlined.PhotoLibrary
+            )
+        }
     }
     AppMenuItem(
         "Copy",

@@ -1,4 +1,6 @@
 use image::{ImageBuffer, Rgb};
+mod common;
+
 use mobile_rclone_desktop::backend::{FfiRcloneBackend, RcloneBackend};
 use mobile_rclone_desktop::helpers::{is_hidden_media_cache_folder, MEDIA_CACHE_DIR_NAME};
 use mobile_rclone_desktop::media_cache::{FolderMediaCacheManager, RustMediaCompressor};
@@ -405,13 +407,13 @@ async fn live_ffi_bridge_full_end_to_end_suite() {
         &paths.cache_dir,
         Some(paths.default_local_root.clone()),
     );
+    let chosen = ["local", "local_crypt", "sneaky_alias", "cloud_crypt"];
     let cache_cfg = MediaCacheConfig {
-        enabled: true,
         image_quality_percent: 65,
         image_algorithm: ImageCompressionAlgorithm::WebpLossy,
         image_max_dimension_px: 1200,
         video_algorithm: VideoCompressionAlgorithm::ThumbnailOnly,
-        ..Default::default()
+        ..common::cached(&chosen)
     };
 
     // Files on this device are never cached, whatever the remote is called.

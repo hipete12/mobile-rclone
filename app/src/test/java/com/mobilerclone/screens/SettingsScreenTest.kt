@@ -9,6 +9,7 @@ import androidx.compose.ui.test.performSemanticsAction
 import com.mobilerclone.JobHold
 import com.mobilerclone.JobSettings
 import com.mobilerclone.cache.CacheLocation
+import com.mobilerclone.cache.MediaCacheConfig
 import com.mobilerclone.cache.ImageCompressionAlgorithm
 import com.mobilerclone.rclone.TransferLimits
 import com.mobilerclone.ui.AppTab
@@ -127,20 +128,20 @@ class SettingsScreenTest {
 
     @Test
     fun `places to cache`() {
-        robot.tap("Only chosen places")
-        assertFalse(cache.allRemotes)
-        robot.tap("vault")
-        assertEquals(listOf(CacheLocation("vault")), cache.locations)
-        rule.onNode(hasText("Add folder")).assertIsNotEnabled()
+        assertEquals(MediaCacheConfig().normalized(), cache)
+        val whole = CacheLocation(state.onlineRemotes.first())
+        robot.tap("Add the whole remote")
+        assertTrue("choosing something turns it on", cache.enabled)
+        assertEquals(listOf(whole), cache.locations)
+        rule.onNode(hasText("Add the whole remote")).assertIsNotEnabled()
         robot.type("Folder", "/Pictures/2025/")
         robot.tap("Add folder")
-        val folder = CacheLocation(state.onlineRemotes.first(), "Pictures/2025")
-        assertEquals(listOf(CacheLocation("vault"), folder), cache.locations)
+        val folder = CacheLocation(whole.remote, "Pictures/2025")
+        assertEquals(listOf(whole, folder), cache.locations)
         robot.tap("Remove ${folder.remote}:/${folder.path}")
-        robot.tap("vault")
+        robot.tap("Remove All of ${whole.remote}")
         assertEquals(emptyList<CacheLocation>(), cache.locations)
-        robot.tap("All online remotes")
-        assertTrue(cache.allRemotes)
+        assertEquals(1, shown("Nothing is chosen yet"))
     }
 
     @Test
@@ -148,7 +149,6 @@ class SettingsScreenTest {
         robot.controller.openRemote("公司网盘", "Camera")
         robot.settle()
         robot.tap("Settings")
-        robot.tap("Only chosen places")
         robot.tap("Add the open folder")
         assertEquals(listOf(CacheLocation("公司网盘", "Camera")), cache.locations)
         assertEquals(0, shown("Add the open folder"))

@@ -538,16 +538,3 @@ fun AppChip(
         border = null
     )
 }
-
-/**
- * The switch of the picture viewer and the video player between the [small] copy in the media cache
- * and the original. It starts where the title of the bar above it does.
- */
-@OptIn(ExperimentalLayoutApi::class)
-@Composable
-fun CopySwitch(small: Boolean, onSwitch: (Boolean) -> Unit, modifier: Modifier = Modifier) {
-    FlowRow(modifier.padding(start = 56.dp, end = 4.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        AppChip("Small copy", small, { onSwitch(true) })
-        AppChip("Original", !small, { onSwitch(false) })
-    }
-}

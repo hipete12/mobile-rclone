@@ -8,7 +8,7 @@ use mobile_rclone_desktop::duplicates::{CompareError, DuplicateFinder, Which};
 use mobile_rclone_desktop::media_cache::{
     FolderMediaCacheManager, PriorityMediaCacheScheduler, RustMediaCompressor,
 };
-use mobile_rclone_desktop::models::{CryptSetupRequest, DuplicateConfig, MediaCacheConfig};
+use mobile_rclone_desktop::models::{CryptSetupRequest, DuplicateConfig};
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
@@ -48,7 +48,7 @@ async fn finds_compares_and_deletes_with_the_real_engine() {
     };
     backend.setup_crypt(&crypt).await.unwrap();
 
-    let cache = MediaCacheConfig { enabled: true, all_remotes: true, ..Default::default() };
+    let cache = common::cached(&["mem", "secret"]);
     let manager = Arc::new(FolderMediaCacheManager::new(
         backend.clone(),
         Arc::new(RustMediaCompressor),

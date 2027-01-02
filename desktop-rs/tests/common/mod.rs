@@ -119,6 +119,15 @@ pub fn guess_mime(name: &str) -> &'static str {
     }
 }
 
+/// The media cache with everything on these remotes.
+pub fn cached(remotes: &[&str]) -> mobile_rclone_desktop::models::MediaCacheConfig {
+    let mut config = mobile_rclone_desktop::models::MediaCacheConfig::default();
+    for remote in remotes {
+        config.add_place(mobile_rclone_desktop::models::CacheLocation::new(remote, ""));
+    }
+    config
+}
+
 pub struct FakeBackend {
     pub state: Mutex<InMemoryRemote>,
     /// Tracked uploads running now, and the most seen at once.

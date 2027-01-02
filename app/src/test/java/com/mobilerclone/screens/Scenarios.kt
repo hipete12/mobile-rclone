@@ -79,11 +79,11 @@ object Scenarios {
     private fun MainUiState.remotes() = copy(activeTab = AppTab.REMOTES)
 
     private val CHOSEN_PLACES = MediaCacheConfig(
-        enabled = true, allRemotes = false,
+        enabled = true,
         locations = listOf(CacheLocation("vault"), CacheLocation("gdrive", "Pictures/2025/A folder with quite a long name/Originals"))
     )
 
-    private fun MainUiState.settings(config: MediaCacheConfig = MediaCacheConfig(enabled = true)) =
+    private fun MainUiState.settings(config: MediaCacheConfig = MediaCacheConfig(enabled = true, locations = listOf(CacheLocation("公司网盘")))) =
         inAlbum().copy(activeTab = AppTab.SETTINGS, mediaCacheConfig = config)
 
     private fun MainUiState.transfers() = copy(
@@ -140,7 +140,7 @@ object Scenarios {
     }
 
     private fun busyExplorer(s: MainUiState) = s.inAlbum().copy(
-        mediaCacheConfig = MediaCacheConfig(enabled = true),
+        mediaCacheConfig = MediaCacheConfig(enabled = true, locations = listOf(CacheLocation("公司网盘"))),
         activeStream = StreamRegistration("t", "http://127.0.0.1:1/x", "video/mp4", 1, "Holiday clip 4K 60fps with a very long name.mp4"),
         clipboard = ClipboardState(ClipboardMode.COPY, listOf(ClipboardEntry("local", DemoData.root[4]))),
         folderCacheStatus = FolderCacheStatus(
@@ -183,7 +183,7 @@ object Scenarios {
         Scenario("75c_settings_mobile_data", state = { it.settings().copy(jobHold = JobHold.MOBILE_DATA) }, act = { scrollTo("Wait for Wi-Fi on mobile data") }),
         Scenario("17b_files_cached", state = {
             it.inAlbum().copy(
-                mediaCacheConfig = MediaCacheConfig(enabled = true),
+                mediaCacheConfig = MediaCacheConfig(enabled = true, locations = listOf(CacheLocation("公司网盘"))),
                 folderCacheStatus = FolderCacheStatus("公司网盘", "Camera", cachedItemCount = 8, totalOriginalBytes = 40_000_000, totalCachedBytes = 3_000_000),
                 uploadBatches = DemoData.batches.filter { batch -> batch.id == "b-paused" }
             )
@@ -196,6 +196,10 @@ object Scenarios {
         Scenario("22_menu_add", act = { tap("Create or upload") }),
         Scenario("23_menu_file", state = { it.inAlbum() }, act = { tap("Actions", 2) }),
         Scenario("24_menu_folder", act = { tap("Actions") }),
+        Scenario("24b_menu_folder_online", state = { it.inAlbum() }, act = { tap("Actions") }),
+        Scenario("24c_menu_folder_chosen", state = {
+            it.inAlbum().copy(mediaCacheConfig = MediaCacheConfig(enabled = true, locations = listOf(CacheLocation("公司网盘", "Camera/Edited"))))
+        }, act = { tap("Actions") }),
         Scenario("25_dialog_new_folder", act = { tap("Create or upload"); tap("New folder") }),
         Scenario("26_dialog_new_file", act = { tap("Create or upload"); tap("New note or text file") }),
         Scenario("27_dialog_rename", act = { scrollListTo("build.gradle.kts"); tap("Actions", 3); tap("Rename") }),
@@ -223,7 +227,7 @@ object Scenarios {
             busyExplorer(it).copy(
                 folderCacheStatus = null,
                 mediaCacheConfig = MediaCacheConfig(
-                    enabled = true, allRemotes = false,
+                    enabled = true,
                     locations = listOf(CacheLocation("vault"), CacheLocation("gdrive", "Pictures/2025/A folder with quite a long name/Originals"))
                 )
             )
@@ -240,10 +244,11 @@ object Scenarios {
         }),
         Scenario("37i_cache_other_folders", state = { s ->
             s.inAlbum().copy(
-                mediaCacheConfig = MediaCacheConfig(enabled = true),
+                mediaCacheConfig = MediaCacheConfig(enabled = true, locations = listOf(CacheLocation("公司网盘"))),
                 backgroundCacheStatus = BackgroundCacheStatus(true, processedFiles = 1204, totalFiles = 5310, elsewhere = true)
             )
         }),
+        Scenario("75d_settings_nothing_chosen", state = { it.settings(MediaCacheConfig(enabled = true)) }, act = { scrollTo("Files to convert at once") }),
         Scenario("38_dialog_media_cache_end", state = ::busyExplorer, act = {
             tapMenu("Media cache"); scrollTo("Show .img folders")
         }),
@@ -393,7 +398,7 @@ object Scenarios {
             type("Files to download at once, number", "200")
         }),
         Scenario("76_settings_cache", state = { it.settings() }, act = { scrollTo("Formats and quality…") }),
-        Scenario("76b_settings_places", state = { it.settings(CHOSEN_PLACES) }, act = { scrollTo("Add folder") }),
+        Scenario("76b_settings_places", state = { it.settings(CHOSEN_PLACES) }, act = { scrollTo("Files to convert at once") }),
         Scenario("77_settings_end", state = { it.settings() }, act = { scrollTo("Use the built-in video player") }),
         Scenario("78_settings_formats", state = { it.settings() }, act = { tap("Formats and quality…") }),
 
@@ -410,7 +415,7 @@ object Scenarios {
         Scenario("81_viewer_portrait", state = viewer(1), act = { waitForImages() }),
         Scenario("82_viewer_error", state = viewer(images.lastIndex), act = { waitForImages() }),
         Scenario("83_viewer_copies", state = { withCopies(viewer(4)(it)) }, act = { waitForImages() }),
-        Scenario("83b_viewer_originals", state = { withCopies(viewer(4)(it)) }, act = { tap("Original"); waitForImages() }),
+        Scenario("83b_viewer_originals", state = { withCopies(viewer(4)(it)) }, act = { tap("Original quality"); waitForImages() }),
 
         // Video player
         Scenario("85_video", state = video()),
@@ -421,7 +426,7 @@ object Scenarios {
             playback!!.run { positionMs = durationMs; playing = false; ended = true }
             settle()
         }),
-        Scenario("87_video_original", state = video(copy = true), act = { tap("Original"); playback!!.pause(); settle() }),
+        Scenario("87_video_original", state = video(copy = true), act = { tap("Original quality"); playback!!.pause(); settle() }),
         Scenario("88_video_error", state = video(), act = {
             playback!!.error = "The file may be damaged, or in a format that this phone can't play."
             settle()

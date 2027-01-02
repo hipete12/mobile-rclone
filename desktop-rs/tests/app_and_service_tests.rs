@@ -37,7 +37,7 @@ async fn the_app_and_the_service_share_settings_and_remotes() {
     }
     let pc = Computer::with_remote("cloud", &cloud);
     pc.ok(&["cache", "add", "cloud:Photos"]);
-    pc.ok(&["duplicates", "config", "--min-pictures", "3"]);
+    pc.ok(&["duplicates", "config", "--min-pictures", "3", "--daily", "on"]);
 
     let paths = pc.paths();
     let backend: Arc<dyn RcloneBackend> = Arc::new(FfiRcloneBackend::load(None).unwrap());

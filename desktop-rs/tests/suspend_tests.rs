@@ -4,7 +4,7 @@ mod common;
 
 use common::{encoded, FakeBackend};
 use mobile_rclone_desktop::media_cache::{FolderMediaCacheManager, RustMediaCompressor};
-use mobile_rclone_desktop::models::{DesktopTransferBatch, MediaCacheConfig, TransferBatchStatus as Status};
+use mobile_rclone_desktop::models::{DesktopTransferBatch, TransferBatchStatus as Status};
 use mobile_rclone_desktop::state::DesktopAppState;
 use mobile_rclone_desktop::thumbnail_cache::ThumbnailCache;
 use mobile_rclone_desktop::vault_seed::DesktopPaths;
@@ -134,7 +134,7 @@ fn suspending_is_kept_for_the_next_start_and_covers_all_jobs() {
     assert!(rig.app.jobs_suspended());
 
     // No copies are made of the pictures in the open folder.
-    let config = MediaCacheConfig { enabled: true, all_remotes: true, ..Default::default() };
+    let config = common::cached(&["cloud"]);
     rig.app.update_media_cache_config(config);
     let picture = encoded(7, 40, "a.png");
     rig.fake.state.lock().unwrap().put_file("cloud", "Photos/a.png", picture.clone(), 1_700_000_000_000);

@@ -574,6 +574,26 @@ impl CacheLocation {
                     .strip_prefix(self.path.as_str())
                     .is_some_and(|rest| rest.is_empty() || rest.starts_with('/')))
     }
+
+    /// Where this place is after a folder was moved or renamed. `None` when it isn't in there.
+    pub fn after_move(&self, from: &Self, to: &Self) -> Option<Self> {
+        if from.path.is_empty() || !from.contains(&self.remote, &self.path) {
+            return None;
+        }
+        Some(Self::new(&to.remote, &format!("{}{}", to.path, &self.path[from.path.len()..])))
+    }
+}
+
+/// Moves the places that are in a folder along with it. True when there were any.
+pub fn move_places(places: &mut [CacheLocation], from: &CacheLocation, to: &CacheLocation) -> bool {
+    let mut any = false;
+    for place in places {
+        if let Some(moved) = place.after_move(from, to) {
+            *place = moved;
+            any = true;
+        }
+    }
+    any
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -595,9 +615,8 @@ pub struct MediaCacheConfig {
     pub show_hidden_cache_folders: bool,
     #[serde(default = "default_true")]
     pub background_crawl_enabled: bool,
-    /// Caches every online remote. When off, only `locations` are cached.
-    #[serde(default = "default_true")]
-    pub all_remotes: bool,
+    /// The folders and remotes that take part, with everything in them. Nothing else is cached or
+    /// looked through for duplicates.
     #[serde(default)]
     pub locations: Vec<CacheLocation>,
     /// How many pictures and videos are converted at the same time.
@@ -624,7 +643,6 @@ impl Default for MediaCacheConfig {
             prefer_cached_videos: Some(false),
             show_hidden_cache_folders: false,
             background_crawl_enabled: true,
-            all_remotes: true,
             locations: Vec::new(),
             parallel_jobs: Self::DEFAULT_PARALLEL_JOBS,
         }
@@ -670,7 +688,6 @@ impl MediaCacheConfig {
             prefer_cached_videos: Some(self.prefers_copy(true)),
             show_hidden_cache_folders: self.show_hidden_cache_folders,
             background_crawl_enabled: self.background_crawl_enabled,
-            all_remotes: self.all_remotes,
             locations: {
                 let mut kept: Vec<CacheLocation> = Vec::new();
                 for l in &self.locations {
@@ -693,16 +710,12 @@ impl MediaCacheConfig {
         }
         for remote in online.iter().filter(|r| *r != LOCAL_REMOTE) {
             let mut outer: Vec<String> = Vec::new();
-            if self.all_remotes {
-                outer.push(String::new());
-            } else {
-                let mut chosen: Vec<&CacheLocation> =
-                    self.locations.iter().filter(|l| l.remote == *remote).collect();
-                chosen.sort_by_key(|l| l.path.len());
-                for l in chosen {
-                    if !outer.iter().any(|o| CacheLocation::new(remote, o).contains(remote, &l.path)) {
-                        outer.push(l.path.clone());
-                    }
+            let mut chosen: Vec<&CacheLocation> =
+                self.locations.iter().filter(|l| l.remote == *remote).collect();
+            chosen.sort_by_key(|l| l.path.len());
+            for l in chosen {
+                if !outer.iter().any(|o| CacheLocation::new(remote, o).contains(remote, &l.path)) {
+                    outer.push(l.path.clone());
                 }
             }
             if !outer.is_empty() {
@@ -716,8 +729,20 @@ impl MediaCacheConfig {
     /// `local` storage never is. Remotes that lead to local storage under another name are ruled
     /// out by `FolderMediaCacheManager`.
     pub fn covers(&self, remote: &str, path: &str) -> bool {
-        remote != LOCAL_REMOTE
-            && (self.all_remotes || self.locations.iter().any(|l| l.contains(remote, path)))
+        remote != LOCAL_REMOTE && self.locations.iter().any(|l| l.contains(remote, path))
+    }
+
+    /// Takes a folder or remote in. Choosing one also turns the cache on.
+    pub fn add_place(&mut self, place: CacheLocation) {
+        if !self.locations.contains(&place) {
+            self.locations.push(place);
+        }
+        self.enabled = true;
+    }
+
+    /// Whether anything takes part.
+    pub fn has_places(&self) -> bool {
+        self.enabled && !self.locations.is_empty()
     }
 
     pub fn max_video_source_bytes(&self) -> i64 {
@@ -1262,7 +1287,9 @@ fn default_parallel_files() -> usize {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DuplicateConfig {
-    /// Checks once a day while the app is open. Otherwise only when the user asks for it.
+    /// Checks once a day while the app is open. Otherwise only when the user asks for it. It has
+    /// another name in the file than in older versions, where it was on without being asked for.
+    #[serde(rename = "daily")]
     pub background: bool,
     /// Folders with fewer pictures are left out.
     pub min_images: usize,
@@ -1274,7 +1301,7 @@ pub struct DuplicateConfig {
 
 impl Default for DuplicateConfig {
     fn default() -> Self {
-        Self { background: true, min_images: 15, min_percent: 80, excluded: Vec::new() }
+        Self { background: false, min_images: 15, min_percent: 80, excluded: Vec::new() }
     }
 }
 

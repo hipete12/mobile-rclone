@@ -235,13 +235,9 @@ impl Worker {
                 self.scheduler.look_through(remote, path);
                 count += 1;
             }
-            let missing: Vec<String> = match &self.settings.media_cache_config {
-                config if config.all_remotes || !config.enabled => Vec::new(),
-                config => {
-                    let unknown = config.locations.iter().filter(|l| !self.online.contains(&l.remote));
-                    unknown.map(show_place).collect()
-                }
-            };
+            let config = &self.settings.media_cache_config;
+            let unknown = config.locations.iter().filter(|l| config.enabled && !self.online.contains(&l.remote));
+            let missing: Vec<String> = unknown.map(show_place).collect();
             for place in missing {
                 self.add_problem(format!("{place} can't be cached, because there is no such online remote"));
             }
@@ -337,10 +333,7 @@ impl Worker {
         let status = &mut self.status;
         status.suspended = self.settings.suspend_jobs;
         status.caching = config.enabled;
-        status.places = match config.all_remotes {
-            true => self.online.iter().map(|r| format!("{r}:")).collect(),
-            false => config.locations.iter().map(show_place).collect(),
-        };
+        status.places = config.locations.iter().map(show_place).collect();
         status.busy = self.look.is_some();
         (status.scanning, status.processed, status.total) =
             (cache.is_scanning, cache.processed_files, cache.total_files);

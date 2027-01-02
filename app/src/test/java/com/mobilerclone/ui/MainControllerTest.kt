@@ -1,5 +1,6 @@
 package com.mobilerclone.ui
 
+import com.mobilerclone.cache.CacheLocation
 import com.mobilerclone.cache.CachedMediaEntry
 import com.mobilerclone.cache.MediaCacheConfig
 import com.mobilerclone.cache.MediaCacheManifest
@@ -368,6 +369,43 @@ class FakeRcloneBackend : RcloneBackend {
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class MainControllerTest {
+    @Test
+    fun chosenFoldersTakePartAndStayChosenWhenTheyAreRenamedOrMoved() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val fake = FakeRcloneBackend()
+        fake.configs["drive"] = linkedMapOf("type" to "drive")
+        fake.files["drive"] = linkedMapOf("Trip" to null, "Trip/day 1" to null, "Old" to null)
+        var saved = MediaCacheConfig()
+        val controller = MainController(fake, dispatcher = dispatcher, onMediaCacheConfigChanged = { saved = it })
+        controller.start()
+        advanceUntilIdle()
+        controller.openRemote("drive")
+        advanceUntilIdle()
+        fun state() = controller.state.value
+        fun entry(name: String) = state().entries.first { it.name == name }
+        assertFalse(state().cachesFolder("Trip"))
+
+        controller.chooseFolder("Trip/day 1", true)
+        controller.chooseFolder("Trip/day 1", true)
+        assertEquals(listOf(CacheLocation("drive", "Trip/day 1")), saved.locations)
+        assertTrue(state().cachesFolder("Trip/day 1/x") && !state().cachesFolder("Trip") && !state().cachesFolder("Old"))
+
+        controller.renameEntry(entry("Trip"), "Oslo")
+        advanceUntilIdle()
+        assertEquals(listOf(CacheLocation("drive", "Oslo/day 1")), saved.locations)
+
+        controller.copySelectionToClipboard(ClipboardMode.CUT, entry("Oslo"))
+        controller.openRemote("drive", "Old")
+        advanceUntilIdle()
+        controller.pasteClipboardHere()
+        advanceUntilIdle()
+        assertEquals(listOf(CacheLocation("drive", "Old/Oslo/day 1")), saved.locations)
+
+        controller.chooseFolder("Old/Oslo/day 1", false)
+        assertEquals(emptyList<CacheLocation>(), saved.locations)
+        controller.dispose()
+    }
+
     @Test
     fun theAppStartsWithTheRemoteThatWasOpenLast() = runTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
@@ -832,6 +870,7 @@ class MainControllerTest {
                 mediaCacheManager = cacheMgr,
                 initialMediaCacheConfig = com.mobilerclone.cache.MediaCacheConfig(
                     enabled = true,
+                    locations = listOf(CacheLocation("cloud")),
                     preferCachedWhenOpening = true,
                     showHiddenCacheFolders = false
                 ),

@@ -47,6 +47,13 @@ data class CacheLocation(val remote: String, val path: String = "") {
         return root.isEmpty() || folder == root || folder.startsWith("$root/")
     }
 
+    /** Where this place is after [from] was moved or renamed to [to]. */
+    fun afterMove(from: CacheLocation, to: CacheLocation): CacheLocation {
+        val old = cleanPath(from.path)
+        if (old.isEmpty() || !from.contains(remote, path)) return this
+        return CacheLocation(to.remote, cleanPath(to.path) + cleanPath(path).removePrefix(old))
+    }
+
     private fun cleanPath(path: String) = path.trim('/')
 }
 
@@ -69,8 +76,7 @@ data class MediaCacheConfig(
     val preferCachedVideos: Boolean? = null,
     val showHiddenCacheFolders: Boolean = false,
     val backgroundCrawlEnabled: Boolean = true,
-    /** Cache on every online remote. Otherwise only in [locations]. */
-    val allRemotes: Boolean = true,
+    /** The folders and remotes that take part, with everything in them. Nothing else is cached. */
     val locations: List<CacheLocation> = emptyList(),
     /** How many pictures and videos are converted at the same time. */
     val parallelJobs: Int = DEFAULT_PARALLEL_JOBS
@@ -79,7 +85,12 @@ data class MediaCacheConfig(
     fun caches(remote: String, path: String): Boolean = enabled && covers(remote, path)
 
     fun covers(remote: String, path: String): Boolean =
-        remote != LOCAL_REMOTE && (allRemotes || locations.any { it.contains(remote, path) })
+        remote != LOCAL_REMOTE && locations.any { it.contains(remote, path) }
+
+    /** Takes folders or remotes in. Choosing one also turns the cache on. */
+    fun withPlace(place: CacheLocation) = copy(enabled = true, locations = (locations + place).distinct())
+
+    fun withoutPlace(place: CacheLocation) = copy(locations = locations - place)
 
     /** Whether pictures, or videos, open as their small copy where there is one. */
     fun prefersCopy(video: Boolean): Boolean =

@@ -15,7 +15,7 @@ use crate::models::{
     EditorDocument, EntropyEstimate, ExplorerViewMode, FileEntry, FolderCacheStatus,
     GeneratedSecret, GridViewConfig, ImageViewerState, MediaCacheConfig, MediaCacheManifest,
     OpenStrategy, ProgressDetailTarget, RemoteInfo, SecuritySummary, SortOrder,
-    StreamRegistration, StreamStatus, ThemeMode, TransferBatchDirection, TransferBatchItemStatus,
+    move_places, StreamRegistration, StreamStatus, ThemeMode, TransferBatchDirection, TransferBatchItemStatus,
     TransferBatchStatus, TransferJob, ValidationResult, LOCAL_REMOTE, MAX_PARALLEL_FILES,
 };
 use crate::tags::{is_tags_file, FileMove, HostTags, TagKeeper, TagTable, TAGS_FILE_NAME};
@@ -50,6 +50,10 @@ pub enum AppMessage {
         /// Size and time of the file that was read.
         file: Option<(i64, i64)>,
         result: Result<TagTable, String>,
+    },
+    FolderMoved {
+        from: CacheLocation,
+        to: CacheLocation,
     },
     TagsSaved {
         remote: String,
@@ -510,6 +514,16 @@ pub struct DesktopAppState {
     // Repaint hook for GUI mode
     pub on_notify: Option<Arc<dyn Fn() + Send + Sync>>,
     notify_slot: Arc<StdMutex<Option<Arc<dyn Fn() + Send + Sync>>>>,
+}
+
+fn folder_moved(
+    tx: &mpsc::UnboundedSender<AppMessage>,
+    notify: &Option<Arc<dyn Fn() + Send + Sync>>,
+    from: (&str, &str),
+    to: (&str, &str),
+) {
+    let (from, to) = (CacheLocation::new(from.0, from.1), CacheLocation::new(to.0, to.1));
+    DesktopAppState::emit_from(tx, notify, AppMessage::FolderMoved { from, to });
 }
 
 /// What applies to all batches. It is read all the time, so that changes apply right away.
@@ -1174,6 +1188,7 @@ impl DesktopAppState {
                         self.take_tags(&folder, file, result);
                     }
                 }
+                AppMessage::FolderMoved { from, to } => self.on_folder_moved(&from, &to),
                 AppMessage::TagsSaved { remote, folder, result } => {
                     self.on_tags_saved(&remote, &folder, result)
                 }
@@ -1613,6 +1628,34 @@ impl DesktopAppState {
         self.active_grid_thumb_keys.clear();
     }
 
+    /// Has a folder of the current remote take part in the media cache and the check for
+    /// duplicates, with everything in it, or not any more.
+    pub fn choose_folder(&mut self, path: &str, take_part: bool) {
+        let place = CacheLocation::new(&self.current_remote, path);
+        let name = path.rsplit('/').next().unwrap_or(path);
+        let mut config = self.media_cache_config.clone();
+        self.status_message = Some(if take_part {
+            config.add_place(place);
+            format!("{name} is cached from now on. Copies are made when you open it")
+        } else {
+            config.locations.retain(|l| *l != place);
+            format!("{name} isn't cached any more. Copies that are there stay")
+        });
+        self.update_media_cache_config(config);
+    }
+
+    /// Folders that were chosen or left out stay so under their new name.
+    fn on_folder_moved(&mut self, from: &CacheLocation, to: &CacheLocation) {
+        let mut cache = self.media_cache_config.clone();
+        if move_places(&mut cache.locations, from, to) {
+            self.update_media_cache_config(cache);
+        }
+        let mut duplicates = self.duplicate_config.clone();
+        if move_places(&mut duplicates.excluded, from, to) {
+            self.set_duplicate_config(duplicates);
+        }
+    }
+
     pub fn update_media_cache_config(&mut self, config: MediaCacheConfig) {
         self.media_cache_config = config.normalized();
         self.persist_settings();
@@ -2022,6 +2065,9 @@ impl DesktopAppState {
                     tagged.retain(|file| file.from.1 != entry.path);
                 }
                 keeper.restore(replaced).await;
+                if result.is_ok() && entry.is_dir {
+                    folder_moved(&tx, &notify, (&remote, &entry.path), (&remote, &new_path));
+                }
                 match result {
                     // Moving it back would take along what was there before.
                     Ok(()) if is_taken(&there, &entry.name) => merged += 1,
@@ -2115,7 +2161,9 @@ impl DesktopAppState {
                         {
                             Ok(()) => {
                                 restored += 1;
-                                if !is_dir {
+                                if is_dir {
+                                    folder_moved(&tx, &notify, (&dst_remote, &dst_path), (&src_remote, &src_path));
+                                } else {
                                     let (from, to) = ((dst_remote, dst_path), (src_remote, src_path));
                                     tagged.push(FileMove { from, to });
                                 }
@@ -2164,7 +2212,9 @@ impl DesktopAppState {
                     is_dir,
                 } => match backend.rename(&remote, &new_path, &old_path, is_dir).await {
                     Ok(()) => {
-                        if !is_dir {
+                        if is_dir {
+                            folder_moved(&tx, &notify, (&remote, &new_path), (&remote, &old_path));
+                        } else {
                             let (from, to) = ((remote.clone(), new_path), (remote, old_path.clone()));
                             tagged.push(FileMove { from, to });
                         }
@@ -2335,7 +2385,10 @@ impl DesktopAppState {
                 if is_done && !is_cut && file.from.0 == "local" {
                     scheduler.add_uploaded_from_storage(&file.from.1, &dst_remote, &file.to.1).await;
                 }
-                if is_done && !is_dir {
+                if is_done && is_dir && is_cut {
+                    let (from, to) = (&file.from, &file.to);
+                    folder_moved(&tx, &notify, (&from.0, &from.1), (&to.0, &to.1));
+                } else if is_done && !is_dir {
                     tagged.push(file);
                 }
             }
@@ -2670,6 +2723,9 @@ impl DesktopAppState {
                         &notify,
                         AppMessage::Status(format!("Renamed to {} (Ctrl+Z to undo)", label)),
                     );
+                    if entry.is_dir {
+                        folder_moved(&tx, &notify, (&remote, &old_path), (&remote, &new_path));
+                    }
                     Self::emit_from(&tx, &notify, AppMessage::RefreshDirectory);
                     if entry.is_dir {
                         duplicates.forget_if_gone(vec![(remote, old_path)]).await;

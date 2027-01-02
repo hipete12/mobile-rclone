@@ -152,12 +152,10 @@ private fun MediaCache(state: MainUiState, controller: MainController, onOpenFor
             supporting = backgroundText(state.backgroundCacheStatus)
         )
     }
-    FieldFrame("Where to cache") {
+    FieldFrame("Folders that take part") {
         Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
-            CachePlaces(config, state.onlineRemotes, onChange = { changed -> change { it.copy(allRemotes = changed.allRemotes, locations = changed.locations) } })
-            if (!config.allRemotes) {
-                AddPlace(state, config.locations) { place -> change { it.copy(locations = it.locations + place) } }
-            }
+            CachePlaces(config, onChange = { changed -> change { it.copy(enabled = changed.enabled, locations = changed.locations) } })
+            AddPlace(state, config.locations) { place -> change { it.withPlace(place) } }
         }
     }
     SavedNumberRow(
@@ -213,12 +211,12 @@ private fun AddPlace(state: MainUiState, places: List<CacheLocation>, onAdd: (Ca
         value = path,
         onValueChange = { path = it },
         placeholder = "Pictures/2025",
-        help = "The folder and everything in it."
+        help = "With everything in it. Leave it empty for the whole remote."
     )
     TonalButton(
-        "Add folder",
+        if (place.path.isEmpty()) "Add the whole remote" else "Add folder",
         { onAdd(place); path = "" },
-        enabled = place.path.isNotEmpty() && place !in places,
+        enabled = place !in places,
         icon = Icons.Outlined.Add
     )
 }

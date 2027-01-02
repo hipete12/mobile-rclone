@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.HighQuality
 import androidx.compose.material.icons.outlined.MoreVert
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
@@ -41,7 +42,8 @@ import com.mobilerclone.ui.theme.Dimens
 
 /**
  * An action of [AppTopBar]. [label] is its accessibility label and its text when it moves into the
- * overflow menu. With [alwaysInMenu] it never takes room in the bar.
+ * overflow menu. With [alwaysInMenu] it never takes room in the bar. A short [text] is shown in the
+ * bar instead of the icon.
  */
 data class BarAction(
     val icon: ImageVector,
@@ -51,7 +53,16 @@ data class BarAction(
     val selected: Boolean = false,
     val danger: Boolean = false,
     val alwaysInMenu: Boolean = false,
-    val tint: Color? = null
+    val tint: Color? = null,
+    val text: String? = null
+)
+
+/**
+ * Switches the picture viewer and the video player from the small copies in the media cache to the
+ * originals and back. It is lit while [original] files are shown.
+ */
+fun resolutionAction(original: Boolean, onSwitch: (original: Boolean) -> Unit) = BarAction(
+    Icons.Outlined.HighQuality, "Original quality", { onSwitch(!original) }, selected = original, text = "Res"
 )
 
 /** The insets a bar at the top of a full-size window has to stay clear of. */
@@ -114,6 +125,7 @@ fun AppTopBar(
                         onClick = action.onClick,
                         enabled = action.enabled,
                         selected = action.selected,
+                        text = action.text,
                         tint = action.tint ?: if (action.danger && action.enabled) MaterialTheme.colorScheme.error else Color.Unspecified
                     )
                 }

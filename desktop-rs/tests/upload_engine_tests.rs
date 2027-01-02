@@ -113,9 +113,8 @@ fn every_kind_of_upload_uses_the_files_on_this_device() {
         manager,
     );
     app.update_media_cache_config(MediaCacheConfig {
-        enabled: true,
         background_crawl_enabled: false,
-        ..Default::default()
+        ..common::cached(&["mem", "secret"])
     });
 
     let root = std::fs::canonicalize(&storage).unwrap();

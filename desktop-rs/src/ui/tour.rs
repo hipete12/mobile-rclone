@@ -275,7 +275,7 @@ const STATE_STEPS: &[Step] = &[
             size: 7_340_032,
             file_name: "Quarterly all-hands recording with live captions and speaker notes 2026-12.mp4".into(),
         });
-        app.state.media_cache_config.enabled = true;
+        app.state.media_cache_config.add_place(CacheLocation::new("gdrive-personal", "Pictures"));
         app.state.folder_cache_status = Some(FolderCacheStatus {
             is_syncing: true,
             processed_count: 14,
@@ -464,6 +464,18 @@ const STATE_STEPS: &[Step] = &[
         app.state.active_tab = AppTab::Settings;
         true
     }),
+    Step::new("80e_settings_nothing_chosen.png", |app| {
+        app.state.remotes = many_remotes();
+        app.state.active_tab = AppTab::Settings;
+        app.state.media_cache_config.enabled = true;
+        true
+    }),
+    Step::new("80f_duplicates_nothing_chosen.png", |app| {
+        app.state.remotes = many_remotes();
+        app.state.active_tab = AppTab::Duplicates;
+        app.state.media_cache_config.enabled = true;
+        true
+    }),
     Step::new("80c_settings_suspended.png", |app| {
         app.state.active_tab = AppTab::Settings;
         app.state.suspend_jobs(true);
@@ -494,7 +506,6 @@ const STATE_STEPS: &[Step] = &[
         app.state.current_path = "Family/Summer 2025".into();
         app.state.media_cache_config = MediaCacheConfig {
             enabled: true,
-            all_remotes: false,
             locations: vec![
                 CacheLocation::new("minio-homelab", ""),
                 CacheLocation::new("gdrive-personal", "Pictures/2025"),
@@ -512,7 +523,6 @@ const STATE_STEPS: &[Step] = &[
         true
     }),
     Step::new("82_media_cache_chosen_places.png", |app| {
-        app.state.media_cache_config.all_remotes = false;
         app.state.current_remote = "gdrive-personal".into();
         app.explorer_dialogs.open_media_cache(&app.state.media_cache_config);
         true
@@ -757,7 +767,7 @@ const STATE_STEPS: &[Step] = &[
     }),
     Step::new("67_duplicates_none.png", |app| {
         app.state.remotes = many_remotes();
-        app.state.media_cache_config.enabled = true;
+        app.state.media_cache_config.add_place(CacheLocation::new("gdrive-personal", "Pictures"));
         app.state.active_tab = AppTab::Duplicates;
         app.state.duplicates.show(Default::default());
         true
@@ -830,7 +840,7 @@ fn show_duplicates(app: &mut DesktopApp, running: Option<CheckStep>) -> bool {
         DuplicateGroup { remote: "gdrive-personal".into(), folders, pairs }
     });
     app.state.remotes = many_remotes();
-    app.state.media_cache_config.enabled = true;
+    app.state.media_cache_config.add_place(CacheLocation::new("gdrive-personal", "Pictures"));
     app.state.active_tab = AppTab::Duplicates;
     app.state.duplicates.show(DuplicateView {
         groups: groups.into(),
@@ -929,7 +939,7 @@ fn set_clipboard(app: &mut DesktopApp, mode: ClipboardMode) {
 
 /// The open folder with a finished media cache.
 fn inject_cached_folder(app: &mut DesktopApp) {
-    app.state.media_cache_config.enabled = true;
+    app.state.media_cache_config.add_place(CacheLocation::new("gdrive-personal", "Pictures"));
     app.state.folder_cache_status = Some(FolderCacheStatus {
         cached_item_count: 6,
         total_original_bytes: 48 * MB,

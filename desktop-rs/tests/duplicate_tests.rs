@@ -27,7 +27,7 @@ struct Fixture {
 }
 
 fn cache_config() -> MediaCacheConfig {
-    MediaCacheConfig { enabled: true, all_remotes: true, ..Default::default() }
+    common::cached(&["cloud"])
 }
 
 fn config() -> DuplicateConfig {
@@ -433,8 +433,25 @@ async fn waits_and_stops_when_told_to() {
     finder.set_waiting(false, false);
     assert!(done(&finder).await.outdated);
     assert!(!check(&finder).await.outdated);
-    // Files on this device never take part.
-    finder.set_cache_config(MediaCacheConfig { enabled: false, ..cache_config() });
+    // Only folders that take part are listed and looked through, on both sides of a pair.
+    let only = |paths: &[&str]| {
+        let locations = paths.iter().map(|path| CacheLocation::new("cloud", path)).collect();
+        MediaCacheConfig { locations, ..cache_config() }
+    };
+    let pair = finder.view().groups[0].pairs[0].clone();
+    finder.set_cache_config(only(&[&pair.left]));
+    assert!(finder.view().groups.is_empty());
+    finder.set_cache_config(only(&[&pair.left, &pair.right]));
+    assert_eq!(finder.view().groups.len(), 1);
+    finder.set_cache_config(only(&[&pair.left]));
+    f.backend.listed.lock().unwrap().clear();
+    assert!(check(&finder).await.groups.is_empty());
+    let listed = f.backend.listed.lock().unwrap().clone();
+    assert!(listed.iter().all(|path| path.starts_with(&pair.left)), "{listed:?}");
+    finder.set_cache_config(only(&[]));
+    f.backend.listed.lock().unwrap().clear();
+    check(&finder).await;
+    assert!(f.backend.listed.lock().unwrap().is_empty(), "nothing is chosen");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -443,7 +460,7 @@ async fn the_daily_check_waits_for_the_media_cache_and_can_be_off() {
     two_copies(&f).await;
     let off = f.finder(DuplicateConfig { background: false, ..config() });
     off.check_daily(Duration::from_millis(20));
-    let finder = f.finder(config());
+    let finder = f.finder(DuplicateConfig { background: true, ..config() });
     finder.set_waiting(false, true);
     finder.check_daily(Duration::from_millis(20));
     tokio::time::sleep(Duration::from_millis(300)).await;
@@ -574,6 +591,6 @@ async fn the_settings_are_saved_and_folders_can_be_left_out() {
     assert_eq!((saved.min_images, saved.min_percent), (4, 80));
     assert!(saved.excludes("cloud", "Private/2020") && !saved.excludes("cloud", "Private2"));
     let defaults = DuplicateConfig::default();
-    assert!(defaults.background);
+    assert!(!defaults.background, "has to be asked for");
     assert_eq!((defaults.min_images, defaults.min_percent), (15, 80));
 }

@@ -14,7 +14,7 @@ use crate::media_cache::{
     is_missing_error, is_same_or_below, now_millis, FolderMediaCacheManager, FolderPrints,
     PriorityMediaCacheScheduler,
 };
-use crate::models::{CacheLocation, DuplicateConfig, FileEntry, MediaCacheConfig};
+use crate::models::{CacheLocation, DesktopSettings, DuplicateConfig, FileEntry, MediaCacheConfig};
 use crate::vault_seed::replace_private_file;
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use serde::{Deserialize, Serialize};
@@ -660,6 +660,9 @@ impl State {
             && !self.found.kept.contains(&pair.key())
             && !self.config.excludes(&pair.remote, &pair.left)
             && !self.config.excludes(&pair.remote, &pair.right)
+            && self.cache.enabled
+            && self.cache.covers(&pair.remote, &pair.left)
+            && self.cache.covers(&pair.remote, &pair.right)
             && self.remotes.as_ref().is_none_or(|known| known.contains(&pair.remote))
     }
 
@@ -1073,10 +1076,11 @@ impl Shared {
 }
 
 /// What was found last, as it is saved in `dir`.
-pub fn list_found(dir: &std::path::Path, config: &DuplicateConfig) -> DuplicateView {
+pub fn list_found(dir: &std::path::Path, settings: &DesktopSettings) -> DuplicateView {
     let raw = std::fs::read(dir.join("found.json")).unwrap_or_default();
     let found = serde_json::from_slice(&raw).unwrap_or_default();
-    State { config: config.normalized(), found, ..Default::default() }.make_view()
+    let (config, cache) = (settings.duplicates.normalized(), settings.media_cache_config.clone());
+    State { config, cache, found, ..Default::default() }.make_view()
 }
 
 /// Looks for folders with the same pictures and remembers what it found.
@@ -1194,7 +1198,7 @@ impl DuplicateFinder {
     }
 
     pub fn set_cache_config(&self, cache: MediaCacheConfig) {
-        self.shared.state.lock().unwrap().cache = cache;
+        self.shared.update(|st| st.cache = cache);
     }
 
     pub fn set_waiting(&self, paused: bool, cache_busy: bool) {

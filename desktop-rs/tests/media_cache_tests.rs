@@ -177,10 +177,9 @@ async fn folder_media_cache_diff_lifecycle_gc_and_guards() {
         None,
     );
     let cfg = MediaCacheConfig {
-        enabled: true,
         image_quality_percent: 65,
         image_algorithm: ImageCompressionAlgorithm::WebpLossy,
-        ..Default::default()
+        ..common::cached(&["cloud"])
     };
 
     // 1. Docs-only folder must NEVER create `.img`
@@ -271,10 +270,9 @@ async fn oversized_video_uses_http_stream_poster_without_full_download_and_read_
         is_dir: false,
     };
     let cfg = MediaCacheConfig {
-        enabled: true,
         video_algorithm: VideoCompressionAlgorithm::H264Avc,
         max_video_source_size_mb: 10,
-        ..Default::default()
+        ..common::cached(&["cloud", "ro_remote"])
     };
 
     let status = mgr
@@ -478,10 +476,9 @@ async fn priority_scheduler_preempts_for_open_folder_resumes_visited_and_crawls_
     let comp_clone = Arc::clone(&completion_order);
 
     let cfg = MediaCacheConfig {
-        enabled: true,
         background_crawl_enabled: true,
         parallel_jobs: 1,
-        ..Default::default()
+        ..common::cached(&["cloud"])
     };
 
     let scheduler = PriorityMediaCacheScheduler::new(
@@ -572,8 +569,7 @@ async fn enabling_media_cache_reuses_existing_img_and_on_demand_cache() {
         None,
     );
     let cfg = MediaCacheConfig {
-        enabled: true,
-        ..Default::default()
+        ..common::cached(&["cloud"])
     };
 
     // 1. On-demand single image cache (used by Image Viewer sequential strip)
@@ -678,12 +674,13 @@ async fn load_existing_manifest_fast_populates_without_auto_sync() {
 
 #[test]
 fn cache_places_cover_whole_remotes_or_folders_but_never_local() {
-    let everywhere = MediaCacheConfig::default();
+    let default = MediaCacheConfig::default();
+    assert!(!default.enabled && !default.has_places() && !default.covers("cloud", ""));
+    let everywhere = common::cached(&["cloud", "local"]);
     assert!(everywhere.covers("cloud", "") && everywhere.covers("cloud", "a/b"));
     assert!(!everywhere.covers("local", "") && !everywhere.covers("local", "Pictures"));
 
     let chosen = MediaCacheConfig {
-        all_remotes: false,
         locations: vec![
             CacheLocation::new("photos", ""),
             CacheLocation::new("cloud", "/Albums/2025/"),
@@ -700,11 +697,16 @@ fn cache_places_cover_whole_remotes_or_folders_but_never_local() {
     assert!(!chosen.covers("cloud", "Albums/2025-old"));
     assert!(!chosen.covers("local", "Pictures") && !chosen.covers("other", ""));
 
-    // Settings saved by an older version keep caching every online remote.
-    let mut old = serde_json::to_value(&everywhere).unwrap();
-    old.as_object_mut().unwrap().remove("all_remotes");
-    old.as_object_mut().unwrap().remove("locations");
-    assert_eq!(serde_json::from_value::<MediaCacheConfig>(old).unwrap(), everywhere);
+    // Older versions cached every online remote when nothing was chosen. That has to be asked for.
+    let old = |locations: &str| {
+        let mut saved = serde_json::to_value(MediaCacheConfig { enabled: true, ..Default::default() }).unwrap();
+        saved["all_remotes"] = true.into();
+        saved["locations"] = serde_json::from_str(locations).unwrap();
+        serde_json::from_value::<MediaCacheConfig>(saved).unwrap()
+    };
+    assert!(!old("[]").has_places() && !old("[]").covers("cloud", "Albums"));
+    let kept = old(r#"[{"remote": "cloud", "path": "Albums"}]"#);
+    assert!(kept.has_places() && kept.covers("cloud", "Albums/2025") && !kept.covers("cloud", ""));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -726,7 +728,6 @@ async fn scheduler_caches_only_the_chosen_folder_below_an_open_one() {
     ));
     let cfg = MediaCacheConfig {
         enabled: true,
-        all_remotes: false,
         locations: vec![CacheLocation::new("cloud", "yes")],
         ..Default::default()
     };
@@ -762,7 +763,7 @@ async fn scheduler_caches_only_the_chosen_folder_below_an_open_one() {
     assert!(!cached("") && !cached("no/"));
 
     // Choosing every remote takes effect at once.
-    scheduler.update_config(MediaCacheConfig { all_remotes: true, ..cfg });
+    scheduler.update_config(MediaCacheConfig { locations: vec![CacheLocation::new("cloud", "")], ..cfg });
     scheduler.open_folder("cloud", "", &root, false);
     wait_for("").await;
     wait_for("no/").await;
@@ -971,7 +972,7 @@ impl CacheRig {
 }
 
 fn caching() -> MediaCacheConfig {
-    MediaCacheConfig { enabled: true, ..Default::default() }
+    common::cached(&["cloud"])
 }
 
 fn numbered(folder: &str, count: usize) -> Vec<String> {
@@ -1397,7 +1398,7 @@ async fn copies_of_uploads_come_from_the_file_on_this_device() {
 async fn uploads_elsewhere_get_no_copies() {
     use std::time::Duration;
     let chosen = CacheLocation { remote: "cloud".into(), path: "yes".into() };
-    let cfg = MediaCacheConfig { all_remotes: false, locations: vec![chosen], ..caching() };
+    let cfg = MediaCacheConfig { locations: vec![chosen], ..caching() };
     let rig = CacheRig::new(&[], 1, cfg);
     rig.manager.set_look_every(Duration::from_millis(20));
     rig.upload("a.jpg", &[1; 900], "no/a.jpg").await;
@@ -1607,7 +1608,7 @@ fn only_pictures_that_get_a_copy_are_counted() {
     batch.count_copies(&copies, &caching(), false);
     assert!(!batch.is_caching);
     let location = CacheLocation { remote: "cloud".into(), path: "夏".into() };
-    let chosen = MediaCacheConfig { all_remotes: false, locations: vec![location], ..caching() };
+    let chosen = MediaCacheConfig { locations: vec![location], ..caching() };
     batch.count_copies(&copies, &chosen, true);
     assert_eq!(batch.cached_label().as_deref(), Some("1/3 cached"));
     batch.direction = TransferBatchDirection::Download;

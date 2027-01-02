@@ -4,6 +4,7 @@ import com.mobilerclone.BackgroundJobs
 import com.mobilerclone.JobHold
 import com.mobilerclone.JobSettings
 import com.mobilerclone.cache.BackgroundCacheStatus
+import com.mobilerclone.cache.CacheLocation
 import com.mobilerclone.cache.CachePause
 import com.mobilerclone.cache.FolderCacheStatus
 import com.mobilerclone.cache.FolderMediaCacheManager
@@ -692,6 +693,27 @@ class MainController(
         }
     }
 
+    /** Has a folder of the current remote take part in the media cache, with everything in it, or not any more. */
+    fun chooseFolder(path: String, takePart: Boolean) {
+        val s = _state.value
+        val place = CacheLocation(s.currentRemote, path).normalized()
+        val name = place.path.substringAfterLast('/')
+        updateMediaCacheConfig(s.mediaCacheConfig.run { if (takePart) withPlace(place) else withoutPlace(place) })
+        val message = if (takePart) {
+            "$name is cached from now on. Copies are made when you open it"
+        } else {
+            "$name isn't cached any more. Copies that are there stay"
+        }
+        _state.update { it.copy(statusMessage = message) }
+    }
+
+    /** Folders that were chosen for the cache stay so under their new name. */
+    private fun onFolderMoved(from: CacheLocation, to: CacheLocation) {
+        val config = _state.value.mediaCacheConfig
+        val places = config.locations.map { it.afterMove(from, to) }
+        if (places != config.locations) updateMediaCacheConfig(config.copy(locations = places))
+    }
+
     private fun cacheOpenFolder() {
         val s = _state.value
         if (s.subfolders == null) {
@@ -1061,6 +1083,9 @@ class MainController(
                     if (isDone && !item.entry.isDir) {
                         tagged += FileMove(Place(item.remote, item.entry.path), Place(dstRemote, paste.dstPath))
                     }
+                    if (isDone && isCut && item.entry.isDir) {
+                        onFolderMoved(CacheLocation(item.remote, item.entry.path), CacheLocation(dstRemote, paste.dstPath))
+                    }
                     // Files that were moved are not here any more.
                     val isStillHere = item.remote == MediaCacheConfig.LOCAL_REMOTE && !isCut
                     if (isStillHere && isDone) {
@@ -1196,6 +1221,7 @@ class MainController(
                     .onSuccess {
                         _state.update { it.copy(statusMessage = "Renamed to $trimmed") }
                         val move = FileMove(Place(s.currentRemote, entry.path), Place(s.currentRemote, newPath))
+                        if (entry.isDir) onFolderMoved(CacheLocation(s.currentRemote, entry.path), CacheLocation(s.currentRemote, newPath))
                         // The tags in a folder move with it.
                         val tagProblem = if (entry.isDir) null else tagging.carry(listOf(move), isCopy = false)
                         reload(s.currentRemote, s.currentPath, listOf(RcloneConfigHelper.parentPath(entry.path)))
