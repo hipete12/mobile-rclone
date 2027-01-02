@@ -6,6 +6,8 @@ import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.compose.ui.test.performSemanticsAction
+import com.mobilerclone.JobHold
+import com.mobilerclone.JobSettings
 import com.mobilerclone.cache.CacheLocation
 import com.mobilerclone.cache.ImageCompressionAlgorithm
 import com.mobilerclone.rclone.TransferLimits
@@ -53,6 +55,24 @@ class SettingsScreenTest {
     private fun number(label: String, value: String) {
         robot.type("$label, number", value)
         waitUntilSaved()
+    }
+
+    @Test
+    fun `background jobs`() {
+        robot.scrollTo("Suspend all background jobs")
+        robot.tap("Suspend all background jobs")
+        assertEquals(JobSettings(suspended = true), state.jobSettings)
+        assertEquals(JobHold.SUSPENDED, state.jobHold)
+        robot.tap("Wait for Wi-Fi on mobile data")
+        assertEquals(JobSettings(suspended = true, waitForWifi = false), state.jobSettings)
+        // Every page with jobs says so, and can change it.
+        for (page in listOf("Transfers", "Files")) {
+            robot.tap(page)
+            assertEquals(page, 1, shown("Background jobs are suspended"))
+        }
+        robot.tap("Resume")
+        assertNull(state.jobHold)
+        assertEquals(0, shown("Background jobs are suspended"))
     }
 
     @Test

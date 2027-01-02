@@ -1,5 +1,6 @@
 package com.mobilerclone.screens
 
+import com.mobilerclone.JobHold
 import com.mobilerclone.cache.BackgroundCacheStatus
 import com.mobilerclone.cache.CachePause
 import com.mobilerclone.cache.FolderCacheStatus
@@ -14,6 +15,7 @@ import com.mobilerclone.rclone.ClipboardState
 import com.mobilerclone.rclone.FileEntry
 import com.mobilerclone.rclone.RcloneConfigHelper
 import com.mobilerclone.rclone.StreamRegistration
+import com.mobilerclone.upload.UploadBatchStatus
 import com.mobilerclone.ui.AppTab
 import com.mobilerclone.ui.EditorDocument
 import com.mobilerclone.ui.ExplorerViewMode
@@ -68,6 +70,11 @@ object Scenarios {
             )
         )
     }
+
+    private fun MainUiState.held(hold: JobHold) = copy(
+        jobHold = hold,
+        uploadBatches = uploadBatches.map { if (it.status == UploadBatchStatus.UPLOADING) it.copy(status = UploadBatchStatus.QUEUED) else it }
+    )
 
     private fun MainUiState.remotes() = copy(activeTab = AppTab.REMOTES)
 
@@ -168,6 +175,12 @@ object Scenarios {
         Scenario("15b_files_permission_empty", storagePermission = false, state = { it.copy(entries = emptyList()) }),
         Scenario("16_files_all_banners", storagePermission = false, state = { busyExplorer(it).copy(currentRemote = "local") }),
         Scenario("17_files_banners", state = ::busyExplorer),
+        Scenario("17c_files_suspended", state = { busyExplorer(it).held(JobHold.SUSPENDED) }),
+        Scenario("17d_files_mobile_data", state = { busyExplorer(it).held(JobHold.MOBILE_DATA) }),
+        Scenario("17e_files_suspended_quiet", state = { it.inAlbum().copy(jobHold = JobHold.SUSPENDED) }),
+        Scenario("60b_transfers_mobile_data", backend = withJobs, state = { it.transfers().held(JobHold.MOBILE_DATA) }),
+        Scenario("60c_transfers_suspended_empty", state = { it.copy(activeTab = AppTab.TRANSFERS, jobHold = JobHold.SUSPENDED) }),
+        Scenario("75c_settings_mobile_data", state = { it.settings().copy(jobHold = JobHold.MOBILE_DATA) }, act = { scrollTo("Wait for Wi-Fi on mobile data") }),
         Scenario("17b_files_cached", state = {
             it.inAlbum().copy(
                 mediaCacheConfig = MediaCacheConfig(enabled = true),

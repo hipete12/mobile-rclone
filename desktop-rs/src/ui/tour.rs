@@ -464,6 +464,23 @@ const STATE_STEPS: &[Step] = &[
         app.state.active_tab = AppTab::Settings;
         true
     }),
+    Step::new("80c_settings_suspended.png", |app| {
+        app.state.active_tab = AppTab::Settings;
+        app.state.suspend_jobs(true);
+        true
+    }),
+    Step::new("80d_files_suspended.png", |app| {
+        inject_cached_folder(app);
+        inject_transfers(app);
+        app.state.suspend_jobs(true);
+        for batch in &mut app.state.batches {
+            if batch.status == Status::Running {
+                batch.status = Status::Waiting;
+                batch.speed_bytes_per_sec = 0.0;
+            }
+        }
+        true
+    }),
     Step::new("80b_settings_many_files.png", |app| {
         app.state.active_tab = AppTab::Settings;
         app.state.set_parallel_files(64, 250);
@@ -1175,6 +1192,9 @@ fn reset(app: &mut DesktopApp, baseline: &Baseline) {
     app.explorer_dialogs = Default::default();
     app.remotes_dialogs = Default::default();
     let s = &mut app.state;
+    if s.jobs_suspended() {
+        s.suspend_jobs(false);
+    }
     s.close_editor();
     s.close_image_viewer();
     s.close_video_player();

@@ -1049,6 +1049,8 @@ fn render_explorer_banners(
                 (TransferBatchStatus::Failed, false) => "Download failed at",
                 (TransferBatchStatus::Paused, true) => "Upload paused at",
                 (TransferBatchStatus::Paused, false) => "Download paused at",
+                (TransferBatchStatus::Waiting, true) => "Upload waiting at",
+                (TransferBatchStatus::Waiting, false) => "Download waiting at",
                 (TransferBatchStatus::Completed, _) => "Uploaded",
                 (_, true) if batch.only_changed => "Updating",
                 (_, true) => "Uploading",
@@ -1075,6 +1077,7 @@ fn render_explorer_banners(
             let (tone, icon) = match batch.status {
                 TransferBatchStatus::Failed => (Tone::Danger, icons::ERROR),
                 TransferBatchStatus::Paused => (Tone::Neutral, icons::PAUSE),
+                TransferBatchStatus::Waiting => (Tone::Neutral, icons::PENDING),
                 _ if batch.is_caching => (Tone::Neutral, icons::CACHE),
                 _ if upload => (Tone::Neutral, icons::UPLOAD),
                 _ => (Tone::Neutral, icons::DOWNLOAD),

@@ -101,6 +101,18 @@ func (mj *managedJob) markStartedLocked() {
 	mj.lastSampleTime = now
 }
 
+// markWaiting is for a job that is held. What it does later is counted from the start.
+func (tm *TransferManager) markWaiting(mj *managedJob, isDir bool) {
+	tm.mu.Lock()
+	defer tm.mu.Unlock()
+	mj.job.Status = TransferPending
+	mj.job.SpeedBytesPerSec = 0
+	mj.job.Transferred, mj.lastSampleBytes = 0, 0
+	if isDir {
+		mj.job.TotalBytes = 0
+	}
+}
+
 func (mj *managedJob) finishLocked(err error, ctxErr error) {
 	now := time.Now()
 	mj.job.FinishedAt = now.UnixMilli()
@@ -138,6 +150,7 @@ type TransferManager struct {
 
 	uploads   fileLimiter
 	downloads fileLimiter
+	hold      transferHold
 }
 
 func NewTransferManager(eng *Engine) *TransferManager {
@@ -291,92 +304,126 @@ func (e *Engine) StartTransfer(op, srcRemote, srcPath, dstRemote, dstPath string
 	go func() {
 		defer mj.cancel()
 
-		workCtx := ctx
-		if limiter := e.transfers.limiterFor(srcRemote, dstRemote); limiter != nil {
-			// A folder transfers several files at once, up to rclone's default when nothing is set.
-			want := 1
-			if isDir {
-				if want = limiter.current(); want == 0 {
-					want = fs.GetConfig(ctx).Transfers
-				}
-			}
-			slots, err := e.transfers.waitForSlots(ctx, mj, limiter, want)
+		usesData := e.usesData(ctx, op, srcRemote, dstRemote)
+		for interrupted := false; ; interrupted = true {
+			waited := false
+			err := e.transfers.hold.wait(ctx, usesData, func() {
+				waited = true
+				e.transfers.markWaiting(mj, isDir)
+			})
 			if err != nil {
 				e.transfers.finishTrackedJob(mj, err, ctx.Err())
 				return
 			}
-			defer limiter.release(slots)
-			if isDir {
-				var ci *fs.ConfigInfo
-				workCtx, ci = fs.AddConfig(ctx)
-				ci.Transfers = slots
+			if interrupted && op == "move" && e.wasMoved(ctx, srcRemote, srcPath, dstRemote, dstPath, isDir) {
+				e.transfers.finishTrackedJob(mj, nil, nil)
+				return
 			}
-		}
-
-		jobCtx := accounting.WithStatsGroup(workCtx, mj.job.ID)
-		stats := accounting.StatsGroup(jobCtx, mj.job.ID)
-		stats.ResetCounters()
-
-		stopPoll := make(chan struct{})
-		pollDone := make(chan struct{})
-		go func() {
-			defer close(pollDone)
-			ticker := time.NewTicker(200 * time.Millisecond)
-			defer ticker.Stop()
-			for {
-				select {
-				case <-ticker.C:
-					transferred := stats.GetBytes()
-					var rcloneTotal int64
-					var rcloneSpeed float64
-					if rs, err := stats.RemoteStats(); err == nil {
-						if tb, ok := rs["totalBytes"].(int64); ok && tb > 0 {
-							rcloneTotal = tb
-						}
-						if sp, ok := rs["speed"].(float64); ok && sp > 0 {
-							rcloneSpeed = sp
-						}
-					}
-					e.transfers.updateJobProgress(mj, transferred, rcloneTotal, rcloneSpeed)
-				case <-stopPoll:
-					return
-				}
+			if waited || interrupted {
+				e.transfers.mu.Lock()
+				mj.markStartedLocked()
+				e.transfers.mu.Unlock()
 			}
-		}()
-
-		var err error
-		if op == "move" {
-			err = e.Move(jobCtx, srcRemote, srcPath, dstRemote, dstPath, isDir)
-		} else {
-			// "copy", "upload", and "download" perform a copy operation across remotes.
-			err = e.Copy(jobCtx, srcRemote, srcPath, dstRemote, dstPath, isDir)
-		}
-
-		close(stopPoll)
-		<-pollDone
-
-		// Capture final accounted byte count before finishing.
-		finalBytes := stats.GetBytes()
-		var finalTotal int64
-		var finalSpeed float64
-		if rs, rErr := stats.RemoteStats(); rErr == nil {
-			if tb, ok := rs["totalBytes"].(int64); ok && tb > 0 {
-				finalTotal = tb
+			runCtx, stop := e.transfers.hold.watch(ctx, usesData)
+			err = e.runTransfer(runCtx, mj, op, srcRemote, srcPath, dstRemote, dstPath, isDir)
+			held := runCtx.Err() != nil && ctx.Err() == nil
+			stop()
+			// A folder can end without an error although files are missing.
+			if held && (err != nil || isDir) {
+				continue
 			}
-			if sp, ok := rs["speed"].(float64); ok && sp > 0 {
-				finalSpeed = sp
-			}
+			e.transfers.finishTrackedJob(mj, err, ctx.Err())
+			return
 		}
-		if finalBytes > 0 || finalTotal > 0 {
-			e.transfers.updateJobProgress(mj, finalBytes, finalTotal, finalSpeed)
-		}
-		e.transfers.finishTrackedJob(mj, err, ctx.Err())
 	}()
 
 	e.transfers.mu.RLock()
 	cp := mj.job
 	e.transfers.mu.RUnlock()
 	return &cp, nil
+}
+
+// runTransfer does the work of a job, once it gets its slots, and reports the progress.
+func (e *Engine) runTransfer(ctx context.Context, mj *managedJob, op, srcRemote, srcPath, dstRemote, dstPath string, isDir bool) error {
+	workCtx := ctx
+	if limiter := e.transfers.limiterFor(srcRemote, dstRemote); limiter != nil {
+		// A folder transfers several files at once, up to rclone's default when nothing is set.
+		want := 1
+		if isDir {
+			if want = limiter.current(); want == 0 {
+				want = fs.GetConfig(ctx).Transfers
+			}
+		}
+		slots, err := e.transfers.waitForSlots(ctx, mj, limiter, want)
+		if err != nil {
+			return err
+		}
+		defer limiter.release(slots)
+		if isDir {
+			var ci *fs.ConfigInfo
+			workCtx, ci = fs.AddConfig(ctx)
+			ci.Transfers = slots
+		}
+	}
+
+	jobCtx := accounting.WithStatsGroup(workCtx, mj.job.ID)
+	stats := accounting.StatsGroup(jobCtx, mj.job.ID)
+	stats.ResetCounters()
+
+	stopPoll := make(chan struct{})
+	pollDone := make(chan struct{})
+	go func() {
+		defer close(pollDone)
+		ticker := time.NewTicker(200 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ticker.C:
+				transferred := stats.GetBytes()
+				var rcloneTotal int64
+				var rcloneSpeed float64
+				if rs, err := stats.RemoteStats(); err == nil {
+					if tb, ok := rs["totalBytes"].(int64); ok && tb > 0 {
+						rcloneTotal = tb
+					}
+					if sp, ok := rs["speed"].(float64); ok && sp > 0 {
+						rcloneSpeed = sp
+					}
+				}
+				e.transfers.updateJobProgress(mj, transferred, rcloneTotal, rcloneSpeed)
+			case <-stopPoll:
+				return
+			}
+		}
+	}()
+
+	var err error
+	if op == "move" {
+		err = e.Move(jobCtx, srcRemote, srcPath, dstRemote, dstPath, isDir)
+	} else {
+		// "copy", "upload", and "download" perform a copy operation across remotes.
+		err = e.Copy(jobCtx, srcRemote, srcPath, dstRemote, dstPath, isDir)
+	}
+
+	close(stopPoll)
+	<-pollDone
+
+	// Capture final accounted byte count before finishing.
+	finalBytes := stats.GetBytes()
+	var finalTotal int64
+	var finalSpeed float64
+	if rs, rErr := stats.RemoteStats(); rErr == nil {
+		if tb, ok := rs["totalBytes"].(int64); ok && tb > 0 {
+			finalTotal = tb
+		}
+		if sp, ok := rs["speed"].(float64); ok && sp > 0 {
+			finalSpeed = sp
+		}
+	}
+	if finalBytes > 0 || finalTotal > 0 {
+		e.transfers.updateJobProgress(mj, finalBytes, finalTotal, finalSpeed)
+	}
+	return err
 }
 
 // GetTransfer returns the latest state of a transfer job.

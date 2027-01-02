@@ -223,6 +223,11 @@ pub trait RcloneBackend: Send + Sync {
     async fn set_transfer_limits(&self, _uploads: usize, _downloads: usize) -> BackendResult<()> {
         Ok(())
     }
+    /// Copies and moves of the engine wait until this is called with `false`. Files that are
+    /// transferred one by one are not held.
+    async fn hold_transfers(&self, _hold: bool) -> BackendResult<()> {
+        Ok(())
+    }
     async fn get_transfer(&self, id: &str) -> BackendResult<TransferJob>;
     async fn list_transfers(&self) -> BackendResult<Vec<TransferJob>>;
     async fn cancel_transfer(&self, id: &str) -> BackendResult<bool>;
@@ -1030,6 +1035,12 @@ impl RcloneBackend for FfiRcloneBackend {
             json!({ "uploads": uploads, "downloads": downloads }),
         )
         .await?;
+        Ok(())
+    }
+
+    async fn hold_transfers(&self, hold: bool) -> BackendResult<()> {
+        let scope = if hold { "all" } else { "none" };
+        self.call_raw("hold_transfers", json!({ "scope": scope })).await?;
         Ok(())
     }
 

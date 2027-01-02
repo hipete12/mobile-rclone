@@ -154,6 +154,18 @@ impl Page {
 }
 
 #[test]
+fn background_jobs_are_suspended_with_a_switch() {
+    let mut page = Page::new();
+    for suspended in [true, false] {
+        let switch = page.rect("Suspend all background jobs").center();
+        page.click(switch);
+        assert_eq!(page.state.jobs_suspended(), suspended);
+        let paths = DesktopPaths::resolve(Some(page.dirs.0.path()), Some(page.dirs.1.path()));
+        assert_eq!(paths.load_settings().suspend_jobs, suspended);
+    }
+}
+
+#[test]
 fn a_typed_number_is_saved_with_enter() {
     let mut p = Page::new();
     assert_eq!(p.saved(), (4, 4, 3));

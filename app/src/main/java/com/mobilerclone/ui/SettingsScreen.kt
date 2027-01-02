@@ -28,6 +28,7 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
+import com.mobilerclone.JobHold
 import com.mobilerclone.cache.AndroidMediaCompressor
 import com.mobilerclone.cache.CacheLocation
 import com.mobilerclone.cache.MediaCacheConfig
@@ -66,6 +67,7 @@ fun SettingsScreen(state: MainUiState, controller: MainController) {
         ) {
             // Takes the initial focus, which would otherwise go to the first box and open the keyboard.
             Section("Transfers", Modifier.focusable()) { Transfers(state.transferLimits, controller) }
+            Section("Background jobs") { BackgroundJobSwitches(state, controller) }
             Section("Media cache") { MediaCache(state, controller, onOpenFormats = { showFormats = true }) }
             Section("Appearance") { Appearance(state, controller) }
         }
@@ -106,6 +108,26 @@ private fun Transfers(limits: TransferLimits, controller: MainController) {
     Hint(
         "Counts single files over all running transfers together, not transfers. Applies to running transfers " +
             "too. Copies between two online remotes count as uploads."
+    )
+}
+
+@Composable
+private fun BackgroundJobSwitches(state: MainUiState, controller: MainController) = Column {
+    SwitchRow(
+        "Suspend all background jobs",
+        state.jobSettings.suspended,
+        controller::suspendJobs,
+        supporting = "Uploads, downloads, copies and small copies of pictures wait until you turn this off."
+    )
+    SwitchRow(
+        "Wait for Wi-Fi on mobile data",
+        state.jobSettings.waitForWifi,
+        controller::setWaitForWifi,
+        supporting = if (state.jobHold == JobHold.MOBILE_DATA) {
+            "You are on mobile data, so transfers and caching wait now."
+        } else {
+            "Transfers and caching stop on mobile data and go on with Wi-Fi. Opening files still works."
+        }
     )
 }
 

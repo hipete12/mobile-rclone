@@ -369,6 +369,43 @@ class FakeRcloneBackend : RcloneBackend {
 @OptIn(ExperimentalCoroutinesApi::class)
 class MainControllerTest {
     @Test
+    fun theAppStartsWithTheRemoteThatWasOpenLast() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val fake = FakeRcloneBackend()
+        fake.configs["drive"] = linkedMapOf("type" to "drive")
+        fake.files["drive"] = linkedMapOf("Trip" to null, "Trip/a.txt" to "a".toByteArray())
+        var saved: String? = null
+        fun restarted() = MainController(fake, dispatcher = dispatcher, lastRemote = saved, onRemoteOpened = { saved = it })
+            .also { it.start(); advanceUntilIdle() }
+
+        val first = restarted()
+        assertEquals("local", first.state.value.currentRemote)
+        first.openRemote("drive", "Trip")
+        advanceUntilIdle()
+        first.dispose()
+
+        val second = restarted()
+        second.state.value.run {
+            assertEquals("drive", currentRemote)
+            assertEquals("", currentPath)
+            assertEquals(listOf("Trip"), entries.map { it.name })
+        }
+        // There and back again.
+        second.openRemote("local")
+        advanceUntilIdle()
+        second.openRemote("drive")
+        advanceUntilIdle()
+        assertEquals("drive", saved)
+        second.dispose()
+
+        fake.configs -= "drive"
+        val third = restarted()
+        assertEquals("local", third.state.value.currentRemote)
+        assertNull(third.state.value.errorMessage)
+        third.dispose()
+    }
+
+    @Test
     fun startupCustomRemoteCryptAndCrossRemoteCopyMove() = runTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
         val fake = FakeRcloneBackend()

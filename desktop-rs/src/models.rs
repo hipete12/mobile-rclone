@@ -902,6 +902,8 @@ impl WriteRefusal {
 pub enum CachePause {
     /// Files or folders are being moved, renamed or deleted.
     FileOperation,
+    /// Turned off by the user for now.
+    Suspended,
     Transfer,
     Playback,
 }
@@ -910,6 +912,7 @@ impl CachePause {
     pub fn label(self) -> &'static str {
         match self {
             Self::FileOperation => "Waiting until your files are moved",
+            Self::Suspended => "Background jobs are suspended",
             Self::Transfer => "Waiting for transfers",
             Self::Playback => "Waiting while a video plays",
         }
@@ -1014,6 +1017,8 @@ pub enum TransferBatchDirection {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransferBatchStatus {
     Preparing,
+    /// Goes on by itself when background jobs are no longer suspended.
+    Waiting,
     Running,
     Paused,
     Completed,
@@ -1023,7 +1028,7 @@ pub enum TransferBatchStatus {
 
 impl TransferBatchStatus {
     pub fn is_active(self) -> bool {
-        matches!(self, Self::Preparing | Self::Running)
+        matches!(self, Self::Preparing | Self::Waiting | Self::Running)
     }
 
     pub fn is_terminal(self) -> bool {
@@ -1033,6 +1038,7 @@ impl TransferBatchStatus {
     pub fn label(self) -> &'static str {
         match self {
             Self::Preparing => "Preparing",
+            Self::Waiting => "Waiting",
             Self::Running => "Running",
             Self::Paused => "Paused",
             Self::Completed => "Completed",
@@ -1100,6 +1106,44 @@ pub struct DesktopTransferBatch {
 }
 
 impl DesktopTransferBatch {
+    /// One without files yet. The ends are a remote and a folder.
+    pub fn preparing(
+        id: String,
+        title: &str,
+        direction: TransferBatchDirection,
+        from: (&str, &str),
+        to: (&str, &str),
+    ) -> Self {
+        Self {
+            id,
+            title: title.to_string(),
+            direction,
+            src_remote: from.0.to_string(),
+            src_dir: from.1.to_string(),
+            dst_remote: to.0.to_string(),
+            dst_dir: to.1.to_string(),
+            status: TransferBatchStatus::Preparing,
+            status_detail: String::new(),
+            last_error: String::new(),
+            created_at_ms: crate::media_cache::now_millis(),
+            total_files: 0,
+            completed_files: 0,
+            failed_files: 0,
+            total_bytes: 0,
+            completed_bytes: 0,
+            active_file_name: String::new(),
+            active_file_transferred: 0,
+            active_file_total: 0,
+            speed_bytes_per_sec: 0.0,
+            only_changed: false,
+            unchanged_files: 0,
+            items: Arc::default(),
+            pictures_to_cache: 0,
+            pictures_cached: 0,
+            is_caching: false,
+        }
+    }
+
     /// Such as "120/300 cached", `None` when nothing is cached.
     pub fn cached_label(&self) -> Option<String> {
         (self.pictures_to_cache > 0)
@@ -1292,6 +1336,12 @@ pub struct DesktopSettings {
     /// Tags seen so far, to offer them in other folders too.
     #[serde(default)]
     pub known_tags: Vec<String>,
+    /// Transfers, the media cache and the check for duplicates wait, here and in `mrc`.
+    #[serde(default)]
+    pub suspend_jobs: bool,
+    /// The remote that was open last, for the next start.
+    #[serde(default)]
+    pub last_remote: String,
 }
 
 pub const DEFAULT_SCAN_MINUTES: u32 = 6 * 60;
@@ -1316,6 +1366,8 @@ impl Default for DesktopSettings {
             duplicates: DuplicateConfig::default(),
             scan_every_minutes: DEFAULT_SCAN_MINUTES,
             known_tags: Vec::new(),
+            suspend_jobs: false,
+            last_remote: String::new(),
         }
     }
 }

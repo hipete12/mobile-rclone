@@ -46,6 +46,10 @@ enum Command {
     Stop,
     /// Show what the background service is doing
     Status,
+    /// Have all background jobs wait, here and in the app
+    Suspend,
+    /// Go on with the background jobs
+    Resume,
     /// Show what the background service has done
     Logs {
         /// Go on showing new lines
@@ -270,6 +274,8 @@ impl App {
                 self.show_status();
                 Ok(())
             }
+            Command::Suspend => self.suspend(true),
+            Command::Resume => self.suspend(false),
             Command::Logs { follow, lines } => self.logs(follow, lines).await,
             Command::Install => self.install().await,
             Command::Uninstall => {
@@ -428,6 +434,15 @@ impl App {
         Ok(())
     }
 
+    fn suspend(&self, suspend: bool) -> Result<(), String> {
+        self.paths.change_settings(|s| s.suspend_jobs = suspend).map_err(|e| e.to_string())?;
+        match suspend {
+            true => println!("Background jobs are suspended. \"mrc resume\" goes on with them"),
+            false => println!("Background jobs go on"),
+        }
+        Ok(())
+    }
+
     fn show_status(&self) {
         let running = self.paths.is_service_running();
         let status = service::read_status(&self.paths);
@@ -445,6 +460,9 @@ impl App {
         }
         println!("mrc {} has been running since {}", status.version, show_time(status.started_at));
         let line = |what: &str, text: &str| println!("  {what:<14}{text}");
+        if status.suspended {
+            line("Suspended", "everything waits until \"mrc resume\"");
+        }
         if !status.caching {
             line("Caching", "off");
         } else if status.places.is_empty() {
@@ -501,6 +519,9 @@ impl App {
 
     /// Has the service do something and waits for it, or does it here when there is none.
     async fn work(&self, request: Request) -> Result<Status, String> {
+        if self.paths.load_settings().suspend_jobs {
+            return Err("Background jobs are suspended. \"mrc resume\" goes on with them".to_string());
+        }
         let terminal = std::io::stderr().is_terminal();
         let mut last = String::new();
         let mut show = |status: &Status| {
@@ -868,6 +889,9 @@ fn is_local(remote: &RemoteInfo) -> bool {
 }
 
 fn progress(status: &Status) -> String {
+    if status.suspended {
+        return "Waiting, background jobs are suspended".to_string();
+    }
     if let Some(step) = &status.checking {
         return format!("Checking for duplicates, {step}");
     }

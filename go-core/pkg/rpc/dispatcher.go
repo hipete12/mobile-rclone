@@ -658,6 +658,18 @@ func (d *Dispatcher) dispatchInner(method string, payload []byte) (any, error) {
 		eng.SetTransferLimits(req.Uploads, req.Downloads)
 		return map[string]any{"applied": true}, nil
 
+	case "hold_transfers":
+		var req struct {
+			Scope engine.HoldScope `json:"scope"`
+		}
+		if err := unmarshalPayload(payload, &req); err != nil {
+			return nil, err
+		}
+		if err := eng.HoldTransfers(req.Scope); err != nil {
+			return nil, err
+		}
+		return map[string]any{"applied": true}, nil
+
 	case "get_transfer":
 		var req struct {
 			ID string `json:"id"`

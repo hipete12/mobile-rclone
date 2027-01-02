@@ -12,6 +12,7 @@ import android.os.Build
 import android.os.IBinder
 import android.util.Log
 import androidx.core.app.NotificationCompat
+import com.mobilerclone.JobHold
 import com.mobilerclone.MainActivity
 import com.mobilerclone.MobileRcloneApp
 import com.mobilerclone.rclone.RcloneConfigHelper
@@ -25,9 +26,11 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * Foreground Service keeping active cross-remote transfers, resumable upload batches,
@@ -146,8 +149,13 @@ class TransferAndStreamService : Service() {
             runCatching { app.ensureEngineInitialized() }
             while (isActive) {
                 val jobs = runCatching { app.backend.listTransfers() }.getOrDefault(emptyList())
-                val running = jobs.filter { it.isUnfinished }
-                val activeBatches = app.uploadQueueManager.batches.value.filter { it.isActive }
+                val hold = app.jobs.hold.value
+                // Nothing to stay awake for: suspended jobs go on when the user wants it, in the app.
+                val isSuspended = hold == JobHold.SUSPENDED
+                val running = jobs.filter { it.isUnfinished && !isSuspended }
+                val activeBatches = app.uploadQueueManager.batches.value.filter { it.isActive && !isSuspended }
+                val waitsForWifi = hold == JobHold.MOBILE_DATA && running.all { it.status == "pending" } &&
+                    activeBatches.all { it.status == UploadBatchStatus.QUEUED }
                 // The player was closed, or the stream was stopped in the app.
                 activeStreamToken?.let { token ->
                     val stream = runCatching { app.backend.streamStatus(token) }.getOrNull()
@@ -208,6 +216,14 @@ class TransferAndStreamService : Service() {
                     else -> "Stops when you close the video or come back to the app"
                 }
 
+                if (waitsForWifi && streamName == null) {
+                    val count = running.size + activeBatches.size
+                    updateNotification("Waiting for Wi-Fi", if (count == 1) "1 transfer goes on then" else "$count transfers go on then")
+                    // Nothing changes until then, or until something else is started.
+                    withTimeoutOrNull(10_000) { app.jobs.hold.first { it != JobHold.MOBILE_DATA } }
+                    delay(1000)
+                    continue
+                }
                 updateNotification(title, detail)
                 delay(1000)
             }

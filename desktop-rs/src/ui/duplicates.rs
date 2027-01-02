@@ -158,7 +158,12 @@ fn render_list(ui: &mut Ui, state: &mut DesktopAppState) {
                 ),
                 CheckStep::Comparing => ("Comparing the folders", None, None),
                 CheckStep::Waiting => {
-                    ("Waiting", Some("Goes on after the transfers or the video".to_string()), None)
+                    let why = if state.jobs_suspended() {
+                        "Background jobs are suspended"
+                    } else {
+                        "Goes on after the transfers or the video"
+                    };
+                    ("Waiting", Some(why.to_string()), None)
                 }
             };
             progress_banner(ui, "dup_running", Tone::Info, icons::SEARCH, text, detail.as_deref(), progress, |_| {});

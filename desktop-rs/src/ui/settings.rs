@@ -45,6 +45,7 @@ pub fn render_settings_screen(
                 ui.set_max_width(MAX_WIDTH.min(ui.available_width()));
                 ui.spacing_mut().item_spacing.y = SPACE_SM;
                 section(ui, "Transfers", |ui| transfers(ui, state));
+                section(ui, "Background jobs", |ui| background_jobs(ui, state));
                 section(ui, "Media cache", |ui| media_cache(ui, state, page, dialogs));
                 section(ui, "Duplicates", |ui| duplicates(ui, state, page));
                 section(ui, "Appearance", |ui| appearance(ui, state));
@@ -77,6 +78,22 @@ fn transfers(ui: &mut Ui, state: &mut DesktopAppState) {
     );
     if (uploads, downloads) != saved {
         state.set_parallel_files(uploads, downloads);
+    }
+}
+
+fn background_jobs(ui: &mut Ui, state: &mut DesktopAppState) {
+    let mut suspend = state.jobs_suspended();
+    switch_row(
+        ui,
+        &mut suspend,
+        "Suspend all background jobs",
+        Some(
+            "Uploads, downloads, copies, small copies of pictures and the check for duplicates wait \
+             until you turn this off. Opening files still works.",
+        ),
+    );
+    if suspend != state.jobs_suspended() {
+        state.suspend_jobs(suspend);
     }
 }
 

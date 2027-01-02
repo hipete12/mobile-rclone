@@ -240,6 +240,8 @@ data class FolderCacheStatus(
 /** Why the media cache is waiting. The first one that applies is shown. */
 enum class CachePause(val label: String) {
     FILE_OPERATION("Waiting until your files are moved"),
+    SUSPENDED("Background jobs are suspended"),
+    MOBILE_DATA("Waiting for Wi-Fi"),
     TRANSFER("Waiting for transfers"),
     PLAYBACK("Waiting while a video plays")
 }

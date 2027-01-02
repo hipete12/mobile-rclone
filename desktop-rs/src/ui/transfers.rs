@@ -95,7 +95,7 @@ pub(super) fn is_job_active(status: &str) -> bool {
 
 pub(super) fn batch_status(status: TransferBatchStatus) -> (Tone, &'static str) {
     match status {
-        TransferBatchStatus::Preparing => (Tone::Info, icons::PENDING),
+        TransferBatchStatus::Preparing | TransferBatchStatus::Waiting => (Tone::Info, icons::PENDING),
         TransferBatchStatus::Running => (Tone::Info, icons::TRANSFER),
         TransferBatchStatus::Paused => (Tone::Warn, icons::PAUSE),
         TransferBatchStatus::Completed => (Tone::Secure, icons::SUCCESS),

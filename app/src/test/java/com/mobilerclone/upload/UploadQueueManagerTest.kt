@@ -1,5 +1,6 @@
 package com.mobilerclone.upload
 
+import com.mobilerclone.JobHold
 import com.mobilerclone.rclone.FileEntry
 import com.mobilerclone.rclone.RcloneBackend
 import com.mobilerclone.rclone.RcloneException
@@ -9,6 +10,7 @@ import com.mobilerclone.ui.FakeRcloneBackend
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
@@ -598,13 +600,14 @@ class UploadQueueManagerTest {
             }
             override fun localStorageFile(relPath: String): File? = null
         }
+        val hold = MutableStateFlow<JobHold?>(null)
         var manager = newManager()
         lateinit var id: String
         val batch get() = manager.batches.value.first { it.id == id }
 
         fun newManager() = UploadQueueManager(
             backend, bridge, root, dispatcher = Dispatchers.IO, minStagingHeadroomBytes = headroom,
-            retryDelaysMs = listOf(10L)
+            retryDelaysMs = listOf(10L), hold = hold
         )
 
         suspend fun upload(limit: Int) {
@@ -711,6 +714,62 @@ class UploadQueueManagerTest {
         waitUntil { backend.running.size == 4 }
         finishAll()
         assertEquals("nothing is sent twice", names.map { "Trip/$it" }, backend.done.sorted())
+    }
+
+    @Test
+    fun aHoldStopsAllFilesAndTheyGoOnByThemselves() = withQueue(8) {
+        upload(limit = 4)
+        waitUntil { backend.running.size == 4 }
+        backend.finish("Trip/02.jpg")
+        waitUntil { "04.jpg" in backend.running }
+        for (reason in JobHold.entries) {
+            hold.value = reason
+            waitUntil { backend.transfers.isEmpty() && batch.status == UploadBatchStatus.QUEUED }
+            delay(100)
+            assertTrue(backend.running.isEmpty())
+            assertEquals(1, batch.completedFiles)
+            assertEquals("Waiting (1/8 files uploaded)", batch.statusDetail)
+            hold.value = null
+            waitUntil { backend.running.size == 4 }
+        }
+
+        // One that the user paused stays paused.
+        hold.value = JobHold.SUSPENDED
+        waitUntil { batch.status == UploadBatchStatus.QUEUED }
+        manager.pauseBatch(id)
+        waitUntil { batch.status == UploadBatchStatus.PAUSED }
+        hold.value = null
+        delay(100)
+        assertTrue(backend.running.isEmpty() && batch.status == UploadBatchStatus.PAUSED)
+        manager.resumeBatch(id)
+        waitUntil { backend.running.size == 4 }
+
+        // Quick changes do no harm.
+        repeat(20) {
+            hold.value = JobHold.SUSPENDED
+            delay(it.toLong())
+            hold.value = null
+            delay(it.toLong())
+        }
+        finishAll()
+        assertEquals("nothing is sent twice", names.map { "Trip/$it" }, backend.done.sorted())
+    }
+
+    @Test
+    fun whatNeedsNoNetworkGoesOnWithMobileData() = withQueue(2) {
+        hold.value = JobHold.MOBILE_DATA
+        manager.setTransferLimits(TransferLimits(uploads = 2, downloads = 2))
+        manager.onEngineReady()
+        val online = manager.enqueueSafFolder("content://tree", "drive", "")
+        waitUntil { manager.batches.value.any { it.id == online && it.status == UploadBatchStatus.QUEUED } }
+        id = manager.enqueueSafFolder("content://tree", "local", "here")
+        waitUntil { backend.running.size == 2 }
+        finishAll()
+        assertEquals(listOf("here/Trip/00.jpg", "here/Trip/01.jpg"), backend.done.sorted())
+        id = online
+        assertEquals(UploadBatchStatus.QUEUED, batch.status)
+        hold.value = null
+        finishAll()
     }
 
     @Test

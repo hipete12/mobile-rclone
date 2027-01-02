@@ -1,5 +1,7 @@
 package com.mobilerclone.upload
 
+import com.mobilerclone.JobHold
+import com.mobilerclone.cache.MediaCacheConfig
 import com.mobilerclone.cache.MediaCacheManifest
 import com.mobilerclone.rclone.FileEntry
 import com.mobilerclone.rclone.JobLimiter
@@ -25,6 +27,7 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -104,7 +107,9 @@ class UploadQueueManager(
     private val retryDelaysMs: List<Long> = listOf(1500L, 4000L),
     private val listener: UploadListener? = null,
     private val copies: UploadCopies? = null,
-    tagKeeper: TagKeeper? = null
+    tagKeeper: TagKeeper? = null,
+    /** Batches wait while this is set, and go on by themselves. */
+    private val hold: StateFlow<JobHold?> = MutableStateFlow(null)
 ) {
     private val tags = tagKeeper?.let { TransferTags(it, sourceBridge) }
     private val scope = CoroutineScope(SupervisorJob() + dispatcher)
@@ -138,6 +143,7 @@ class UploadQueueManager(
     init {
         loadPersistedBatchesFromDisk()
         if (copies != null) scope.launch { followCopies(copies) }
+        scope.launch { hold.collect { wakeupChannel.trySend(Unit) } }
     }
 
     /** Keeps the numbers of cached pictures up to date, also after an upload is over. */
@@ -953,11 +959,17 @@ class UploadQueueManager(
             batch.items.getOrNull(i)?.takeIf { it.status == UploadItemStatus.COMPLETED } ?: item
         }
 
+    private fun mustWait(batch: UploadBatch, hold: JobHold?): Boolean = when (hold) {
+        null -> false
+        JobHold.SUSPENDED -> true
+        JobHold.MOBILE_DATA -> (if (batch.isDownload) batch.srcRemote else batch.dstRemote) != MediaCacheConfig.LOCAL_REMOTE
+    }
+
     private suspend fun runWorkerLoop() {
         while (coroutineContext.isActive) {
             val nextBatchId = stateMutex.withLock {
                 batchMap.values
-                    .filter { it.status == UploadBatchStatus.QUEUED }
+                    .filter { it.status == UploadBatchStatus.QUEUED && !mustWait(it, hold.value) }
                     .minByOrNull { it.createdAtMillis }
                     ?.id
             }
@@ -1036,7 +1048,15 @@ class UploadQueueManager(
         try {
             // Requests from before the run was there.
             if (pauseRequested[batchId] == true || cancelRequested[batchId] == true) run.stopped = true
-            transferFiles(run, batch)
+            coroutineScope {
+                val watch = launch {
+                    hold.first { mustWait(batch, it) }
+                    run.held = true
+                    stop(run)
+                }
+                transferFiles(run, batch)
+                watch.cancel()
+            }
         } finally {
             runs.remove(batchId)
             if (!batch.isDownload) runCatching { listener?.onUploadsFinished(batch.dstRemote) }
@@ -1046,7 +1066,13 @@ class UploadQueueManager(
             pauseAsInterrupted(batchId, interruption)
             return
         }
-        if (run.stopped) {
+        if (run.held && pauseRequested[batchId] != true && cancelRequested[batchId] != true) {
+            val isLeft = stateMutex.withLock { batchMap[batchId] }?.run { completedFiles < totalFiles } == true
+            if (isLeft) {
+                waitForTurn(batchId)
+                return
+            }
+        } else if (run.stopped) {
             finalizePausedOrCancelled(batchId)
             return
         }
@@ -1120,6 +1146,17 @@ class UploadQueueManager(
         }
     }
 
+    /** Back in the queue, to go on when background jobs may run again. */
+    private suspend fun waitForTurn(batchId: String) {
+        updateBatch(batchId) { cur ->
+            if (cur.status != UploadBatchStatus.UPLOADING) return@updateBatch cur
+            withoutActive(cur).copy(
+                status = UploadBatchStatus.QUEUED,
+                statusDetail = "Waiting (${cur.completedFiles}/${cur.totalFiles} files ${cur.verbPast})"
+            )
+        }
+    }
+
     /** A file while it is being transferred. */
     private class ActiveFile(val name: String, val path: String, val sizeBytes: Long) {
         /** Empty while it is prepared or waits for the next attempt. */
@@ -1140,6 +1177,10 @@ class UploadQueueManager(
         /** No new file or attempt is started any more. Set for good, a resumed batch gets a new run. */
         @Volatile
         var stopped = false
+
+        /** It was stopped because background jobs have to wait. */
+        @Volatile
+        var held = false
 
         /** The error that stopped it. */
         @Volatile

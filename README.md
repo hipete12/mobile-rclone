@@ -48,6 +48,10 @@ A fast, native Android file explorer powered by an embedded **Go `rclone`** core
   - **Android `DocumentsProvider`** exposes all configured remotes natively in Android's system file picker.
 - **Background Transfer Queue**
   - Android Foreground Service with live transfer notifications, speed/progress tracking, and cancellation.
+  - **Settings > Background jobs** suspends everything in the background on Android and desktop: transfers, small copies and the check for duplicates. They go on by themselves when it is turned off again, without sending finished files twice. A file that was half done starts again.
+  - On Android, background jobs also wait for Wi-Fi while the phone is on mobile data. This can be turned off. Opening files still works.
+- **Starts where you were**
+  - Both apps open the remote that was open last.
 
 ## mrc for the terminal
 
@@ -71,6 +75,7 @@ Remotes with a login in the browser, such as Google Drive, are added in the app 
 | Command | What it does |
 | --- | --- |
 | `mrc start`, `stop`, `status`, `logs` | The service in the background, without systemd |
+| `mrc suspend`, `resume` | Has all background jobs wait, also those of the desktop app on this computer |
 | `mrc install`, `uninstall` | Has systemd start it, also after a restart. Run it without `sudo` |
 | `mrc cache add`, `remove`, `list` | What is cached: remotes or folders with everything in them |
 | `mrc cache now [folder]` | Looks for new files right away. The service does it every 6 hours |
